@@ -1,0 +1,14 @@
+{
+  "name": "screening-room",
+  "label": "Screening Room",
+  "description": "Private media review & approval room for versioned video, audio, and image assets with timestamped feedback and Hermes Kanban gate integration.",
+  "icon": "Film",
+  "version": "0.1.0",
+  "tab": {
+    "path": "/screening-room",
+    "position": "after:kanban"
+  },
+  "entry": "dist/index.js",
+  "css": "dist/style.css",
+  "api": "plugin_api.py"
+}

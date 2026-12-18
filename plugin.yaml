@@ -1,0 +1,57 @@
+name: screening-room
+version: "0.1.0"
+description: "Private media review and approval room for Hermes Desktop and Web Dashboard: Projects, Episodes/Gates, versioned video/audio/image assets, timestamped review ledger, inline chat review cards, and read-only Hermes Kanban gate integration."
+author: Ian Lintner
+license: MIT
+homepage: https://github.com/ianlintner/hermes-screening-room
+manifest_version: 1
+kind: standalone
+requires_hermes: ">=0.22.6"
+
+provides_tools:
+  - screening_list_projects
+  - screening_get_episode
+  - screening_list_reviews
+  - screening_publish_asset
+  - screening_create_episode
+  - screening_sync_kanban
+
+provides_hooks:
+  - post_tool_call
+  - on_kanban_dispatch_tick
+  - kanban_task_completed
+  - kanban_task_blocked
+  - on_kanban_task_updated
+
+provides_middleware: []
+requires_env: []
+
+config_schema:
+  library_root:
+    type: str
+    default: ""
+    description: "Optional media library root directory. Defaults to <hermes_home>/plugin-data/screening-room/library."
+  reviews_db:
+    type: str
+    default: ""
+    description: "Optional SQLite path for the append-only review ledger. Defaults to <hermes_home>/plugin-data/screening-room/reviews.sqlite3."
+  kanban_boards_dir:
+    type: str
+    default: ""
+    description: "Optional Hermes Kanban boards directory for read-only gate enrichment. Defaults to <hermes_home>/kanban/boards."
+  default_project:
+    type: str
+    default: ""
+    description: "Optional default project slug used when creating episodes or publishing assets without an explicit project_id."
+  default_reviewer:
+    type: str
+    default: "owner"
+    description: "Default reviewer display label pre-filled in review forms."
+  auto_sync_kanban:
+    type: bool
+    default: true
+    description: "Automatically create episode folders when new episode cards appear on linked Hermes Kanban boards."
+  scan_legacy_globs:
+    type: bool
+    default: false
+    description: "Also scan legacy ep*-r*/review/*, ep*-look-*/reel/*, and spikes/*/cut/* directories under library_root."

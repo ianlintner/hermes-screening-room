@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip fastapi httpx pyyaml
+      - name: Check Python syntax
+        run: python -m py_compile __init__.py screening_room/*.py dashboard/plugin_api.py
+      - name: Run Python test suite
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Check JS syntax & Desktop/Dashboard surface tests
+        run: |
+          node --check desktop/plugin.js
+          node --check dashboard/dist/index.js
+          node --test tests/test_desktop_plugin.mjs
+      - name: Validate manifest JSON/YAML
+        run: |
+          python -c "import json, yaml; yaml.safe_load(open('plugin.yaml')); json.load(open('dashboard/manifest.json')); print('Manifests valid')"

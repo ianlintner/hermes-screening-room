@@ -1,0 +1,663 @@
+/* Hermes Screening Room Web Dashboard plugin — plain IIFE, no build step required. */
+(function () {
+  "use strict";
+
+  const SDK = window.__HERMES_PLUGIN_SDK__;
+  if (!SDK) return;
+  const React = SDK.React;
+  const hooks = SDK.hooks || {};
+  const components = SDK.components || {};
+  const Badge = components.Badge;
+  const Button = components.Button;
+  const Input = components.Input;
+  const Separator = components.Separator;
+
+  const useState = hooks.useState || React.useState;
+  const useEffect = hooks.useEffect || React.useEffect;
+  const useMemo = hooks.useMemo || React.useMemo;
+  const useRef = hooks.useRef || React.useRef;
+  const useCallback = hooks.useCallback || React.useCallback;
+  const e = React.createElement;
+
+  const PLUGIN_ID = "screening-room";
+  const API_BASE = "/api/plugins/" + PLUGIN_ID;
+
+  function selectedProfile() {
+    try {
+      const params = new URLSearchParams(window.location.search || "");
+      return (params.get("profile") || "").trim() || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function withProfile(path) {
+    const profile = selectedProfile();
+    if (!profile) return path;
+    const sep = path.indexOf("?") >= 0 ? "&" : "?";
+    return path + sep + "profile=" + encodeURIComponent(profile);
+  }
+
+  async function apiFetch(path, opts) {
+    const url = withProfile(API_BASE + path);
+    if (SDK.apiFetch) {
+      return SDK.apiFetch(url, opts);
+    }
+    const res = await fetch(url, {
+      method: (opts && opts.method) || "GET",
+      headers: opts && opts.body ? { "Content-Type": "application/json" } : undefined,
+      body: opts && opts.body ? JSON.stringify(opts.body) : undefined,
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      let msg = "HTTP " + res.status;
+      try {
+        const data = await res.json();
+        if (data && data.detail) msg = String(data.detail);
+      } catch {}
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  function fmtBytes(n) {
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB"];
+    let i = 0;
+    let v = n;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i += 1;
+    }
+    return (v < 10 && i > 0 ? v.toFixed(1) : Math.round(v)) + " " + units[i];
+  }
+
+  function fmtSeconds(s) {
+    if (s === null || s === undefined || !Number.isFinite(Number(s))) return "";
+    const total = Math.max(0, Number(s));
+    const m = Math.floor(total / 60);
+    const sec = Math.floor(total % 60);
+    const tenths = Math.floor((total - Math.floor(total)) * 10);
+    const base = String(m).padStart(2, "0") + ":" + String(sec).padStart(2, "0");
+    return tenths ? base + "." + tenths : base;
+  }
+
+  function decisionBadge(decision) {
+    const label = decision === "approved" ? "Approved" : decision === "feedback" ? "Feedback" : "Needs review";
+    const variant = decision === "approved" ? "default" : decision === "feedback" ? "destructive" : "secondary";
+    if (Badge) return e(Badge, { variant: variant }, label);
+    return e("span", { style: { fontSize: 11, fontWeight: 600 } }, label);
+  }
+
+  function ProgressBar(props) {
+    const total = props.total || 0;
+    if (!total) return null;
+    const aPct = Math.round(((props.approved || 0) / total) * 100);
+    const fPct = Math.round(((props.feedback || 0) / total) * 100);
+    return e(
+      "div",
+      { style: { display: "flex", flexDirection: "column", gap: 4 } },
+      e(
+        "div",
+        { className: "hsr-progress-track" },
+        aPct > 0 ? e("div", { className: "hsr-progress-approved", style: { width: aPct + "%" } }) : null,
+        fPct > 0 ? e("div", { className: "hsr-progress-feedback", style: { width: fPct + "%" } }) : null
+      ),
+      e(
+        "div",
+        { className: "hsr-meta-row" },
+        e("span", null, (props.approved || 0) + "/" + total + " approved"),
+        e("span", null, (props.feedback || 0) + " feedback · " + (props.open || 0) + " open")
+      )
+    );
+  }
+
+  function ScreeningRoomDashboardPage() {
+    const [snap, setSnap] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState("");
+    const [view, setView] = useState("projects");
+    const [query, setQuery] = useState("");
+    const [statusFilter, setStatusFilter] = useState("all");
+    const [selectedProject, setSelectedProject] = useState(null);
+    const [selectedEpisode, setSelectedEpisode] = useState(null);
+    const [selectedAssetId, setSelectedAssetId] = useState(null);
+    const [selectedVideoId, setSelectedVideoId] = useState(null);
+    const [reviews, setReviews] = useState([]);
+    const [reviewer, setReviewer] = useState("owner");
+    const [note, setNote] = useState("");
+    const [stampedTime, setStampedTime] = useState(null);
+    const [saving, setSaving] = useState(false);
+    const [formErr, setFormErr] = useState("");
+    const mediaRef = useRef(null);
+
+    const loadSnapshot = useCallback(async () => {
+      setLoading(true);
+      setError("");
+      try {
+        const data = await apiFetch("/snapshot");
+        setSnap(data);
+        if (data && data.config && data.config.default_reviewer && reviewer === "owner") {
+          setReviewer(data.config.default_reviewer);
+        }
+      } catch (err) {
+        setError(String((err && err.message) || err || "Failed to load Screening Room"));
+      } finally {
+        setLoading(false);
+      }
+    }, [reviewer]);
+
+    useEffect(() => {
+      loadSnapshot();
+    }, [loadSnapshot]);
+
+    const episodes = (snap && snap.episodes) || [];
+    const projects = (snap && snap.projects) || [];
+    const allAssets = (snap && snap.assets) || [];
+
+    const activeEpisode = useMemo(() => {
+      if (!selectedEpisode) return null;
+      return (
+        episodes.find(
+          (ep) => ep.episode_id === selectedEpisode && (!selectedProject || ep.project_id === selectedProject)
+        ) || null
+      );
+    }, [episodes, selectedProject, selectedEpisode]);
+
+    const activeAsset = useMemo(() => {
+      if (!selectedAssetId) return null;
+      if (activeEpisode) {
+        const hit = (activeEpisode.assets || []).find((a) => a.asset_id === selectedAssetId);
+        if (hit) return hit;
+      }
+      return allAssets.find((a) => a.asset_id === selectedAssetId) || null;
+    }, [activeEpisode, allAssets, selectedAssetId]);
+
+    const activeRev = useMemo(() => {
+      if (!activeAsset) return null;
+      const revs = activeAsset.revisions || [];
+      if (selectedVideoId) {
+        const hit = revs.find((r) => r.id === selectedVideoId);
+        if (hit) return hit;
+      }
+      return revs[0] || null;
+    }, [activeAsset, selectedVideoId]);
+
+    const loadReviews = useCallback(async (asset) => {
+      if (!asset || !asset.revisions || !asset.revisions.length) {
+        setReviews([]);
+        return;
+      }
+      const ids = asset.revisions.map((r) => r.id).join(",");
+      try {
+        const rows = await apiFetch("/reviews?videos=" + encodeURIComponent(ids) + "&limit=100");
+        setReviews(Array.isArray(rows) ? rows : []);
+      } catch {
+        setReviews([]);
+      }
+    }, []);
+
+    useEffect(() => {
+      if (activeAsset) loadReviews(activeAsset);
+    }, [activeAsset, loadReviews]);
+
+    async function submitAssetReview(decision) {
+      if (!activeRev) return;
+      if (decision === "feedback" && !note.trim()) {
+        setFormErr("Feedback requires a note.");
+        return;
+      }
+      setSaving(true);
+      setFormErr("");
+      try {
+        await apiFetch("/reviews", {
+          method: "POST",
+          body: {
+            video_id: activeRev.id,
+            version: activeRev.version,
+            decision: decision,
+            note: note.trim(),
+            time_s: stampedTime,
+            reviewer: reviewer.trim() || "owner",
+            source: "hermes-dashboard",
+          },
+        });
+        setNote("");
+        setStampedTime(null);
+        await loadSnapshot();
+        await loadReviews(activeAsset);
+      } catch (err) {
+        setFormErr(String((err && err.message) || err));
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    async function submitEpisodeGate(decision) {
+      if (!activeEpisode) return;
+      if (decision === "feedback" && !note.trim()) {
+        setFormErr("Requesting episode changes requires a note.");
+        return;
+      }
+      setSaving(true);
+      setFormErr("");
+      try {
+        await apiFetch("/episode-reviews", {
+          method: "POST",
+          body: {
+            project_id: activeEpisode.project_id,
+            episode_id: activeEpisode.episode_id,
+            decision: decision,
+            note: note.trim(),
+            reviewer: reviewer.trim() || "owner",
+            source: "hermes-dashboard",
+          },
+        });
+        setNote("");
+        await loadSnapshot();
+      } catch (err) {
+        setFormErr(String((err && err.message) || err));
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    async function triggerSync() {
+      setSaving(true);
+      try {
+        await apiFetch("/sync-kanban", { method: "POST", body: {} });
+        await loadSnapshot();
+      } catch (err) {
+        setError(String((err && err.message) || err));
+      } finally {
+        setSaving(false);
+      }
+    }
+
+    function Btn(label, onClick, variant, disabled) {
+      if (Button) {
+        return e(Button, { variant: variant || "outline", size: "sm", onClick: onClick, disabled: disabled }, label);
+      }
+      return e("button", { type: "button", onClick: onClick, disabled: disabled }, label);
+    }
+
+    if (loading && !snap) {
+      return e("div", { className: "hsr-root" }, e("p", null, "Loading Screening Room…"));
+    }
+
+    if (error && !snap) {
+      return e(
+        "div",
+        { className: "hsr-root" },
+        e("div", { className: "hsr-panel" }, e("strong", null, "Screening Room unavailable"), e("p", null, error), Btn("Retry", loadSnapshot, "default"))
+      );
+    }
+
+    // Asset Review Viewer
+    if (activeAsset && activeRev) {
+      const mediaUrl = withProfile(
+        API_BASE + "/media/" + encodeURIComponent(activeRev.id) + "?rev=" + encodeURIComponent(activeRev.version || "")
+      );
+      const siblings = activeEpisode ? activeEpisode.assets || [] : allAssets;
+      const idx = siblings.findIndex((a) => a.asset_id === activeAsset.asset_id);
+      const prevAsset = idx > 0 ? siblings[idx - 1] : null;
+      const nextAsset = idx >= 0 && idx < siblings.length - 1 ? siblings[idx + 1] : null;
+
+      return e(
+        "div",
+        { className: "hsr-root" },
+        e(
+          "div",
+          { className: "hsr-toolbar" },
+          e(
+            "div",
+            { className: "hsr-toolbar-group" },
+            Btn("← Back", () => { setSelectedAssetId(null); setSelectedVideoId(null); setFormErr(""); }, "ghost"),
+            e("strong", null, activeAsset.title),
+            decisionBadge(activeRev.review)
+          ),
+          e(
+            "div",
+            { className: "hsr-toolbar-group" },
+            prevAsset ? Btn("← Prev", () => { setSelectedAssetId(prevAsset.asset_id); setSelectedVideoId(prevAsset.latest_id); }, "outline") : null,
+            nextAsset ? Btn("Next →", () => { setSelectedAssetId(nextAsset.asset_id); setSelectedVideoId(nextAsset.latest_id); }, "outline") : null,
+            e("a", { href: mediaUrl + "&download=1", download: activeRev.filename, style: { fontSize: 12 } }, "Download")
+          )
+        ),
+        e(
+          "div",
+          { className: "hsr-viewer-grid" },
+          e(
+            "div",
+            { style: { display: "flex", flexDirection: "column", gap: 12 } },
+            e(
+              "div",
+              { className: "hsr-media-stage" },
+              activeRev.media_type === "video"
+                ? e("video", { key: activeRev.id + ":" + activeRev.version, ref: mediaRef, src: mediaUrl, controls: true, playsInline: true, preload: "metadata" })
+                : activeRev.media_type === "audio"
+                  ? e("div", { style: { padding: 16, background: "transparent" } }, e("audio", { key: activeRev.id, ref: mediaRef, src: mediaUrl, controls: true, style: { width: "100%" } }))
+                  : e("img", { src: mediaUrl, alt: activeRev.title || activeRev.filename })
+            ),
+            e(
+              "div",
+              { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 8 } },
+              e(
+                "div",
+                { className: "hsr-toolbar-group" },
+                (activeAsset.revisions || []).map((rev) =>
+                  e(
+                    "span",
+                    { key: rev.id },
+                    Btn(
+                      rev.revision + (rev.is_latest ? " (latest)" : ""),
+                      () => setSelectedVideoId(rev.id),
+                      rev.id === activeRev.id ? "default" : "secondary"
+                    )
+                  )
+                )
+              ),
+              e("div", { className: "hsr-meta-row" }, e("span", null, activeRev.filename + " · " + fmtBytes(activeRev.size))),
+              activeRev.note ? e("p", { style: { margin: 0, fontSize: 13, whiteSpace: "pre-wrap" } }, activeRev.note) : null
+            )
+          ),
+          e(
+            "div",
+            { style: { display: "flex", flexDirection: "column", gap: 12 } },
+            e(
+              "div",
+              { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 8 } },
+              e(
+                "div",
+                { className: "hsr-meta-row" },
+                e("strong", null, "Review " + activeRev.revision),
+                activeRev.media_type === "video" || activeRev.media_type === "audio"
+                  ? Btn(
+                      stampedTime !== null ? "At " + fmtSeconds(stampedTime) : "Stamp time",
+                      () => {
+                        if (mediaRef.current && Number.isFinite(mediaRef.current.currentTime)) {
+                          setStampedTime(Math.round(mediaRef.current.currentTime * 100) / 100);
+                        }
+                      },
+                      "outline"
+                    )
+                  : null
+              ),
+              Input
+                ? e(Input, { value: reviewer, onChange: (ev) => setReviewer(ev.target.value), placeholder: "Reviewer" })
+                : e("input", { value: reviewer, onChange: (ev) => setReviewer(ev.target.value), placeholder: "Reviewer" }),
+              e("textarea", {
+                className: "hsr-textarea",
+                value: note,
+                onChange: (ev) => setNote(ev.target.value),
+                placeholder: "Creative notes or requested changes…",
+              }),
+              formErr ? e("div", { style: { color: "#f87171", fontSize: 12 } }, formErr) : null,
+              e(
+                "div",
+                { className: "hsr-toolbar-group" },
+                Btn("Approve", () => submitAssetReview("approved"), "default", saving),
+                Btn("Send Feedback", () => submitAssetReview("feedback"), "secondary", saving)
+              )
+            ),
+            e(
+              "div",
+              { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 8 } },
+              e("strong", { style: { fontSize: 13 } }, "Review History (" + reviews.length + ")"),
+              reviews.length === 0
+                ? e("p", { className: "hsr-meta-row" }, "No reviews yet.")
+                : reviews.map((row) =>
+                    e(
+                      "div",
+                      { key: row.id, className: "hsr-history-item" },
+                      e(
+                        "div",
+                        { className: "hsr-meta-row" },
+                        e(
+                          "span",
+                          { style: { display: "flex", alignItems: "center", gap: 6 } },
+                          decisionBadge(row.decision),
+                          row.time_s !== null && row.time_s !== undefined
+                            ? Btn(
+                                "@ " + fmtSeconds(row.time_s),
+                                () => {
+                                  if (mediaRef.current) {
+                                    mediaRef.current.currentTime = Number(row.time_s);
+                                    mediaRef.current.play && mediaRef.current.play().catch(() => {});
+                                  }
+                                },
+                                "ghost"
+                              )
+                            : null
+                        ),
+                        e("span", null, row.reviewer + " · " + (row.created_utc || "").slice(0, 16).replace("T", " "))
+                      ),
+                      row.note ? e("div", { style: { whiteSpace: "pre-wrap" } }, row.note) : null
+                    )
+                  )
+            )
+          )
+        )
+      );
+    }
+
+    // Episode Gate & Assets view
+    if (activeEpisode && view === "projects") {
+      return e(
+        "div",
+        { className: "hsr-root" },
+        e(
+          "div",
+          { className: "hsr-toolbar" },
+          e(
+            "div",
+            { className: "hsr-toolbar-group" },
+            Btn("← Projects", () => { setSelectedEpisode(null); setFormErr(""); }, "ghost"),
+            e("strong", null, activeEpisode.title),
+            decisionBadge(activeEpisode.gate_decision)
+          ),
+          Btn("Refresh", loadSnapshot, "outline")
+        ),
+        e(
+          "div",
+          { className: "hsr-two-col" },
+          e(
+            "div",
+            { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 10 } },
+            e("strong", null, "Episode Gate"),
+            activeEpisode.description ? e("p", { style: { margin: 0, fontSize: 13 } }, activeEpisode.description) : null,
+            e(ProgressBar, {
+              approved: activeEpisode.approved_assets,
+              feedback: activeEpisode.feedback_assets,
+              open: activeEpisode.unreviewed_assets,
+              total: activeEpisode.asset_count,
+            }),
+            e("textarea", {
+              className: "hsr-textarea",
+              value: note,
+              onChange: (ev) => setNote(ev.target.value),
+              placeholder: "Episode gate decision note…",
+            }),
+            formErr ? e("div", { style: { color: "#f87171", fontSize: 12 } }, formErr) : null,
+            e(
+              "div",
+              { className: "hsr-toolbar-group" },
+              Btn("Approve Episode", () => submitEpisodeGate("approved"), "default", saving),
+              Btn("Request Changes", () => submitEpisodeGate("feedback"), "secondary", saving)
+            )
+          ),
+          e(
+            "div",
+            { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 8 } },
+            e("strong", null, "Kanban Pipeline"),
+            !activeEpisode.kanban
+              ? e("p", { className: "hsr-meta-row" }, "No linked Kanban board for this episode.")
+              : e(
+                  React.Fragment,
+                  null,
+                  e(
+                    "div",
+                    { className: "hsr-meta-row" },
+                    e("span", null, "Board: " + activeEpisode.kanban.board),
+                    e("span", null, activeEpisode.kanban.done_cards + "/" + activeEpisode.kanban.total_cards + " done")
+                  ),
+                  activeEpisode.kanban.gate_card
+                    ? e(
+                        "div",
+                        { className: "hsr-history-item" },
+                        e("strong", null, activeEpisode.kanban.gate_card.title),
+                        e("span", { className: "hsr-meta-row" }, "Status: " + activeEpisode.kanban.gate_card.status)
+                      )
+                    : null
+                )
+          )
+        ),
+        e(
+          "div",
+          { className: "hsr-grid" },
+          (activeEpisode.assets || []).map((asset) =>
+            e(
+              "button",
+              {
+                key: asset.asset_id,
+                type: "button",
+                className: "hsr-card",
+                onClick: () => {
+                  setSelectedAssetId(asset.asset_id);
+                  setSelectedVideoId(asset.latest_id);
+                },
+              },
+              e(
+                "div",
+                { className: "hsr-meta-row" },
+                e("strong", { style: { color: "inherit", fontSize: 14 } }, asset.title),
+                decisionBadge(asset.latest_review)
+              ),
+              asset.note ? e("div", { style: { fontSize: 12, opacity: 0.8 } }, asset.note.slice(0, 140)) : null,
+              e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))
+            )
+          )
+        )
+      );
+    }
+
+    // Home view: Projects & Episodes or All Assets
+    const q = query.trim().toLowerCase();
+    const filteredAssets = allAssets.filter((a) => {
+      if (statusFilter === "open" && a.latest_review) return false;
+      if (statusFilter === "feedback" && a.latest_review !== "feedback") return false;
+      if (statusFilter === "approved" && a.latest_review !== "approved") return false;
+      if (!q) return true;
+      return (a.title + " " + a.project_id + " " + a.episode_id + " " + (a.note || "")).toLowerCase().includes(q);
+    });
+
+    return e(
+      "div",
+      { className: "hsr-root" },
+      e(
+        "div",
+        { className: "hsr-toolbar" },
+        e(
+          "div",
+          { className: "hsr-toolbar-group" },
+          Btn("Projects", () => setView("projects"), view === "projects" ? "default" : "outline"),
+          Btn("All Assets (" + allAssets.length + ")", () => setView("assets"), view === "assets" ? "default" : "outline")
+        ),
+        e(
+          "div",
+          { className: "hsr-toolbar-group" },
+          Input
+            ? e(Input, { value: query, onChange: (ev) => setQuery(ev.target.value), placeholder: "Search…", style: { width: 200 } })
+            : e("input", { value: query, onChange: (ev) => setQuery(ev.target.value), placeholder: "Search…" }),
+          Btn("All", () => setStatusFilter("all"), statusFilter === "all" ? "secondary" : "ghost"),
+          Btn("Open", () => setStatusFilter("open"), statusFilter === "open" ? "secondary" : "ghost"),
+          Btn("Feedback", () => setStatusFilter("feedback"), statusFilter === "feedback" ? "secondary" : "ghost"),
+          Btn("Approved", () => setStatusFilter("approved"), statusFilter === "approved" ? "secondary" : "ghost"),
+          Btn("Sync Kanban", triggerSync, "outline", saving),
+          Btn("Refresh", loadSnapshot, "outline")
+        )
+      ),
+      Separator ? e(Separator, null) : null,
+      view === "projects"
+        ? projects.length === 0
+          ? e("div", { className: "hsr-panel" }, "No screening projects yet. Configure library_root or publish an asset via screening_publish_asset.")
+          : projects.map((proj) =>
+              e(
+                "div",
+                { key: proj.project_id, style: { display: "flex", flexDirection: "column", gap: 10 } },
+                e(
+                  "div",
+                  { className: "hsr-meta-row" },
+                  e("strong", { style: { fontSize: 15, color: "inherit" } }, proj.title),
+                  e("span", null, proj.episode_count + " episodes · " + proj.asset_count + " assets")
+                ),
+                e(
+                  "div",
+                  { className: "hsr-grid" },
+                  (proj.episodes || [])
+                    .filter((ep) => !q || (ep.title + " " + ep.episode_id + " " + (ep.description || "")).toLowerCase().includes(q))
+                    .map((ep) =>
+                      e(
+                        "button",
+                        {
+                          key: ep.project_id + ":" + ep.episode_id,
+                          type: "button",
+                          className: "hsr-card",
+                          onClick: () => {
+                            setSelectedProject(ep.project_id);
+                            setSelectedEpisode(ep.episode_id);
+                          },
+                        },
+                        e(
+                          "div",
+                          { className: "hsr-meta-row" },
+                          e("strong", { style: { color: "inherit" } }, ep.code),
+                          decisionBadge(ep.gate_decision)
+                        ),
+                        e("div", { style: { fontWeight: 600, fontSize: 14 } }, ep.title),
+                        e(ProgressBar, {
+                          approved: ep.approved_assets,
+                          feedback: ep.feedback_assets,
+                          open: ep.unreviewed_assets,
+                          total: ep.asset_count,
+                        })
+                      )
+                    )
+                )
+              )
+            )
+        : e(
+            "div",
+            { className: "hsr-grid" },
+            filteredAssets.map((asset) =>
+              e(
+                "button",
+                {
+                  key: asset.asset_id,
+                  type: "button",
+                  className: "hsr-card",
+                  onClick: () => {
+                    setSelectedProject(asset.project_id);
+                    setSelectedEpisode(asset.episode_id);
+                    setSelectedAssetId(asset.asset_id);
+                    setSelectedVideoId(asset.latest_id);
+                  },
+                },
+                e(
+                  "div",
+                  { className: "hsr-meta-row" },
+                  e("span", null, asset.project_id + " / " + asset.episode_id),
+                  decisionBadge(asset.latest_review)
+                ),
+                e("div", { style: { fontWeight: 600, fontSize: 14 } }, asset.title),
+                e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))
+              )
+            )
+          )
+    );
+  }
+
+  if (window.__HERMES_PLUGINS__ && typeof window.__HERMES_PLUGINS__.register === "function") {
+    window.__HERMES_PLUGINS__.register(PLUGIN_ID, ScreeningRoomDashboardPage);
+  }
+})();

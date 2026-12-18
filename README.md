@@ -1,0 +1,128 @@
+# Hermes Screening Room
+
+A private media review and approval room plugin for **Hermes Desktop**, **Hermes Web Dashboard**, and **Hermes Agent**.
+
+Organize rendered **video**, **audio**, and **image** deliverables into **Projects → Episodes / Gates → Assets → Revisions**, review cuts with timestamped feedback in an append-only SQLite ledger, surface inline review cards in chat (`::screening{...}`), and enrich episodes with strictly read-only **Hermes Kanban** pipeline state.
+
+## Highlights
+
+- **Native Hermes Desktop surface (`desktop/plugin.js`)**: Single-file uncompiled ESM built purely on `@hermes/plugin-sdk` primitives and `--ui-*` design tokens — adapts automatically to Classic and Portal Redesign shells as well as Light, Dark, and custom themes.
+- **Projects → Episodes (Gates) → Assets → Revisions**:
+  - **Projects & Episodes Home**: Progress bars (`approved / feedback / open`), gate decision badges, and live Kanban pipeline summaries.
+  - **Episode Gate View**: Episode-level `Approve Episode` / `Request Changes` approval ledger, canonical drop folder quick-reveal, and read-only Kanban gate & upstream dependency status.
+  - **Asset Review Viewer**: Seekable `<video>` / `<audio>` streaming (`hermes-media://` on Electron with Range-capable HTTP fallback), inline image preview, playback speed controls (`0.5x`–`1.5x`), revision switcher (`v1`, `v2`, …), keyboard asset navigation (`←` / `→`), **Stamp time** button, and clickable timestamp pills in review history that seek the player directly.
+- **Deep Hermes Integrations**:
+  - **Status bar badge**: Shows count of assets awaiting review or with pending feedback; clicks straight into Screening Room.
+  - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OK`, `EP01 FB`, `2/3 rev`).
+  - **Inline Chat Review Cards**: Emit `::screening{project="..." episode="..." asset="..." video="..."}` in chat to render an interactive review card with a one-click jump into the asset viewer.
+  - **Command Palette & Hotkey**: `Mod+Alt+S` opens Screening Room; palette actions for creating episodes and syncing Kanban boards.
+  - **Settings ▸ Plugins**: Native configuration form backed by `plugin.yaml`'s `config_schema` plus local reviewer name preferences.
+- **Hermes Web Dashboard tab (`dashboard/dist/index.js`)**: Full browser review experience backed by the same FastAPI router (`/api/plugins/screening-room/`).
+- **Agent Tools & Bundled Skill (`skills/screening-room/SKILL.md`)**: Agents can publish revisions atomically, create episode drop folders, sync Kanban boards, and read human feedback — while human approval authority remains strictly in the UI.
+
+## Installation
+
+### Hermes Desktop (One-Click Deep Link)
+
+```text
+hermes://plugin/install?url=https://github.com/ianlintner/hermes-screening-room
+```
+
+### Hermes CLI
+
+```bash
+hermes plugins install https://github.com/ianlintner/hermes-screening-room
+hermes plugins enable screening-room
+```
+
+Or clone and symlink for local development:
+
+```bash
+git clone https://github.com/ianlintner/hermes-screening-room.git
+ln -s "$PWD/hermes-screening-room" ~/.hermes/plugins/screening-room
+hermes plugins validate ~/.hermes/plugins/screening-room
+hermes plugins doctor ~/.hermes/plugins/screening-room
+```
+
+## Configuration
+
+All settings are optional and configurable in **Settings ▸ Plugins ▸ Screening Room ▸ Agent settings** (or via environment variables):
+
+| Setting (`config_schema`) | Environment Variable | Default | Description |
+| --- | --- | --- | --- |
+| `library_root` | `HERMES_SCREENING_LIBRARY_ROOT` | `<hermes_home>/plugin-data/screening-room/library` | Root directory containing `projects/<project>/episodes/<episode>/assets/`. |
+| `reviews_db` | `HERMES_SCREENING_REVIEWS_DB` | `<hermes_home>/plugin-data/screening-room/reviews.sqlite3` | Append-only SQLite WAL database storing asset & episode gate reviews. |
+| `kanban_boards_dir` | `HERMES_SCREENING_KANBAN_BOARDS_DIR` | `<hermes_home>/kanban/boards` | Hermes Kanban boards directory for read-only gate enrichment & episode auto-provisioning. |
+| `default_project` | `HERMES_SCREENING_DEFAULT_PROJECT` | `""` | Default project slug when creating episodes or publishing assets. |
+| `default_reviewer` | `HERMES_SCREENING_DEFAULT_REVIEWER` | `"owner"` | Default reviewer display label pre-filled in review forms. |
+| `auto_sync_kanban` | `HERMES_SCREENING_AUTO_SYNC_KANBAN` | `true` | Auto-provision episode drop folders when new episode cards appear on linked Kanban boards. |
+| `scan_legacy_globs` | `HERMES_SCREENING_SCAN_LEGACY_GLOBS` | `false` | Optionally scan legacy `ep*-r*/review/*`, `ep*-look-*/reel/*`, and `spikes/*/cut/*` folders under `library_root`. |
+
+## Library Layout
+
+```text
+<library_root>/
+  projects/
+    <project_id>/
+      project.json                  # { "project_id", "title", "description", "kanban_board" }
+      episodes/
+        <episode_id>/
+          episode.json              # { "project_id", "episode_id", "code", "title", "description" }
+          assets/
+            main-cut-v1.mp4
+            main-cut-v2.mp4
+            asset.json              # optional sidecar metadata & per-file notes
+            thumbnails/
+              hero-v1.png
+```
+
+Supported media formats:
+- **Video**: `.mp4`, `.webm`, `.mov`, `.mkv`
+- **Audio**: `.mp3`, `.wav`, `.m4a`, `.ogg`, `.flac`, `.opus`
+- **Image**: `.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`
+
+## Agent Tools & Inline Chat Cards
+
+| Tool | Purpose |
+| --- | --- |
+| `screening_list_projects` | List projects, episodes, asset counts, and approval progress. |
+| `screening_get_episode` | Inspect one episode's assets, revisions, gate history, and Kanban pipeline. |
+| `screening_list_reviews` | Read timestamped asset feedback or episode gate decisions from SQLite. |
+| `screening_publish_asset` | Atomically copy a media file as the next revision (`v1`, `v2`, …) and return a `::screening{...}` chat card directive. |
+| `screening_create_episode` | Create or update an episode drop folder and `episode.json` manifest. |
+| `screening_sync_kanban` | Trigger an immediate read-only scan of linked Hermes Kanban boards. |
+
+When an agent publishes a new revision with `screening_publish_asset`, it returns an inline directive:
+
+```text
+::screening{project="my-show" episode="ep01" asset="a1b2c3d4e5f60708" video="9f8e7d6c5b4a3210"}
+```
+
+Paste that line in chat and Hermes Desktop renders an interactive review card that jumps directly to the revision in Screening Room.
+
+## Security & Architecture Invariants
+
+- **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.
+- **Strict containment**: Media scanning and streaming reject symlinks and paths resolving outside `library_root`. Review submissions verify the revision version hash (`409 Conflict` if a file changed on disk).
+- **Read-only Kanban access**: Kanban SQLite databases are opened strictly with `?mode=ro` and only for explicitly declared board slugs.
+- **SDK-clean Desktop surface**: Zero raw `window.hermesDesktop` bridge access, zero `eval`/script injection, zero app-internal DOM scraping.
+
+## Development & Testing
+
+```bash
+# Python tests (core, SQLite ledger, Kanban read-only sync, FastAPI router & Range 206)
+python3 -m unittest discover -s tests -p "test_*.py" -v
+
+# Node syntax & Desktop/Dashboard surface tests
+node --check desktop/plugin.js
+node --check dashboard/dist/index.js
+node --test tests/test_desktop_plugin.mjs
+
+# Official Hermes catalog & runtime validation
+hermes plugins validate .
+hermes plugins doctor .
+```
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,517 @@
+"""FastAPI router for Hermes Screening Room, mounted at ``/api/plugins/screening-room/``.
+
+Provides:
+- Read endpoints for status, projects, episodes, assets, revisions, Kanban badges,
+  and append-only review feeds.
+- Write endpoints for human review decisions (asset revisions & episode gates),
+  creating projects/episodes, and triggering read-only Kanban sync.
+- HTTP Range-capable media streaming (`/media/{video_id}`) for Web Dashboard
+  and direct browser playback with strict containment & version checks.
+- Base64 data-URL image preview endpoint (`/media-data/{video_id}`) so Desktop
+  plugins work seamlessly on local, remote, and OAuth gateways without raw
+  bridge access.
+- WebSocket `/events` hub for live updates alongside `broadcast_plugin_event`.
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import importlib.util
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+from fastapi import APIRouter, Body, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, StreamingResponse
+
+PLUGIN_DIR = Path(__file__).resolve().parent.parent
+MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024
+
+
+def _load_core():
+    """Import screening_room package from PLUGIN_DIR cleanly even under file-loaded routers."""
+    pkg_name = "hermes_screening_room_core"
+    if pkg_name not in sys.modules:
+        pkg_dir = PLUGIN_DIR / "screening_room"
+        spec = importlib.util.spec_from_file_location(
+            pkg_name,
+            pkg_dir / "__init__.py",
+            submodule_search_locations=[str(pkg_dir)],
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load screening_room from {pkg_dir}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = mod
+        spec.loader.exec_module(mod)
+
+    def _sub(name: str):
+        full = f"{pkg_name}.{name}"
+        if full not in sys.modules:
+            spec = importlib.util.spec_from_file_location(full, PLUGIN_DIR / "screening_room" / f"{name}.py")
+            if spec is None or spec.loader is None:
+                raise RuntimeError(f"Could not load {full}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[full] = mod
+            spec.loader.exec_module(mod)
+        return sys.modules[full]
+
+    return _sub("config"), _sub("reviews"), _sub("kanban_sync"), _sub("catalog")
+
+
+class _EventHub:
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+
+    async def connect(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._clients.add(ws)
+
+    def disconnect(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, event: str, payload: dict[str, Any] | None = None) -> None:
+        frame = {"event": event, **(payload or {})}
+        dead: list[WebSocket] = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_json(frame)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+        try:
+            from hermes_cli.plugin_events import broadcast_plugin_event  # type: ignore
+
+            broadcast_plugin_event("screening-room", event, payload or {})
+        except Exception:
+            pass
+
+
+_hub = _EventHub()
+router = APIRouter()
+
+_RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+_CHUNK_SIZE = 1024 * 256
+
+
+def _cfg():
+    config_mod, _, _, _ = _load_core()
+    return config_mod.load_screening_config()
+
+
+def _maybe_sync(cfg: Any, *, force: bool = False, board: str | None = None) -> list[dict[str, Any]]:
+    if not force and not cfg.auto_sync_kanban:
+        return []
+    _, _, kanban_mod, _ = _load_core()
+    try:
+        return kanban_mod.sync_kanban_events(
+            cfg.library_root,
+            boards_dir=cfg.kanban_boards_dir,
+            state_path=cfg.kanban_sync_state,
+            board_filter=board,
+            force=force,
+        )
+    except Exception:
+        return []
+
+
+@router.get("/status")
+async def get_status() -> dict[str, Any]:
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    await asyncio.to_thread(_maybe_sync, cfg)
+    snap = await asyncio.to_thread(catalog_mod.build_hierarchy, cfg)
+    return {
+        "ok": True,
+        "plugin": "screening-room",
+        "config": cfg.to_public_dict(),
+        "summary": snap["summary"],
+        "library_exists": cfg.library_root.is_dir(),
+        "reviews_db_exists": cfg.reviews_db.is_file(),
+    }
+
+
+@router.get("/snapshot")
+async def get_snapshot() -> dict[str, Any]:
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    await asyncio.to_thread(_maybe_sync, cfg)
+    snap = await asyncio.to_thread(catalog_mod.build_hierarchy, cfg)
+    return {
+        "config": cfg.to_public_dict(),
+        "summary": snap["summary"],
+        "projects": snap["projects"],
+        "episodes": snap["episodes"],
+        "assets": snap["assets"],
+        "kanban_badges": snap["kanban_badges"],
+    }
+
+
+@router.get("/projects")
+async def list_projects() -> list[dict[str, Any]]:
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    await asyncio.to_thread(_maybe_sync, cfg)
+    snap = await asyncio.to_thread(catalog_mod.build_hierarchy, cfg)
+    return snap["projects"]
+
+
+@router.post("/projects")
+async def create_project(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _, _, kanban_mod, _ = _load_core()
+    cfg = _cfg()
+    project_id = str(body.get("project_id") or "").strip()
+    title = str(body.get("title") or "").strip() or None
+    description = str(body.get("description") or "").strip()
+    kanban_board = str(body.get("kanban_board") or "").strip() or None
+    try:
+        proj_path, action = await asyncio.to_thread(
+            kanban_mod.ensure_project,
+            cfg.library_root,
+            project_id,
+            title=title,
+            description=description,
+            kanban_board=kanban_board,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await _hub.broadcast("updated", {"reason": "project_created", "project_id": project_id})
+    return {"action": action, "project_id": project_id, "folder": str(proj_path)}
+
+
+@router.get("/episodes")
+async def list_episodes(
+    project: str | None = Query(default=None),
+    episode: str | None = Query(default=None),
+) -> Any:
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    await asyncio.to_thread(_maybe_sync, cfg)
+    snap = await asyncio.to_thread(catalog_mod.build_hierarchy, cfg)
+    eps = snap["episodes"]
+    if project:
+        eps = [e for e in eps if e["project_id"] == project]
+    if episode:
+        eps = [e for e in eps if e["episode_id"] == episode]
+        if not eps:
+            raise HTTPException(status_code=404, detail="Episode not found")
+        return eps[0]
+    return eps
+
+
+@router.post("/episodes")
+async def create_episode(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _, _, kanban_mod, _ = _load_core()
+    cfg = _cfg()
+    project_id = str(body.get("project_id") or cfg.default_project or "").strip()
+    episode_id = str(body.get("episode_id") or "").strip()
+    if not project_id or not episode_id:
+        raise HTTPException(status_code=400, detail="project_id and episode_id are required")
+    try:
+        ep_path, action = await asyncio.to_thread(
+            kanban_mod.ensure_episode_folder,
+            cfg.library_root,
+            project_id,
+            episode_id,
+            title=str(body.get("title") or "").strip() or None,
+            code=str(body.get("code") or "").strip() or None,
+            kind=str(body.get("kind") or "Episode").strip() or "Episode",
+            description=str(body.get("description") or "").strip() or None,
+            kanban_board=str(body.get("kanban_board") or "").strip() or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await _hub.broadcast(
+        "updated",
+        {"reason": "episode_created", "project_id": project_id, "episode_id": episode_id},
+    )
+    return {
+        "action": action,
+        "project_id": project_id,
+        "episode_id": episode_id,
+        "folder": str(ep_path),
+        "assets_dir": str(ep_path / "assets"),
+    }
+
+
+@router.get("/assets")
+async def list_assets(
+    project: str | None = Query(default=None),
+    episode: str | None = Query(default=None),
+) -> list[dict[str, Any]]:
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    snap = await asyncio.to_thread(catalog_mod.build_hierarchy, cfg)
+    rows = snap["assets"]
+    if project:
+        rows = [a for a in rows if a["project_id"] == project]
+    if episode:
+        rows = [a for a in rows if a["episode_id"] == episode]
+    return rows
+
+
+@router.get("/kanban-badges")
+async def get_kanban_badges() -> dict[str, Any]:
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    snap = await asyncio.to_thread(catalog_mod.build_hierarchy, cfg)
+    return {"badges": snap["kanban_badges"]}
+
+
+@router.get("/reviews")
+async def get_reviews(
+    video: str | None = Query(default=None),
+    videos: str | None = Query(default=None),
+    version: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=2000),
+) -> list[dict[str, Any]]:
+    _, reviews_mod, _, _ = _load_core()
+    cfg = _cfg()
+    video_ids = [v.strip() for v in videos.split(",") if v.strip()] if videos else None
+    return await asyncio.to_thread(
+        reviews_mod.list_reviews,
+        cfg.reviews_db,
+        video_id=video,
+        video_ids=video_ids,
+        version=version,
+        limit=limit,
+    )
+
+
+@router.post("/reviews")
+async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _, reviews_mod, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    video_id = str(body.get("video_id") or "").strip()
+    version = str(body.get("version") or "").strip()
+    if not video_id:
+        raise HTTPException(status_code=400, detail="video_id is required")
+
+    cat = await asyncio.to_thread(catalog_mod.scan_catalog, cfg)
+    item = cat.get(video_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Media asset revision not found")
+    _, meta = item
+    if version and version != meta["version"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Media file changed on disk; reload before submitting review.",
+        )
+
+    try:
+        row = await asyncio.to_thread(
+            reviews_mod.add_review,
+            cfg.reviews_db,
+            video_id=video_id,
+            version=meta["version"],
+            decision=body.get("decision"),
+            note=body.get("note", ""),
+            time_s=body.get("time_s"),
+            reviewer=body.get("reviewer") or cfg.default_reviewer,
+            source=str(body.get("source") or "hermes-ui"),
+            title=meta.get("title", ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await _hub.broadcast(
+        "review.created",
+        {
+            "video_id": video_id,
+            "asset_id": meta["asset_id"],
+            "project_id": meta["project_id"],
+            "episode_id": meta["episode_id"],
+            "decision": row["decision"],
+        },
+    )
+    return row
+
+
+@router.get("/episode-reviews")
+async def get_episode_reviews(
+    project: str | None = Query(default=None),
+    episode: str | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=2000),
+) -> list[dict[str, Any]]:
+    _, reviews_mod, _, _ = _load_core()
+    cfg = _cfg()
+    return await asyncio.to_thread(
+        reviews_mod.list_episode_reviews,
+        cfg.reviews_db,
+        project_id=project,
+        episode_id=episode,
+        limit=limit,
+    )
+
+
+@router.post("/episode-reviews")
+async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    _, reviews_mod, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    project_id = str(body.get("project_id") or "").strip()
+    episode_id = str(body.get("episode_id") or "").strip()
+    if not project_id or not episode_id:
+        raise HTTPException(status_code=400, detail="project_id and episode_id are required")
+
+    snap = await asyncio.to_thread(catalog_mod.build_hierarchy, cfg)
+    ep_match = next((e for e in snap["episodes"] if e["project_id"] == project_id and e["episode_id"] == episode_id), None)
+    if not ep_match:
+        raise HTTPException(status_code=404, detail="Episode not found")
+
+    try:
+        row = await asyncio.to_thread(
+            reviews_mod.add_episode_review,
+            cfg.reviews_db,
+            project_id=project_id,
+            episode_id=episode_id,
+            decision=body.get("decision"),
+            note=body.get("note", ""),
+            reviewer=body.get("reviewer") or cfg.default_reviewer,
+            source=str(body.get("source") or "hermes-ui"),
+            title=ep_match.get("title", ""),
+            gate_card_id=((ep_match.get("kanban") or {}).get("gate_card") or {}).get("id"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    await _hub.broadcast(
+        "episode_review.created",
+        {"project_id": project_id, "episode_id": episode_id, "decision": row["decision"]},
+    )
+    return row
+
+
+@router.post("/sync-kanban")
+async def sync_kanban(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    cfg = _cfg()
+    board = str((body or {}).get("board") or "").strip() or None
+    actions = await asyncio.to_thread(_maybe_sync, cfg, force=True, board=board)
+    if actions:
+        await _hub.broadcast("updated", {"reason": "kanban_sync", "count": len(actions)})
+    return {"synced": len(actions), "actions": actions}
+
+
+@router.get("/media-data/{video_id}")
+async def get_media_data_url(
+    video_id: str,
+    rev: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """Return a base64 data URL for image assets (works over any Desktop gateway transport)."""
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    cat = await asyncio.to_thread(catalog_mod.scan_catalog, cfg)
+    item = cat.get(video_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Media not found")
+    path, meta = item
+    if rev and rev != meta["version"]:
+        raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
+    if meta["media_type"] != "image":
+        raise HTTPException(status_code=400, detail="media-data endpoint is for image assets only")
+    size = path.stat().st_size
+    if size > MAX_IMAGE_DATA_URL_BYTES:
+        raise HTTPException(status_code=413, detail="Image exceeds 16 MB inline preview limit")
+    raw = await asyncio.to_thread(path.read_bytes)
+    b64 = base64.b64encode(raw).decode("ascii")
+    return {
+        "video_id": video_id,
+        "mime_type": meta["mime_type"],
+        "data_url": f"data:{meta['mime_type']};base64,{b64}",
+    }
+
+
+@router.get("/media/{video_id}")
+async def stream_media(
+    video_id: str,
+    request: Request,
+    rev: str | None = Query(default=None),
+    download: bool = Query(default=False),
+):
+    """Stream media with HTTP 206 Range support for video/audio scrubbing in Web UI."""
+    _, _, _, catalog_mod = _load_core()
+    cfg = _cfg()
+    cat = await asyncio.to_thread(catalog_mod.scan_catalog, cfg)
+    item = cat.get(video_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Media not found")
+    path, meta = item
+    if rev and rev != meta["version"]:
+        raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
+
+    mime = meta["mime_type"]
+    disposition = f'attachment; filename="{meta["filename"]}"' if download else f'inline; filename="{meta["filename"]}"'
+    file_size = path.stat().st_size
+    range_header = request.headers.get("range")
+
+    if not range_header:
+        return FileResponse(
+            path,
+            media_type=mime,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Disposition": disposition,
+                "Cache-Control": "no-store",
+            },
+        )
+
+    m = _RANGE_RE.match(range_header.strip())
+    if not m:
+        raise HTTPException(status_code=416, detail="Invalid Range header")
+
+    start_s, end_s = m.group(1), m.group(2)
+    if start_s == "" and end_s == "":
+        raise HTTPException(status_code=416, detail="Empty Range header")
+
+    if start_s == "":
+        suffix = int(end_s)
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+
+    if start >= file_size or start > end:
+        raise HTTPException(
+            status_code=416,
+            detail="Requested Range Not Satisfiable",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+    end = min(end, file_size - 1)
+    content_length = end - start + 1
+
+    def _iter_file():
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            remaining = content_length
+            while remaining > 0:
+                chunk = fh.read(min(_CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(
+        _iter_file(),
+        status_code=206,
+        media_type=mime,
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(content_length),
+            "Content-Disposition": disposition,
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.websocket("/events")
+async def ws_events(websocket: WebSocket) -> None:
+    await _hub.connect(websocket)
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        _hub.disconnect(websocket)
+    except Exception:
+        _hub.disconnect(websocket)
