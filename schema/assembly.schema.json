@@ -1,0 +1,267 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hermes-screening-room.invalid/schemas/assembly.schema.json",
+  "title": "Hermes Screening Room assembly contract (assembly/v1)",
+  "description": "Closed-object structural schema for the frozen assembly/receipt contract. Semantic rules live in screening_room/assembly_contract.py.",
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,95}$"
+    },
+    "hash": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "hex16": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{16}$"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240
+    },
+    "nat": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "positive": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "project_id",
+        "episode_id",
+        "asset_id",
+        "video_id",
+        "revision",
+        "version",
+        "sha256",
+        "role"
+      ],
+      "properties": {
+        "project_id": {"$ref": "#/$defs/id"},
+        "episode_id": {"$ref": "#/$defs/id"},
+        "asset_id": {"$ref": "#/$defs/hex16"},
+        "video_id": {"$ref": "#/$defs/hex16"},
+        "revision": {"type": "string", "pattern": "^v[1-9][0-9]*$"},
+        "version": {"type": "string", "pattern": "^[0-9a-f]+-[0-9a-f]+$"},
+        "sha256": {"$ref": "#/$defs/hash"},
+        "role": {"enum": ["source", "image", "master", "review"]}
+      }
+    },
+    "nullablePin": {
+      "anyOf": [{"$ref": "#/$defs/pin"}, {"type": "null"}]
+    },
+    "take": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "clip", "recipe_sha256", "audio", "mix_sha256", "inputs"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "clip": {"$ref": "#/$defs/nullablePin"},
+        "recipe_sha256": {
+          "anyOf": [{"$ref": "#/$defs/hash"}, {"type": "null"}]
+        },
+        "audio": {"enum": ["locked", "embedded", "silent"]},
+        "mix_sha256": {
+          "anyOf": [{"$ref": "#/$defs/hash"}, {"type": "null"}]
+        },
+        "inputs": {
+          "type": "array",
+          "maxItems": 16384,
+          "items": {"$ref": "#/$defs/hash"}
+        }
+      }
+    },
+    "frame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "image", "offset", "take_id"],
+      "properties": {
+        "role": {"enum": ["reference", "start", "end", "poster", "sample"]},
+        "image": {"$ref": "#/$defs/nullablePin"},
+        "offset": {
+          "anyOf": [{"$ref": "#/$defs/nat"}, {"type": "null"}]
+        },
+        "take_id": {
+          "anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]
+        }
+      }
+    },
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["board", "card"],
+      "properties": {
+        "board": {"$ref": "#/$defs/id"},
+        "card": {"$ref": "#/$defs/id"}
+      }
+    },
+    "part": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "kind",
+        "title",
+        "group",
+        "frames",
+        "selected",
+        "takes",
+        "keyframes",
+        "producers"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "kind": {"enum": ["intro", "scene", "card", "bumper", "outro"]},
+        "title": {"$ref": "#/$defs/text"},
+        "group": {
+          "anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]
+        },
+        "frames": {
+          "anyOf": [{"$ref": "#/$defs/positive"}, {"type": "null"}]
+        },
+        "selected": {
+          "anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]
+        },
+        "takes": {
+          "type": "array",
+          "maxItems": 16384,
+          "items": {"$ref": "#/$defs/take"}
+        },
+        "keyframes": {
+          "type": "array",
+          "maxItems": 16384,
+          "items": {"$ref": "#/$defs/frame"}
+        },
+        "producers": {
+          "type": "array",
+          "maxItems": 16384,
+          "items": {"$ref": "#/$defs/producer"}
+        }
+      }
+    },
+    "assembly": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "project_id",
+        "episode_id",
+        "revision_id",
+        "parent_id",
+        "fps",
+        "placements",
+        "operation_id",
+        "reason",
+        "author_card"
+      ],
+      "properties": {
+        "schema": {"const": "assembly/v1"},
+        "project_id": {"$ref": "#/$defs/id"},
+        "episode_id": {"$ref": "#/$defs/id"},
+        "revision_id": {"$ref": "#/$defs/id"},
+        "parent_id": {
+          "anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]
+        },
+        "fps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["num", "den"],
+          "properties": {
+            "num": {"$ref": "#/$defs/positive"},
+            "den": {"$ref": "#/$defs/positive"}
+          }
+        },
+        "placements": {
+          "type": "array",
+          "maxItems": 16384,
+          "items": {"$ref": "#/$defs/part"}
+        },
+        "operation_id": {"$ref": "#/$defs/id"},
+        "reason": {"$ref": "#/$defs/text"},
+        "author_card": {"$ref": "#/$defs/id"}
+      }
+    },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frame", "pts", "step"],
+      "properties": {
+        "frame": {"$ref": "#/$defs/nat"},
+        "pts": {"$ref": "#/$defs/nat"},
+        "step": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "rendition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["media", "timescale", "origin_ticks", "runs"],
+      "properties": {
+        "media": {"$ref": "#/$defs/pin"},
+        "timescale": {"$ref": "#/$defs/positive"},
+        "origin_ticks": {"$ref": "#/$defs/nat"},
+        "runs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16384,
+          "items": {"$ref": "#/$defs/run"}
+        }
+      }
+    },
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "start", "end", "input_sha256"],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "start": {"$ref": "#/$defs/nat"},
+        "end": {"$ref": "#/$defs/positive"},
+        "input_sha256": {"$ref": "#/$defs/hash"}
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema",
+        "assembly_sha256",
+        "job_id",
+        "renderer",
+        "frames",
+        "ranges",
+        "master",
+        "review",
+        "qa_sha256",
+        "audio_sha256"
+      ],
+      "properties": {
+        "schema": {"const": "build/v1"},
+        "assembly_sha256": {"$ref": "#/$defs/hash"},
+        "job_id": {"$ref": "#/$defs/id"},
+        "renderer": {"$ref": "#/$defs/text"},
+        "frames": {"$ref": "#/$defs/positive"},
+        "ranges": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16384,
+          "items": {"$ref": "#/$defs/range"}
+        },
+        "master": {"$ref": "#/$defs/rendition"},
+        "review": {"$ref": "#/$defs/rendition"},
+        "qa_sha256": {"$ref": "#/$defs/hash"},
+        "audio_sha256": {"$ref": "#/$defs/hash"}
+      }
+    }
+  },
+  "oneOf": [
+    {"$ref": "#/$defs/assembly"},
+    {"$ref": "#/$defs/receipt"}
+  ]
+}

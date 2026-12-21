@@ -1,0 +1,24 @@
+{
+  "schema": "assembly/v1",
+  "project_id": "demo",
+  "episode_id": "pilot",
+  "revision_id": "r1",
+  "parent_id": null,
+  "fps": {"num": 30, "den": 1},
+  "placements": [
+    {
+      "id": "a",
+      "kind": "scene",
+      "title": "Draft scene",
+      "group": null,
+      "frames": null,
+      "selected": null,
+      "takes": [],
+      "keyframes": [],
+      "producers": []
+    }
+  ],
+  "operation_id": "init",
+  "reason": "Synthetic draft assembly with no selection or durations",
+  "author_card": "demo"
+}

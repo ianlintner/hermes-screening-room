@@ -1,0 +1,85 @@
+{
+  "schema": "assembly/v1",
+  "project_id": "demo",
+  "episode_id": "pilot",
+  "revision_id": "r1",
+  "parent_id": null,
+  "fps": {"num": 30, "den": 1},
+  "placements": [
+    {
+      "id": "a",
+      "kind": "scene",
+      "title": "First scene",
+      "group": "act-one",
+      "frames": 60,
+      "selected": "blue",
+      "takes": [
+        {
+          "id": "blue",
+          "clip": {
+            "project_id": "demo",
+            "episode_id": "pilot",
+            "asset_id": "a1b2c3d4e5f60708",
+            "video_id": "0f1e2d3c4b5a6978",
+            "revision": "v1",
+            "version": "a1-b2",
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "role": "source"
+          },
+          "recipe_sha256": null,
+          "audio": "embedded",
+          "mix_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "inputs": ["3333333333333333333333333333333333333333333333333333333333333333"]
+        }
+      ],
+      "keyframes": [
+        {
+          "role": "sample",
+          "image": null,
+          "offset": 10,
+          "take_id": "blue"
+        }
+      ],
+      "producers": [{"board": "board-1", "card": "card-1"}]
+    },
+    {
+      "id": "b",
+      "kind": "scene",
+      "title": "Second scene",
+      "group": "act-one",
+      "frames": 60,
+      "selected": "blue",
+      "takes": [
+        {
+          "id": "blue",
+          "clip": {
+            "project_id": "demo",
+            "episode_id": "pilot",
+            "asset_id": "a1b2c3d4e5f60708",
+            "video_id": "0f1e2d3c4b5a6978",
+            "revision": "v1",
+            "version": "a1-b2",
+            "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "role": "source"
+          },
+          "recipe_sha256": null,
+          "audio": "embedded",
+          "mix_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "inputs": ["3333333333333333333333333333333333333333333333333333333333333333"]
+        }
+      ],
+      "keyframes": [
+        {
+          "role": "sample",
+          "image": null,
+          "offset": 10,
+          "take_id": "blue"
+        }
+      ],
+      "producers": [{"board": "board-1", "card": "card-1"}]
+    }
+  ],
+  "operation_id": "init",
+  "reason": "Synthetic assembly for contract tests",
+  "author_card": "demo"
+}
