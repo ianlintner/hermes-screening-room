@@ -24,7 +24,10 @@ approval write or gate-semantics change is included.
   humans see a read-only timeline. Existing approval/gate semantics and the
   append-only review ledger are unchanged by this contract.
 - **Fixtures/tests** — synthetic-only fixtures in `tests/fixtures/`, tests in
-  `tests/test_assembly_contract.py` under existing `unittest` discovery.
+  `tests/test_assembly_contract.py` under existing `unittest` discovery. A
+  smoke/parity test loads the JSON Schema and checks its closed-field sets
+  against the Python validator so the two sources of truth cannot drift
+  unnoticed.
 
 ### Frozen invariants
 
@@ -43,7 +46,9 @@ approval write or gate-semantics change is included.
    `ticks = pts + (f - frame) * step`; seconds =
    `(ticks - origin_ticks) / timescale` must be nonnegative and strictly
    increasing across all frames, including across run boundaries. Master and
-   review renditions are evaluated independently.
+   review renditions are evaluated independently. Validation work is bounded:
+   monotonicity is checked analytically at run boundaries (O(runs), not
+   O(frames)), and `receipt.frames` is capped at `MAX_FRAMES` (1,000,000).
 6. Rejections are exhaustive and one-field-at-a-time in tests, including
    missing pin members, trailing junk, bool/float fields, duplicate IDs/keys,
    null selections, cross-episode and cross-project refs, broken timing runs,

@@ -16,6 +16,9 @@ from typing import Any, Mapping
 
 MAX_N = 9007199254740991
 MAX_ARRAY = 16384
+# Sane production ceiling for a single assembled timeline.  Keeps validation
+# work bounded on agent-generated input and caps canonical-receipt size.
+MAX_FRAMES = 1000000
 
 _ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,95}\Z")
 _HEX16_RE = re.compile(r"[0-9a-f]{16}\Z")
@@ -330,6 +333,10 @@ def _check_rendition(rendition: Any, where: str, *, role: str, assembly: Mapping
         if checked[i]["frame"] <= checked[i - 1]["frame"]:
             _bad(f"{where}.runs: frame indices must strictly increase")
 
+    # Within a run, ticks grow by a positive step on every frame, so seconds
+    # strictly increase unless a run boundary regresses.  Check each run's
+    # first frame against the previous run's last frame analytically: the work
+    # is O(runs), never O(total), even for a large (but capped) timeline.
     def ticks_at(frame: int) -> int:
         run = checked[0]
         for candidate in checked:
@@ -339,18 +346,18 @@ def _check_rendition(rendition: Any, where: str, *, role: str, assembly: Mapping
                 break
         return run["pts"] + (frame - run["frame"]) * run["step"]
 
-    previous: float | None = None
-    for frame in range(total):
-        ticks = ticks_at(frame)
-        if ticks < origin:
-            _bad(f"{where}: ticks before origin at frame {frame}")
-        seconds = (ticks - origin) / timescale
-        if previous is not None and seconds <= previous:
-            _bad(f"{where}: seconds must strictly increase at frame {frame}")
-        previous = seconds
     for run in checked:
         if run["frame"] >= total:
             _bad(f"{where}.runs: run frame outside the total frame count")
+        if run["pts"] < origin:
+            _bad(f"{where}: ticks before origin at run frame {run['frame']}")
+    for i in range(1, len(checked)):
+        current = checked[i]
+        last_ticks = ticks_at(current["frame"] - 1)
+        # timescale is positive, so strict increase of (ticks - origin) is
+        # equivalent to strict increase of seconds; integers avoid float drift.
+        if current["pts"] - origin <= last_ticks - origin:
+            _bad(f"{where}: seconds must strictly increase at run frame {current['frame']}")
 
 
 def _check_receipt_shape(receipt: Any) -> Mapping[str, Any]:
@@ -361,6 +368,8 @@ def _check_receipt_shape(receipt: Any) -> Mapping[str, Any]:
     _id(obj["job_id"], "receipt.job_id")
     _text(obj["renderer"], "receipt.renderer")
     _positive(obj["frames"], "receipt.frames")
+    if obj["frames"] > MAX_FRAMES:
+        _bad(f"receipt.frames: exceeds contract cap of {MAX_FRAMES}")
     ranges = _array(obj["ranges"], "receipt.ranges", min_items=1)
     for i, item in enumerate(ranges):
         entry = _object(item, _RANGE_FIELDS, f"receipt.ranges[{i}]")
@@ -381,9 +390,12 @@ def canonical_digest(doc: Mapping[str, Any]) -> str:
     Integers only are accepted by the validators; no self-hash field exists, so
     the digest is deterministic and non-recursive.
     """
-    encoded = json.dumps(
-        doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-    ).encode("utf-8")
+    try:
+        encoded = json.dumps(
+            doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"canonical_digest: document is not canonicalizable: {exc}") from None
     return hashlib.sha256(encoded).hexdigest()
 
 
