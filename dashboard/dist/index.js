@@ -21,6 +21,9 @@
 
   const PLUGIN_ID = "screening-room";
   const API_BASE = "/api/plugins/" + PLUGIN_ID;
+  const TOKEN_HEADER = "X-Hermes-Assembly-Token";
+  const PROFILE_HEADER = "X-Hermes-Assembly-Profile";
+  const TOKEN_RE = /^[0-9a-f]{64}$/;
 
   function selectedProfile() {
     try {
@@ -38,15 +41,62 @@
     return path + sep + "profile=" + encodeURIComponent(profile);
   }
 
+  function assemblyCapability() {
+    // The host injects the CLI-printed capability into the deep link; the
+    // SDK may also expose it directly. A profile NAME is metadata only and is
+    // never treated as a credential. Only a syntactically valid 64-hex token
+    // is accepted, so a malformed URL cannot produce a forged header.
+    let token = "";
+    try {
+      const params = new URLSearchParams(window.location.search || "");
+      token = (params.get("assembly_token") || "").trim();
+    } catch {}
+    if (!token) {
+      token = (SDK.assemblyToken || (SDK.config && SDK.config.assemblyToken) || "").trim();
+    }
+    if (!TOKEN_RE.test(token)) return null;
+    return { token: token, profile: selectedProfile() };
+  }
+
+  function assemblyHeaders(capability, extra) {
+    const headers = Object.assign({}, extra || {});
+    if (capability && capability.token) headers[TOKEN_HEADER] = capability.token;
+    if (capability && capability.profile) headers[PROFILE_HEADER] = capability.profile;
+    return headers;
+  }
+
+  // Media subresources cannot carry custom headers, so fetch the authorized
+  // bytes with the same capability and expose them as a short-lived object URL.
+  async function apiFetchBytes(path, capability) {
+    const url = withProfile(API_BASE + path);
+    const res = await fetch(url, {
+      method: "GET",
+      headers: assemblyHeaders(capability),
+      credentials: "same-origin",
+    });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    return res.blob();
+  }
+
   async function apiFetch(path, opts) {
     const url = withProfile(API_BASE + path);
-    if (SDK.apiFetch) {
-      return SDK.apiFetch(url, opts);
+    const requestOpts = opts || {};
+    if (requestOpts.assemblyCapability) {
+      requestOpts.headers = assemblyHeaders(requestOpts.assemblyCapability, requestOpts.headers);
+      delete requestOpts.assemblyCapability;
     }
+    if (SDK.apiFetch) {
+      return SDK.apiFetch(url, requestOpts);
+    }
+    const headers = Object.assign(
+      {},
+      requestOpts.headers || {},
+      requestOpts.body ? { "Content-Type": "application/json" } : {}
+    );
     const res = await fetch(url, {
-      method: (opts && opts.method) || "GET",
-      headers: opts && opts.body ? { "Content-Type": "application/json" } : undefined,
-      body: opts && opts.body ? JSON.stringify(opts.body) : undefined,
+      method: requestOpts.method || "GET",
+      headers: headers,
+      body: requestOpts.body ? JSON.stringify(requestOpts.body) : undefined,
       credentials: "same-origin",
     });
     if (!res.ok) {
@@ -94,7 +144,7 @@
       const episodeId = (params.get("episode_id") || "").trim();
       const revisionId = (params.get("rev") || "").trim();
       if (!projectId || !episodeId || !revisionId) return null;
-      return { projectId, episodeId, revisionId };
+      return { projectId, episodeId, revisionId, capability: assemblyCapability() };
     } catch {
       return null;
     }
@@ -112,15 +162,21 @@
   // never share a point. fps is presentation metadata, never a time source.
   function mapFrame(rendition, frame) {
     if (!rendition || !Number.isFinite(frame)) return null;
+    const timescale = Number(rendition.timescale);
+    const origin = Number(rendition.origin_ticks || 0);
+    if (!Number.isFinite(timescale) || timescale <= 0 || !Number.isFinite(origin)) return null;
     let run = null;
     for (const candidate of rendition.runs || []) {
-      if (Number(candidate.frame) <= frame && (!run || Number(candidate.frame) > Number(run.frame))) {
-        run = candidate;
-      }
+      const start = Number(candidate.frame);
+      const pts = Number(candidate.pts);
+      const step = Number(candidate.step);
+      if (!Number.isFinite(start) || !Number.isFinite(pts) || !Number.isFinite(step) || step <= 0) continue;
+      if (start <= frame && (!run || start > Number(run.frame))) run = { frame: start, pts: pts, step: step };
     }
     if (!run) return null;
-    const ticks = Number(run.pts) + (frame - Number(run.frame)) * Number(run.step);
-    return (ticks - Number(rendition.origin_ticks || 0)) / Number(rendition.timescale);
+    const ticks = run.pts + (frame - run.frame) * run.step;
+    const seconds = (ticks - origin) / timescale;
+    return Number.isFinite(seconds) ? seconds : null;
   }
 
   function timecode(seconds) {
@@ -190,19 +246,29 @@
     const [cursor, setCursor] = useState(0);
     const [inspected, setInspected] = useState(null);
     const [previewFrame, setPreviewFrame] = useState(null);
+    const [mediaUrl, setMediaUrl] = useState(null);
     const requestSeq = useRef(0);
     const mediaRef = useRef(null);
+    const mediaUrlRef = useRef(null);
+    const frameRef = useRef(null);
+    const capability = scope.capability;
 
     const revision = scope.revisionId;
 
     useEffect(() => {
+      if (!capability) {
+        setDoc(null);
+        setError("Host assembly capability is required.");
+        setLoading(false);
+        return () => {};
+      }
       const seq = ++requestSeq.current;
       let live = true;
       setLoading(true);
       setError("");
       Promise.all([
-        apiFetch(assemblyPath(scope, "/assemblies/" + encodeURIComponent(revision))),
-        apiFetch(assemblyPath(scope, "/assemblies")).catch(() => ({ items: [] })),
+        apiFetch(assemblyPath(scope, "/assemblies/" + encodeURIComponent(revision)), { assemblyCapability: capability }),
+        apiFetch(assemblyPath(scope, "/assemblies"), { assemblyCapability: capability }).catch(() => ({ items: [] })),
       ]).then(([view, list]) => {
         // A newer deep-link/draft request supersedes this response: the old
         // cut can never repaint after the newer draft arrives.
@@ -220,7 +286,7 @@
         if (live && seq === requestSeq.current) setLoading(false);
       });
       return () => { live = false; };
-    }, [scope.projectId, scope.episodeId, revision]);
+    }, [scope.projectId, scope.episodeId, revision, capability && capability.token, capability && capability.profile]);
 
     const parts = (doc && Array.isArray(doc.parts)) ? doc.parts : [];
     const rendition = doc ? doc.review : null;
@@ -228,7 +294,9 @@
     const timing = active ? partTiming(active, rendition) : { start: "--:--", end: "--:--" };
 
     useEffect(() => {
-      setPreviewFrame(active && active.start !== null ? active.start : null);
+      const frame = active && active.start !== null ? active.start : null;
+      frameRef.current = frame;
+      setPreviewFrame(frame);
     }, [active && active.id, revision]);
 
     function go(delta) {
@@ -251,43 +319,49 @@
     }
 
     function seek(delta) {
-      setPreviewFrame((f) => {
-        const base = Number.isFinite(f) ? f : 0;
-        return Math.max(0, base + delta);
-      });
+      // Compute the target once and use it for both the label and the player:
+      // reading the render-time `previewFrame` here seeks one frame behind.
+      const base = Number.isFinite(frameRef.current) ? frameRef.current : 0;
+      const next = Math.max(0, base + delta);
+      frameRef.current = next;
+      setPreviewFrame(next);
       if (mediaRef.current && Number.isFinite(mediaRef.current.currentTime)) {
-        const seconds = mapFrame(rendition, previewFrame);
+        const seconds = mapFrame(rendition, next);
         if (seconds !== null) mediaRef.current.currentTime = seconds;
       }
     }
 
     function openDiff(baseId) {
       if (!baseId) return;
-      apiFetch(assemblyPath(scope, "/assemblies/" + encodeURIComponent(revision) + "/diff") + "&base=" + encodeURIComponent(baseId))
+      apiFetch(assemblyPath(scope, "/assemblies/" + encodeURIComponent(revision) + "/diff") + "&base=" + encodeURIComponent(baseId), { assemblyCapability: capability })
         .then(setDiff)
         .catch(() => setDiff(null));
     }
 
-    function previewMedia() {
-      if (!active || !active.source || !doc || !doc.review) return null;
-      const src = withProfile(
-        API_BASE +
+    // Authorized preview: bytes are fetched with the capability header and
+    // played from a blob URL. A native <video src> cannot carry that header.
+    useEffect(() => {
+      if (mediaUrlRef.current) {
+        try { URL.revokeObjectURL(mediaUrlRef.current); } catch {}
+        mediaUrlRef.current = null;
+      }
+      setMediaUrl(null);
+      if (!capability || !doc || !doc.review || !active || !active.source) return () => {};
+      let live = true;
+      const path =
         "/assemblies/" + encodeURIComponent(revision) +
         "/media/" + encodeURIComponent(active.source.video_id) +
         "?project_id=" + encodeURIComponent(scope.projectId) +
         "&episode_id=" + encodeURIComponent(scope.episodeId) +
-        "&rev=" + encodeURIComponent(active.source.revision || "")
-      );
-      return e("video", {
-        key: revision + ":" + active.id,
-        ref: mediaRef,
-        className: "hsr-tl-video",
-        src,
-        controls: true,
-        playsInline: true,
-        preload: "metadata",
-      });
-    }
+        "&rev=" + encodeURIComponent(active.source.revision || "");
+      apiFetchBytes(path, capability).then((blob) => {
+        if (!live || typeof URL.createObjectURL !== "function") return;
+        const url = URL.createObjectURL(blob);
+        mediaUrlRef.current = url;
+        setMediaUrl(url);
+      }).catch(() => { if (live) setMediaUrl(null); });
+      return () => { live = false; };
+    }, [capability && capability.token, capability && capability.profile, revision, active && active.id, active && active.source && active.source.video_id]);
 
     function stateLabel() {
       const state = doc ? doc.state : "error";
@@ -343,13 +417,23 @@
                 e(
                   "div",
                   { className: "hsr-tl-media-well hsr-tl-preview" },
-                  rendition
-                    ? previewMedia()
+                  mediaUrl
+                    ? e("video", {
+                        key: revision + ":" + active.id,
+                        ref: mediaRef,
+                        className: "hsr-tl-video",
+                        src: mediaUrl,
+                        controls: true,
+                        playsInline: true,
+                        preload: "metadata",
+                      })
                     : e(
                         "div",
                         { className: "hsr-tl-fallback", role: "status" },
-                        "Bounded excerpt preview — no source clip is available for this " +
-                        (doc.state || "revision") + " revision."
+                        "Bounded excerpt preview — " +
+                        (active && active.status === "excerpt"
+                          ? "this placement is assembled from a recipe, not a source clip."
+                          : "no source clip is available for this " + (doc.state || "revision") + " revision.")
                       )
                 ),
                 active && active.status === "excerpt"

@@ -197,7 +197,7 @@ function frame(seconds, scope = {}) {
   const calls = []
   const errors = []
   const fetchImpl = async (url, opts) => {
-    calls.push({ url, opts: opts || {} })
+    calls.push({ url, opts: opts || {}, headers: (opts && opts.headers) || {} })
     const path = String(url).split('?')[0].replace('/api/plugins/screening-room', '')
     const key = path.replace('/assemblies/', '').split('/')[0]
     const bodies = scope.bodies || {}
@@ -229,7 +229,14 @@ function frame(seconds, scope = {}) {
       document: { addEventListener() {}, removeEventListener() {} },
     },
     URLSearchParams,
-    fetch: fetchImpl,
+    URL: { createObjectURL: () => 'blob:synthetic', revokeObjectURL() {} },
+    fetch: async (url, opts) => {
+      calls.push({ url, opts: opts || {}, headers: (opts && opts.headers) || {} })
+      if (String(url).includes('/assemblies/') && String(url).includes('/media/')) {
+        return { ok: true, blob: async () => ({ size: 1 }) }
+      }
+      return fetchImpl(url, opts)
+    },
     console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(' ')) },
     setTimeout,
     clearTimeout,
@@ -284,7 +291,8 @@ function timelineFixture(overrides = {}) {
   }
 }
 
-const TIMELINE_SEARCH = '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2'
+const TOKEN = 'a'.repeat(64)
+const TIMELINE_SEARCH = '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2&assembly_token=' + TOKEN
 
 async function timelineFrame(bodies = {}, extra = {}) {
   const h = frame({}, { bodies, search: TIMELINE_SEARCH, ...extra })
@@ -451,4 +459,71 @@ test('timeline path contains no editing, upload or review write controls', async
   }
   assert.equal(/apiFetch\([\s\S]{0,200}method:\s*["']POST["']/.test(DASHBOARD_SRC), true, 'native POST still present')
   assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false)
+})
+
+test('every assembly GET carries the host capability header; media is fetched with it too', async () => {
+  const h = await timelineFrame({ r2: CONTRACT })
+  const assemblyCalls = h.calls.filter((c) => String(c.url).includes('/assemblies'))
+  assert.ok(assemblyCalls.length >= 2, 'expected view + history GETs')
+  for (const call of assemblyCalls) {
+    assert.equal(call.headers['X-Hermes-Assembly-Token'], TOKEN, 'missing capability on ' + call.url)
+    assert.equal((call.opts.method || 'GET').toUpperCase(), 'GET')
+  }
+  const mediaCall = h.calls.find((c) => String(c.url).includes('/media/'))
+  assert.ok(mediaCall, 'no media fetch in browser trace')
+  assert.equal(mediaCall.headers['X-Hermes-Assembly-Token'], TOKEN, 'media subresource must be authorized')
+  assert.ok(String(mediaCall.url).includes('rev='), 'media pin revision missing')
+  assert.ok(h.byTag('video').length === 1 || h.byClass('hsr-tl-fallback').length === 1, 'no preview')
+})
+
+test('missing or malformed host capability yields an auth-required state with no requests', async () => {
+  for (const search of [
+    '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2',
+    '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2&assembly_token=not-a-token',
+  ]) {
+    const h = await timelineFrame({ r2: CONTRACT }, { search })
+    assert.ok(h.dump().includes('capability is required'), 'auth-required state missing')
+    assert.equal(h.calls.length, 0, 'requested data without a valid capability')
+  }
+})
+
+test('seek label and player use the same freshly computed frame', async () => {
+  const h = await timelineFrame({ r2: CONTRACT })
+  const label = () => h.byClass('hsr-tl-seek')[0].textContent
+  const before = label()
+  const plus = h.all((n) => n.tag === 'button' && n.textContent.includes('+1 frame'))[0]
+  plus.click()
+  await h.settle()
+  assert.notEqual(label(), before, 'seek label did not advance')
+  assert.ok(label().includes('00:00.0'), 'frame 1 should still show 00:00.0')
+  for (let i = 0; i < 29; i++) plus.click()
+  await h.settle()
+  assert.ok(label().includes('00:01.0'), 'frame 30 must map to 1.0s, not lag one frame')
+})
+
+test('malformed timing map fails closed without seeking the player', async () => {
+  const bad = {
+    ...CONTRACT,
+    review: {
+      ...CONTRACT.review,
+      timescale: 0,
+      runs: [{ frame: 0, pts: 0, step: 0 }, { frame: 'x', pts: 1, step: 1 }],
+    },
+  }
+  const h = await timelineFrame({ r2: bad })
+  assert.ok(!h.dump().includes('Infinity'), 'Infinity leaked into the UI')
+  assert.ok(!h.dump().includes('NaN'), 'NaN leaked into the UI')
+  const plus = h.all((n) => n.tag === 'button' && n.textContent.includes('+1 frame'))[0]
+  plus.click()
+  await h.settle()
+  assert.ok(!h.dump().includes('Infinity'), 'bad timescale produced an invalid seek')
+})
+
+test('excerpt placement with a built rendition shows a bounded-excerpt fallback', async () => {
+  const excerptOnly = { ...CONTRACT, parts: [{ ...CONTRACT.parts[1], source: null }] }
+  const h = await timelineFrame({ r2: excerptOnly })
+  const well = h.byClass('hsr-tl-media-well')[0]
+  assert.ok(well, 'media well missing')
+  assert.ok(/bounded excerpt/i.test(well.textContent), 'excerpt well is blank')
+  assert.equal(h.byTag('video').length, 0, 'no source clip for an excerpt')
 })
