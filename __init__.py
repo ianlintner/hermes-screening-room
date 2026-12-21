@@ -23,7 +23,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .screening_room import assembly_tools, catalog, kanban_sync, publisher, reviews
+from .screening_room import assembly_tools, assembly_view, catalog, kanban_sync, publisher, reviews
 from .screening_room.config import PLUGIN_ID, load_screening_config
 
 log = logging.getLogger(__name__)
@@ -88,6 +88,12 @@ def _sync_boards(ctx: Any, board: str | None = None, *, force: bool = False) -> 
 
 def register(ctx: Any) -> None:
     """Register Screening Room tools, Kanban hooks, CLI command, and skill."""
+    # Provision the host capability for the read-only assembly view. This is
+    # the only production write of the token file; GET routes only read it.
+    try:
+        assembly_view.provision_view_token(_cfg_from_ctx(ctx))
+    except Exception as exc:  # pragma: no cover - registration must stay alive
+        log.warning("assembly view token provisioning failed: %s", exc)
 
     # --- Agent Tools ---
 
@@ -375,8 +381,8 @@ def register(ctx: Any) -> None:
                 "action",
                 nargs="?",
                 default="status",
-                choices=["status", "sync"],
-                help="Action to run (status or sync).",
+                choices=["status", "sync", "view-token"],
+                help="Action to run (status, sync, or view-token).",
             )
             subparser.add_argument(
                 "--board",
@@ -387,6 +393,11 @@ def register(ctx: Any) -> None:
         def _cli_handler(args: Any) -> int:
             action = getattr(args, "action", "status") or "status"
             cfg = _cfg_from_ctx(ctx)
+            if action == "view-token":
+                # Host operator retrieves the capability to inject as
+                # X-Hermes-Assembly-Token on read-only assembly requests.
+                print(assembly_view.provision_view_token(cfg))
+                return 0
             if action == "sync":
                 board = getattr(args, "board", None) or None
                 actions = _sync_boards(ctx, board=board, force=True)
