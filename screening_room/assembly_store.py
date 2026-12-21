@@ -141,10 +141,21 @@ def _connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _safe_db_path(path: Path, missing: type[StoreError] = StoreError) -> Path:
+    """Reject symlinked/non-regular database paths on both read and write."""
+    if path.is_symlink():
+        raise StoreError("assembly database path is a symlink")
+    if not path.is_file():
+        raise missing("assembly store is not initialized")
+    return path
+
+
 def init_db() -> Path:
     """Create the assemblies database. Writer-guard enforced."""
     _require_writer()
     path = db_path()
+    if path.is_symlink():
+        raise StoreError("assembly database path is a symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(_connect(path)) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
@@ -159,9 +170,7 @@ def init_db() -> Path:
 @contextmanager
 def read_conn() -> Iterator[sqlite3.Connection]:
     """Open a strictly read-only connection; never create schema or a file."""
-    path = db_path()
-    if not path.is_file() or path.is_symlink():
-        raise NotFound("assembly store is not initialized")
+    path = _safe_db_path(db_path(), missing=NotFound)
     uri = f"file:{path.resolve()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=15)
     conn.row_factory = sqlite3.Row
@@ -176,6 +185,7 @@ def _write_tx() -> Iterator[sqlite3.Connection]:
     """Writer-guarded immediate transaction; rolled back on any exception."""
     _require_writer()
     path = init_db()
+    _safe_db_path(path)
     conn = _connect(path)
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -256,6 +266,14 @@ def list_builds(project_id: str, episode_id: str, revision_id: str) -> list[dict
 
 
 def diff(project_id: str, episode_id: str, base_id: str, target_id: str) -> dict[str, Any]:
+    """Compare two immutable revisions (read-only).
+
+    A placement is reported with ``position`` when its neighbours among the
+    placements present in BOTH revisions change. Pure insertion/removal shifts
+    absolute indices without reordering anyone, so they do not produce false
+    position changes; a move that swaps adjacent placements or moves one to
+    the tail does.
+    """
     project_id, episode_id = _scope(project_id, episode_id)
     base = get_assembly(project_id, episode_id, base_id)
     target = get_assembly(project_id, episode_id, target_id)
@@ -280,10 +298,23 @@ def diff(project_id: str, episode_id: str, base_id: str, target_id: str) -> dict
             changes[part_id] = fields
     base_order = [p["id"] for p in base["placements"]]
     target_order = [p["id"] for p in target["placements"]]
-    if [i for i in base_order if i in target_parts] != [i for i in target_order if i in base_parts]:
-        for part_id in set(base_order) & set(target_order):
-            if base_order.index(part_id) != target_order.index(part_id):
-                changes.setdefault(part_id, set()).add("position")
+    shared = set(base_parts) & set(target_parts)
+    base_shared = [i for i in base_order if i in shared]
+    target_shared = [i for i in target_order if i in shared]
+
+    def neighbours(order: list[str]) -> dict[str, tuple[str | None, str | None]]:
+        result: dict[str, tuple[str | None, str | None]] = {}
+        for index, part_id in enumerate(order):
+            before = order[index - 1] if index else None
+            after = order[index + 1] if index + 1 < len(order) else None
+            result[part_id] = (before, after)
+        return result
+
+    base_neighbours = neighbours(base_shared)
+    target_neighbours = neighbours(target_shared)
+    for part_id in sorted(shared):
+        if base_neighbours[part_id] != target_neighbours[part_id]:
+            changes.setdefault(part_id, set()).add("position")
     return {
         "changes": [
             {"id": part_id, "fields": sorted(fields)}
@@ -354,12 +385,17 @@ def verify_pins(assembly: Mapping[str, Any], cfg: Any = None) -> dict[str, Any]:
             raise PinVerifyError(f"{where}: invalid pin: {exc}") from None
         if pin["project_id"] != result["project_id"] or pin["episode_id"] != result["episode_id"]:
             raise PinVerifyError(f"{where}: foreign project/episode scope")
-        candidates = by_video.get(pin["video_id"], [])
-        if len(candidates) != 1:
+        # Only catalog entries in the pin's scope are eligible. Foreign-scope
+        # entries with a colliding id (or hostile metadata) cannot block a
+        # legitimate in-scope pin, nor can they be substituted for it.
+        in_scope = [
+            (path, meta) for path, meta in by_video.get(pin["video_id"], [])
+            if meta["project_id"] == pin["project_id"]
+            and meta["episode_id"] == pin["episode_id"]
+        ]
+        if len(in_scope) != 1:
             raise PinVerifyError(f"{where}: video_id is not uniquely in scope")
-        path, meta = candidates[0]
-        if meta["project_id"] != pin["project_id"] or meta["episode_id"] != pin["episode_id"]:
-            raise PinVerifyError(f"{where}: catalog scope mismatch")
+        path, meta = in_scope[0]
         if meta["version"] != pin["version"]:
             raise PinVerifyError(f"{where}: version changed")
         actual = _file_digest(path, cfg.library_root)
@@ -552,8 +588,9 @@ def _allocate_revision(conn: sqlite3.Connection, project_id: str, episode_id: st
                        asset_ids: list[str]) -> str:
     """Allocate the next revision under the immediate transaction lock.
 
-    Per-asset rows serialize allocation across processes: every writer holds
-    BEGIN IMMEDIATE, so no two allocations can observe the same counter.
+    The whole database is serialized by ``BEGIN IMMEDIATE`` in ``_write_tx``;
+    per-asset rows additionally record the highest number handed out for each
+    pinned asset so a missing head row cannot make numbering regress.
     """
     current = conn.execute(
         "SELECT revision_id FROM heads WHERE project_id=? AND episode_id=?",
@@ -565,6 +602,23 @@ def _allocate_revision(conn: sqlite3.Connection, project_id: str, episode_id: st
         if not tail.isdigit():
             raise Conflict("corrupt head revision")
         number = int(tail)
+    # The highest previously allocated or recorded revision is authoritative:
+    # a missing/damaged head row must never let allocation numbers regress.
+    row = conn.execute(
+        """SELECT MAX(last_revision) AS last FROM allocations
+           WHERE project_id=? AND episode_id=?""",
+        (project_id, episode_id),
+    ).fetchone()
+    number = max(number, int(row["last"] or 0))
+    row = conn.execute(
+        "SELECT revision_id FROM revisions WHERE project_id=? AND episode_id=?",
+        (project_id, episode_id),
+    ).fetchall()
+    for recorded in row:
+        tail = str(recorded["revision_id"]).lstrip("r")
+        if not tail.isdigit():
+            raise Conflict("corrupt recorded revision")
+        number = max(number, int(tail))
     ids = sorted(set(asset_ids))
     if ids:
         row = conn.execute(
@@ -602,7 +656,13 @@ def commit(
     ops: Any,
     cfg: Any = None,
 ) -> dict[str, Any]:
-    """Commit an operation batch with compare-and-swap semantics."""
+    """Commit an operation batch with compare-and-swap semantics.
+
+    Idempotency key: (project_id, episode_id, operation_id, reason,
+    author_card, fps, ops). ``base_id`` is NOT part of it: a client retry with
+    a stale or advanced base returns the original revision before the head
+    check, while an operation_id reused with a changed payload is a Conflict.
+    """
     _require_writer()
     project_id, episode_id = _scope(project_id, episode_id)
     ac._id(operation_id, "operation_id")
@@ -618,10 +678,12 @@ def commit(
         base_id = _revision_id(base_id)
     if cfg is None:
         cfg = load_screening_config()
+    # base_id is deliberately excluded from the idempotency key: a legitimate
+    # client retry may carry a stale or advanced base and must still replay the
+    # original revision. Every other field is part of the operation payload.
     payload = {
         "project_id": project_id,
         "episode_id": episode_id,
-        "base_id": base_id,
         "operation_id": operation_id,
         "reason": reason,
         "author_card": author_card,
