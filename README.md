@@ -143,6 +143,21 @@ with before/after `stat` checks; version, hash, scope, symlinks and path escapes
 fail closed. Build receipts bind to one revision and never advance the head.
 No HTTP mutator was added and approval/gate semantics are unchanged.
 
+### Read-only assembly view (host token)
+
+The four `/api/plugins/screening-room/assemblies*` GET routes are a human-facing,
+read-only timeline over immutable revisions. They require the host to inject
+`X-Hermes-Assembly-Token` (and optionally `X-Hermes-Assembly-Profile` as metadata):
+
+```bash
+hermes screening-room view-token   # prints the capability for host injection
+```
+
+The plugin provisions a 0600 token in the owner profile's private data dir at
+registration time; the CLI prints the same token for the host to inject. GETs
+only read it. A profile name alone is never a credential, and the authenticated
+home is bound to the store path that the read handlers use.
+
 ## Security & Architecture Invariants
 
 - **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.

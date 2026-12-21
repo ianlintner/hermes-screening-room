@@ -365,6 +365,69 @@ class AssemblyApiTests(unittest.TestCase):
             422,
         )
 
+    def test_production_registration_provisions_host_token(self) -> None:
+        # No test-only provisioning: the real plugin register() path creates
+        # the token and the CLI hands it to the host for header injection.
+        token_file = self.view.token_path(
+            sys.modules["hermes_screening_room_core.config"].load_screening_config()
+        )
+        token_file.unlink()
+
+        import importlib.util
+        plugin_spec = importlib.util.spec_from_file_location(
+            "hermes_screening_room_plugin_wiring", REPO_ROOT / "__init__.py",
+            submodule_search_locations=[str(REPO_ROOT)],
+        )
+        assert plugin_spec and plugin_spec.loader
+        plugin = importlib.util.module_from_spec(plugin_spec)
+        sys.modules[plugin_spec.name] = plugin
+        plugin_spec.loader.exec_module(plugin)
+
+        class Ctx:
+            def get_config(self, key, default=None):
+                return default
+
+            def register_tool(self, **kwargs):
+                pass
+
+            def register_hook(self, *args, **kwargs):
+                pass
+
+            def register_skill(self, *args, **kwargs):
+                pass
+
+            def register_cli_command(self, name, help, setup_fn, handler_fn=None, description=""):
+                self.cli = (setup_fn, handler_fn)
+
+        ctx = Ctx()
+        plugin.register(ctx)
+        self.assertTrue(token_file.is_file())
+        self.assertEqual(token_file.stat().st_mode & 0o777, 0o600)
+        import argparse
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        setup_fn, handler_fn = ctx.cli
+        parser = argparse.ArgumentParser()
+        setup_fn(parser)
+        self.assertIn("view-token", [
+            value
+            for action in parser._actions
+            for value in (getattr(action, "choices", None) or [])
+        ])
+        args = parser.parse_args(["view-token"])
+        out = StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(handler_fn(args), 0)
+        self.assertEqual(out.getvalue().strip(), token_file.read_text(encoding="ascii").strip())
+
+        stored = out.getvalue().strip()
+        response = self.client.get(
+            PREFIX + "/assemblies" + self._url(),
+            headers={PROFILE_HEADER: self.home.name, TOKEN_HEADER: stored},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
     def test_host_profile_auth_requires_secret_token(self) -> None:
         url = PREFIX + "/assemblies" + self._url()
         # A profile basename is metadata, never a credential.
