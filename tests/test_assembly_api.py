@@ -24,6 +24,7 @@ from fastapi.testclient import TestClient
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PREFIX = "/api/plugins/screening-room"
 PROFILE_HEADER = "X-Hermes-Assembly-Profile"
+TOKEN_HEADER = "X-Hermes-Assembly-Token"
 
 
 def _load_module(name: str, path: Path):
@@ -78,6 +79,14 @@ class AssemblyApiTests(unittest.TestCase):
             "hermes_screening_room_assembly_view", REPO_ROOT / "screening_room" / "assembly_view.py"
         )
         self.store = self.view.store
+        cfg_mod = sys.modules["hermes_screening_room_core.config"]
+        for mod in sys.modules.values():
+            if getattr(mod, "__file__", None) == str(REPO_ROOT / "screening_room" / "config.py"):
+                patcher = mock.patch.object(mod, "resolve_hermes_home", return_value=self.home)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        cfg = cfg_mod.load_screening_config()
+        self.token = self.view.provision_view_token(cfg)
         self._seed_catalog()
         self._seed_store()
 
@@ -233,7 +242,11 @@ class AssemblyApiTests(unittest.TestCase):
         }
 
     def _get(self, path: str, **kwargs):
-        headers = {PROFILE_HEADER: self.home.name, **kwargs.pop("headers", {})}
+        headers = {
+            PROFILE_HEADER: self.home.name,
+            TOKEN_HEADER: self.token,
+            **kwargs.pop("headers", {}),
+        }
         if "project_id=" not in path:
             path = path + ("&" if "?" in path else "?") + self._url().lstrip("?")
         return self.client.get(PREFIX + path, headers=headers, **kwargs)
@@ -300,6 +313,25 @@ class AssemblyApiTests(unittest.TestCase):
         self.assertIsNone(part["end"])
         self.assertEqual(part["status"], "planned")
 
+    def test_list_order_is_numeric_not_lexical(self) -> None:
+        patcher = mock.patch.dict(os.environ, {self.store.WRITER_ENV: "1"})
+        patcher.start()
+        doc = self._assembly("r10", parent="r3")
+        conn = sqlite3.connect(self.store.db_path())
+        conn.execute(
+            "INSERT INTO revisions (project_id,episode_id,revision_id,parent_id,operation_id,document,created_utc)"
+            " VALUES (?,?,?,?,?,?,?)",
+            (self.project, self.episode, "r10", "r3", doc["operation_id"],
+             json.dumps(doc, sort_keys=True), "2026-01-01T00:00:00Z"),
+        )
+        conn.commit()
+        conn.close()
+        patcher.stop()
+        items = self._get("/assemblies" + self._url()).json()["items"]
+        self.assertEqual(
+            [item["revision_id"] for item in items], ["r1", "r2", "r3", "r10"]
+        )
+
     def test_diff_matches_tool_changes(self) -> None:
         from screening_room import assembly_tools
 
@@ -333,19 +365,42 @@ class AssemblyApiTests(unittest.TestCase):
             422,
         )
 
-    def test_host_profile_auth_rejects_mismatch_and_missing(self) -> None:
-        response = self.client.get(PREFIX + "/assemblies" + self._url())
-        self.assertEqual(response.status_code, 403)
-        response = self.client.get(
-            PREFIX + "/assemblies" + self._url(),
-            headers={PROFILE_HEADER: "another-profile"},
+    def test_host_profile_auth_requires_secret_token(self) -> None:
+        url = PREFIX + "/assemblies" + self._url()
+        # A profile basename is metadata, never a credential.
+        self.assertEqual(
+            self.client.get(url, headers={PROFILE_HEADER: self.home.name}).status_code,
+            403,
         )
-        self.assertEqual(response.status_code, 403)
-        response = self._get(
-            "/assemblies" + self._url(), headers={PROFILE_HEADER: "another-profile"}
+        self.assertEqual(
+            self.client.get(url, headers={TOKEN_HEADER: "0" * 64}).status_code, 403
         )
+        # A valid token with a mismatching profile hint is rejected.
+        self.assertEqual(
+            self.client.get(
+                url,
+                headers={PROFILE_HEADER: "another-profile", TOKEN_HEADER: self.token},
+            ).status_code,
+            403,
+        )
+        # The exact host token and profile work.
+        self.assertEqual(
+            self.client.get(
+                url,
+                headers={PROFILE_HEADER: self.home.name, TOKEN_HEADER: self.token},
+            ).status_code,
+            200,
+        )
+        # Even with a valid token, changing the process home mid-request fails
+        # closed: the store must resolve to the authenticated owner's home.
+        other = self.tmp / "other-home"
+        other.mkdir()
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(other)}):
+            response = self.client.get(
+                url,
+                headers={PROFILE_HEADER: self.home.name, TOKEN_HEADER: self.token},
+            )
         self.assertEqual(response.status_code, 403)
-        self.assertEqual(response.json()["detail"], "assembly profile mismatch")
 
     def test_unavailable_board_and_empty_profile(self) -> None:
         # Missing boards directory is not consulted by assembly routes.
@@ -355,11 +410,15 @@ class AssemblyApiTests(unittest.TestCase):
         empty_home = self.tmp / "empty-home"
         empty_home.mkdir()
         with mock.patch.dict(os.environ, {"HERMES_HOME": str(empty_home)}):
-            response = self.client.get(
-                PREFIX + "/assemblies" + self._url(),
-                headers={PROFILE_HEADER: empty_home.name},
-            )
-            self.assertEqual(response.status_code, 404)
+            cfg_mod = sys.modules["hermes_screening_room_core.config"]
+            with mock.patch.object(cfg_mod, "resolve_hermes_home", return_value=empty_home):
+                cfg = cfg_mod.load_screening_config()
+                empty_token = self.view.provision_view_token(cfg)
+                response = self.client.get(
+                    PREFIX + "/assemblies" + self._url(),
+                    headers={PROFILE_HEADER: empty_home.name, TOKEN_HEADER: empty_token},
+                )
+                self.assertEqual(response.status_code, 404)
 
     def test_media_byte_range_and_descriptor(self) -> None:
         base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"

@@ -615,7 +615,7 @@ async def stream_assembly_media(
     view = _load_view()
     cfg = _cfg()
     _assembly_profile(view, cfg, request)
-    path, meta, file_size = await asyncio.to_thread(
+    path, meta, file_size, pin_key = await asyncio.to_thread(
         _view_call, view, view.resolve_assembly_media,
         project_id, episode_id, revision_id, video_id, rev, cfg,
     )
@@ -628,47 +628,39 @@ async def stream_assembly_media(
     }
     range_header = request.headers.get("range")
     if not range_header:
-        return FileResponse(path, media_type=mime, headers=common_headers)
-
-    match = _RANGE_RE.match(range_header.strip())
-    if not match:
-        raise HTTPException(status_code=416, detail="Invalid Range header")
-    start_s, end_s = match.group(1), match.group(2)
-    if not start_s and not end_s:
-        raise HTTPException(status_code=416, detail="Empty Range header")
-    if not start_s:
-        start = max(0, file_size - int(end_s))
-        end = file_size - 1
+        start, end = 0, file_size - 1
     else:
-        start = int(start_s)
-        end = int(end_s) if end_s else file_size - 1
-    if start >= file_size or start > end:
-        raise HTTPException(
-            status_code=416,
-            detail="Requested Range Not Satisfiable",
-            headers={"Content-Range": f"bytes */{file_size}"},
-        )
-    end = min(end, file_size - 1)
+        match = _RANGE_RE.match(range_header.strip())
+        if not match:
+            raise HTTPException(status_code=416, detail="Invalid Range header")
+        start_s, end_s = match.group(1), match.group(2)
+        if not start_s and not end_s:
+            raise HTTPException(status_code=416, detail="Empty Range header")
+        if not start_s:
+            start = max(0, file_size - int(end_s))
+            end = file_size - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else file_size - 1
+        if start >= file_size or start > end:
+            raise HTTPException(
+                status_code=416,
+                detail="Requested Range Not Satisfiable",
+                headers={"Content-Range": f"bytes */{file_size}"},
+            )
+        end = min(end, file_size - 1)
     content_length = end - start + 1
 
-    def _iter_file():
-        with open(path, "rb") as handle:
-            handle.seek(start)
-            remaining = content_length
-            while remaining > 0:
-                chunk = handle.read(min(_CHUNK_SIZE, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-
+    await asyncio.to_thread(
+        _view_call, view, view.check_stream_identity, path, cfg.library_root, pin_key
+    )
     return StreamingResponse(
-        _iter_file(),
-        status_code=206,
+        view.stream_verified_range(path, cfg.library_root, pin_key, start, content_length),
+        status_code=206 if range_header else 200,
         media_type=mime,
         headers={
             **common_headers,
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            **({"Content-Range": f"bytes {start}-{end}/{file_size}"} if range_header else {}),
             "Content-Length": str(content_length),
         },
     )

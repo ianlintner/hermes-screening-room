@@ -3,9 +3,10 @@
 This module is deliberately free of IO beyond two strictly read-only sources:
 the versioned assembly store (SQLite ``mode=ro``) and the media catalog scan.
 It never calls auto-sync, snapshot, review-ledger or initializer paths, and it
-exposes no mutating routes. The caller's identity is not consulted: only the
-host-injected single-owner profile header is trusted, and it must match the
-server's own resolved Hermes home.
+exposes no mutating routes. The caller's identity is not consulted: access is
+gated by a secret capability token provisioned in the server's single owner
+profile and injected by the host. The token gates the same process home the
+read-only store resolves; a profile *name* alone is never a credential.
 
 All response objects are built from closed contract fields; local filesystem
 paths, card bodies and private scope labels are never serialized.
@@ -66,7 +67,10 @@ api_module = importlib.util.module_from_spec(_api_spec)
 _api_spec.loader.exec_module(api_module)
 
 PROFILE_HEADER = "X-Hermes-Assembly-Profile"
+TOKEN_HEADER = "X-Hermes-Assembly-Token"
+TOKEN_FILE = "assembly_view.token"
 _SAFE_PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
+_TOKEN_RE = re.compile(r"[0-9a-f]{64}\Z")
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _CHUNK_SIZE = 1024 * 256
 
@@ -131,15 +135,63 @@ def _sanitize_rendition(rendition: Mapping[str, Any] | None) -> dict[str, Any] |
     }
 
 
+def token_path(cfg: Any) -> Path:
+    """Host-only capability file inside the single owner profile's data dir."""
+    return Path(cfg.data_dir) / TOKEN_FILE
+
+
+def provision_view_token(cfg: Any) -> str:
+    """Provision (or read) the host capability. Never called from a GET route."""
+    import secrets
+
+    path = token_path(cfg)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file():
+        token = secrets.token_hex(32)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as handle:
+            handle.write(token + "\n")
+    else:
+        token = path.read_text(encoding="ascii").strip()
+    if not _TOKEN_RE.fullmatch(token):
+        raise Unauthorized("invalid assembly view token")
+    return token
+
+
 def _profile(cfg: Any, request: Any) -> str:
-    """Only the host-injected owner profile is trusted, never client input."""
-    supplied = str(request.headers.get(PROFILE_HEADER) or "").strip()
-    if not _SAFE_PROFILE_RE.fullmatch(supplied):
-        raise Unauthorized("assembly profile required")
-    owner = Path(cfg.hermes_home).name
-    if supplied != owner:
+    """Authenticate the single owner profile with a host-held secret token.
+
+    A profile *name* is metadata, not a credential: it is never sufficient.
+    The token file is provisioned privately in the owner profile's data dir;
+    both the token and the resolved profile home are checked, and reads always
+    go through that same process home via the store's dynamic resolver.
+    """
+    import hmac
+
+    supplied_token = str(request.headers.get(TOKEN_HEADER) or "").strip()
+    supplied_profile = str(request.headers.get(PROFILE_HEADER) or "").strip()
+    if supplied_profile and not _SAFE_PROFILE_RE.fullmatch(supplied_profile):
+        raise Unauthorized("invalid assembly profile")
+    if not _TOKEN_RE.fullmatch(supplied_token):
+        raise Unauthorized("assembly view token required")
+    home = Path(cfg.hermes_home).resolve()
+    # Bind the authenticated home to the exact database the read handlers use;
+    # a process-home change between config load and store access fails closed.
+    expected_db = Path(cfg.data_dir) / "assemblies.sqlite3"
+    if store.db_path().resolve() != expected_db.resolve():
         raise Unauthorized("assembly profile mismatch")
-    return owner
+    if supplied_profile and supplied_profile != home.name:
+        raise Unauthorized("assembly profile mismatch")
+    path = token_path(cfg)
+    try:
+        if path.is_symlink():
+            raise Unauthorized("assembly view token is a symlink")
+        expected = path.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        raise Unauthorized("assembly view token unavailable") from None
+    if not _TOKEN_RE.fullmatch(expected) or not hmac.compare_digest(supplied_token, expected):
+        raise Unauthorized("assembly profile mismatch")
+    return home.name
 
 
 def _scoped(project_id: str | None, episode_id: str | None) -> tuple[str, str]:
@@ -271,7 +323,8 @@ def list_assembly_views(project_id: str | None, episode_id: str | None) -> list[
     with store.read_conn() as conn:
         rows = conn.execute(
             """SELECT revision_id, parent_id, document FROM revisions
-               WHERE project_id=? AND episode_id=? ORDER BY revision_id""",
+               WHERE project_id=? AND episode_id=?
+               ORDER BY LENGTH(revision_id), revision_id""",
             (project_id, episode_id),
         ).fetchall()
     items = []
@@ -303,6 +356,7 @@ def diff_view(
 
 _digest_cache: dict[tuple[int, int, int, int, int], str] = {}
 _pin_identity: dict[tuple[str, ...], tuple[int, int, int, int, int]] = {}
+_CACHE_LIMIT = 256
 
 
 def _file_identity(path: Path) -> os.stat_result:
@@ -356,6 +410,8 @@ def _verified_digest(
                 hasher.update(chunk)
             digest = hasher.hexdigest()
             _digest_cache[key] = digest
+            if len(_digest_cache) > _CACHE_LIMIT:
+                _digest_cache.pop(next(iter(_digest_cache)))
         after = _file_identity(path)
     except OSError as exc:
         raise StaleAssemblyMedia(f"media hash failed: {exc}") from None
@@ -367,9 +423,69 @@ def _verified_digest(
         recorded = _pin_identity.setdefault(pin_key, key)
         if recorded != key:
             raise StaleAssemblyMedia("pinned media identity changed since first verification")
+        if len(_pin_identity) > _CACHE_LIMIT:
+            _pin_identity.pop(next(iter(_pin_identity)))
     if digest != expected:
         raise StaleAssemblyMedia("media digest mismatch")
     return opened.st_size
+
+
+def check_stream_identity(path: Path, root: Path, pin_key: tuple[str, ...]) -> None:
+    """Pre-flight the stream descriptor without reading any bytes."""
+    try:
+        before = _file_identity(path)
+        if path.is_symlink():
+            raise StaleAssemblyMedia("media is a symlink")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        try:
+            if _identity_key(os.fstat(fd)) != _identity_key(before):
+                raise StaleAssemblyMedia("media was replaced before streaming")
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise StaleAssemblyMedia(f"media cannot be opened safely: {exc}") from None
+    recorded = _pin_identity.get(pin_key)
+    if recorded is None or recorded != _identity_key(before):
+        raise StaleAssemblyMedia("pinned media identity changed before streaming")
+
+
+def stream_verified_range(
+    path: Path,
+    root: Path,
+    pin_key: tuple[str, ...],
+    start: int,
+    length: int,
+):
+    """Yield bytes from a freshly opened no-follow descriptor.
+
+    The descriptor identity is re-checked against the first verified pin
+    identity before the first byte is read, closing the gap between the digest
+    check and the stream in the HTTP layer.
+    """
+    try:
+        before = _file_identity(path)
+        if path.is_symlink():
+            raise StaleAssemblyMedia("media is a symlink")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        raise StaleAssemblyMedia(f"media cannot be opened safely: {exc}") from None
+    try:
+        opened = os.fstat(fd)
+        if _identity_key(opened) != _identity_key(before):
+            raise StaleAssemblyMedia("media was replaced before streaming")
+        recorded = _pin_identity.get(pin_key)
+        if recorded is None or recorded != _identity_key(opened):
+            raise StaleAssemblyMedia("pinned media identity changed before streaming")
+        os.lseek(fd, start, os.SEEK_SET)
+        remaining = length
+        while remaining > 0:
+            chunk = os.read(fd, min(_CHUNK_SIZE, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        os.close(fd)
 
 
 def _eligible_pins(view: Mapping[str, Any], video_id: str, rev: str) -> list[dict[str, Any]]:
@@ -394,7 +510,7 @@ def resolve_assembly_media(
     video_id: str,
     rev: str | None,
     cfg: Any,
-) -> tuple[Path, dict[str, Any], int]:
+) -> tuple[Path, dict[str, Any], int, tuple[str, ...]]:
     """Resolve one exact pinned member against the scoped catalog and digest."""
     project_id, episode_id = _scoped(project_id, episode_id)
     if not re.fullmatch(r"[0-9a-f]{16}", video_id or "") or not rev:
@@ -448,5 +564,5 @@ def resolve_assembly_media(
         str(cfg.library_root), project_id, episode_id, revision_id, video_id, rev
     )
     size = _verified_digest(path, cfg.library_root, expected, pin_key)
-    return path, meta, size
+    return path, meta, size, pin_key
 
