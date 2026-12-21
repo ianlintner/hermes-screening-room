@@ -41,19 +41,33 @@
     return path + sep + "profile=" + encodeURIComponent(profile);
   }
 
-  function assemblyCapability() {
-    // The host injects the CLI-printed capability into the deep link; the
-    // SDK may also expose it directly. A profile NAME is metadata only and is
-    // never treated as a credential. Only a syntactically valid 64-hex token
-    // is accepted, so a malformed URL cannot produce a forged header.
-    let token = "";
+  // A capability is a bearer secret: it must never travel in a URL, where it
+  // leaks to history, Referer and proxy logs. Hosts inject it through the SDK.
+  // Legacy links that still carry `assembly_token` are scrubbed immediately,
+  // but the value is NEVER consumed as a credential.
+  let legacyTokenScrubbed = false;
+
+  function scrubLegacyToken() {
+    if (legacyTokenScrubbed) return;
+    legacyTokenScrubbed = true;
     try {
       const params = new URLSearchParams(window.location.search || "");
-      token = (params.get("assembly_token") || "").trim();
+      if (!params.has("assembly_token")) return;
+      params.delete("assembly_token");
+      const query = params.toString();
+      const path = (window.location.pathname || "").split("?")[0];
+      const clean = path + (query ? "?" + query : "");
+      if (window.history && window.history.replaceState) {
+        window.history.replaceState(null, "", clean);
+      }
     } catch {}
-    if (!token) {
-      token = (SDK.assemblyToken || (SDK.config && SDK.config.assemblyToken) || "").trim();
-    }
+  }
+
+  function assemblyCapability() {
+    scrubLegacyToken();
+    // A profile NAME is metadata only and is never treated as a credential.
+    // Only a syntactically valid 64-hex SDK capability is accepted.
+    const token = String(SDK.assemblyToken || (SDK.config && SDK.config.assemblyToken) || "").trim();
     if (!TOKEN_RE.test(token)) return null;
     return { token: token, profile: selectedProfile() };
   }
@@ -247,13 +261,25 @@
     const [inspected, setInspected] = useState(null);
     const [previewFrame, setPreviewFrame] = useState(null);
     const [mediaUrl, setMediaUrl] = useState(null);
+    const [revisionOverride, setRevisionOverride] = useState(null);
     const requestSeq = useRef(0);
     const mediaRef = useRef(null);
     const mediaUrlRef = useRef(null);
     const frameRef = useRef(null);
     const capability = scope.capability;
 
-    const revision = scope.revisionId;
+    const revision = revisionOverride || scope.revisionId;
+
+    // A blob URL must never outlive the component, even when a revision list
+    // is still mounted while its detail pane is replaced.
+    useEffect(() => {
+      return () => {
+        if (mediaUrlRef.current) {
+          try { URL.revokeObjectURL(mediaUrlRef.current); } catch {}
+          mediaUrlRef.current = null;
+        }
+      };
+    }, []);
 
     useEffect(() => {
       if (!capability) {
@@ -346,6 +372,7 @@
         mediaUrlRef.current = null;
       }
       setMediaUrl(null);
+      if (typeof URL.createObjectURL !== "function") return () => {};
       if (!capability || !doc || !doc.review || !active || !active.source) return () => {};
       let live = true;
       const path =
@@ -360,7 +387,13 @@
         mediaUrlRef.current = url;
         setMediaUrl(url);
       }).catch(() => { if (live) setMediaUrl(null); });
-      return () => { live = false; };
+      return () => {
+        live = false;
+        if (mediaUrlRef.current) {
+          try { URL.revokeObjectURL(mediaUrlRef.current); } catch {}
+          mediaUrlRef.current = null;
+        }
+      };
     }, [capability && capability.token, capability && capability.profile, revision, active && active.id, active && active.source && active.source.video_id]);
 
     function stateLabel() {
@@ -503,12 +536,19 @@
                     "aria-pressed": item.revision_id === revision,
                     onClick: () => {
                       if (item.revision_id === revision) return;
-                      const url =
-                        window.location.pathname + "?panel=timeline&project_id=" +
-                        encodeURIComponent(scope.projectId) + "&episode_id=" +
-                        encodeURIComponent(scope.episodeId) + "&rev=" +
-                        encodeURIComponent(item.revision_id);
-                      if (window.location.assign) window.location.assign(url);
+                      // Switch in place: no document reload, no capability in a
+                      // URL, no new history entry carrying the pinned revision.
+                      setRevisionOverride(item.revision_id);
+                      setDiff(null);
+                      try {
+                        const params = new URLSearchParams(window.location.search || "");
+                        params.set("rev", item.revision_id);
+                        params.delete("assembly_token");
+                        const path = (window.location.pathname || "").split("?")[0];
+                        if (window.history && window.history.replaceState) {
+                          window.history.replaceState(null, "", path + "?" + params.toString());
+                        }
+                      } catch {}
                     },
                   }, item.revision_id + " · " + item.state)
                 )

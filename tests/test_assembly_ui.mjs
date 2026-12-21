@@ -67,10 +67,18 @@ const DRAFT = {
 }
 
 function frame(seconds, scope = {}) {
-  const state = []
-  const memo = []
+  // Per-component hook storage (like React): two function components must not
+  // share state or effect slots, or unmount cleanup tests are meaningless.
+  const instances = []
+  let active = null
   let cursor = 0
   let memoCursor = 0
+  const instanceFor = (fn) => {
+    let s = instances.find((entry) => entry.fn === fn)
+    if (!s) { s = { fn, state: [], memo: [] }; instances.push(s) }
+    return s
+  }
+  const store = () => active
   const changed = (a, b) => !a || !b || a.length !== b.length || a.some((d, i) => !Object.is(d, b[i]))
   const React = {
     Fragment: Symbol('Fragment'),
@@ -78,35 +86,40 @@ function frame(seconds, scope = {}) {
       return { type, props: props || {}, children: kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false) }
     },
     useState(init) {
+      const s = store()
       const i = cursor++
-      if (state.length <= i) state[i] = typeof init === 'function' ? init() : init
-      return [state[i], (next) => {
-        const value = typeof next === 'function' ? next(state[i]) : next
-        if (!Object.is(value, state[i])) {
-          state[i] = value
+      if (s.state.length <= i) s.state[i] = typeof init === 'function' ? init() : init
+      return [s.state[i], (next) => {
+        const value = typeof next === 'function' ? next(s.state[i]) : next
+        if (!Object.is(value, s.state[i])) {
+          s.state[i] = value
           if (!frame.batching) render()
         }
       }]
     },
     useEffect(fn, deps) {
+      const s = store()
       const i = memoCursor++
-      if (!memo[i] || changed(deps, memo[i].deps)) memo[i] = { deps, fn, cleanup: null, pending: true }
-      else memo[i].fn = fn
+      if (!s.memo[i] || changed(deps, s.memo[i].deps)) s.memo[i] = { deps, fn, cleanup: null, pending: true }
+      else s.memo[i].fn = fn
     },
     useMemo(fn, deps) {
+      const s = store()
       const i = memoCursor++
-      if (!memo[i] || changed(deps, memo[i].deps)) memo[i] = { deps, value: fn() }
-      return memo[i].value
+      if (!s.memo[i] || changed(deps, s.memo[i].deps)) s.memo[i] = { deps, value: fn() }
+      return s.memo[i].value
     },
     useRef(init) {
+      const s = store()
       const i = memoCursor++
-      if (!memo[i]) memo[i] = { ref: { current: init === undefined ? null : init } }
-      return memo[i].ref
+      if (!s.memo[i]) s.memo[i] = { ref: { current: init === undefined ? null : init } }
+      return s.memo[i].ref
     },
     useCallback(fn, deps) {
+      const s = store()
       const i = memoCursor++
-      if (!memo[i] || changed(deps, memo[i].deps)) memo[i] = { deps, fn }
-      return memo[i].fn
+      if (!s.memo[i] || changed(deps, s.memo[i].deps)) s.memo[i] = { deps, fn }
+      return s.memo[i].fn
     },
     useContext() { return null },
   }
@@ -131,10 +144,13 @@ function frame(seconds, scope = {}) {
     if (typeof node.type === 'function') {
       const savedCursor = cursor
       const savedMemo = memoCursor
+      const savedActive = active
+      active = instanceFor(node.type)
       cursor = 0; memoCursor = 0
       const rendered = node.type(node.props)
       const result = materialize(rendered, parent)
       cursor = savedCursor; memoCursor = savedMemo
+      active = savedActive
       return result
     }
     const p = node.props
@@ -177,17 +193,20 @@ function frame(seconds, scope = {}) {
     // and effects participate in this render pass (as in real React).
     while (next && typeof next === 'object' && typeof next.type === 'function' && !next.props.__leaf) {
       next.props.__leaf = true
+      active = instanceFor(next.type)
       cursor = 0
       memoCursor = 0
       next = next.type(next.props)
     }
     root = materialize(next)
     frame.batching = false
-    for (const slot of memo) {
-      if (slot && slot.pending) {
-        slot.pending = false
-        if (slot.cleanup) slot.cleanup()
-        slot.cleanup = slot.fn() || null
+    for (const s of instances) {
+      for (const slot of s.memo) {
+        if (slot && slot.pending) {
+          slot.pending = false
+          if (slot.cleanup) slot.cleanup()
+          slot.cleanup = slot.fn(s) || null
+        }
       }
     }
     depth--
@@ -217,19 +236,40 @@ function frame(seconds, scope = {}) {
     hooks: {},
     components,
     apiFetch: fetchImpl,
+    assemblyToken: scope.sdkToken || '',
   }
   const registered = new Map()
+  const sandboxHistory = {
+    replaceState(_state, _title, url) {
+      sandboxHistory.replacements.push(String(url))
+      if (url !== undefined) {
+        sandbox.window.location.search = String(url).includes('?') ? String(url).slice(String(url).indexOf('?')) : ''
+      }
+    },
+    back() { sandboxHistory.backCount = (sandboxHistory.backCount || 0) + 1 },
+    replacements: [],
+    backCount: 0,
+    assignments: [],
+  }
   const sandbox = {
     window: {
       __HERMES_PLUGIN_SDK__: sdk,
       __HERMES_PLUGINS__: { register: (id, comp) => registered.set(id, comp) },
-      location: { search: scope.search || '' },
+      location: {
+        search: scope.search || '',
+        pathname: '/screening-room',
+        assign(url) { sandboxHistory.assignments.push(String(url)) },
+      },
+      history: sandboxHistory,
       addEventListener() {},
       removeEventListener() {},
       document: { addEventListener() {}, removeEventListener() {} },
     },
     URLSearchParams,
-    URL: { createObjectURL: () => 'blob:synthetic', revokeObjectURL() {} },
+    URL: {
+      createObjectURL: () => 'blob:synthetic',
+      revokeObjectURL(url) { sandbox.urlRevokes.push(String(url)) },
+    },
     fetch: async (url, opts) => {
       calls.push({ url, opts: opts || {}, headers: (opts && opts.headers) || {} })
       if (String(url).includes('/assemblies/') && String(url).includes('/media/')) {
@@ -250,13 +290,14 @@ function frame(seconds, scope = {}) {
     Error,
     Date,
   }
+  sandbox.urlRevokes = []
   vm.runInNewContext(DASHBOARD_SRC, sandbox)
   page = registered.get('screening-room')
   assert.equal(typeof page, 'function', 'dashboard registered its page component')
   render()
 
   const harness = {
-    calls, errors, get root() { return root }, get renderCount() { return renderCount },
+    calls, errors, history: sandboxHistory, urlRevokes: sandbox.urlRevokes, get root() { return root }, get renderCount() { return renderCount },
     render, active: null,
     async settle() {
       for (let i = 0; i < 20; i++) {
@@ -280,6 +321,16 @@ function frame(seconds, scope = {}) {
     byTag(tag) { return this.all((n) => n.tag === tag) },
     findText(needle) { return this.all((n) => typeof n.textContent === 'string' && n.textContent.includes(needle)) },
     dump() { return JSON.stringify(root, (k, v) => (k === 'parent' ? undefined : v)) },
+    unmount() {
+      for (const s of instances) {
+        for (const slot of s.memo) {
+          if (slot && slot.cleanup) {
+            slot.cleanup()
+            slot.cleanup = null
+          }
+        }
+      }
+    },
   }
   return harness
 }
@@ -292,10 +343,11 @@ function timelineFixture(overrides = {}) {
 }
 
 const TOKEN = 'a'.repeat(64)
-const TIMELINE_SEARCH = '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2&assembly_token=' + TOKEN
+const TIMELINE_SEARCH = '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2'
+const SDK_CAPABILITY = { sdkToken: TOKEN }
 
 async function timelineFrame(bodies = {}, extra = {}) {
-  const h = frame({}, { bodies, search: TIMELINE_SEARCH, ...extra })
+  const h = frame({}, { bodies, search: TIMELINE_SEARCH, ...SDK_CAPABILITY, ...extra })
   await h.settle()
   return h
 }
@@ -307,7 +359,7 @@ async function timelineFrame(bodies = {}, extra = {}) {
 test('direct timeline entry skips snapshot/sync, fetches exactly the pinned view and never POSTs', async () => {
   const h = await timelineFrame({ r2: CONTRACT })
   // Simulate host deep-link: ?panel=timeline&project_id=demo&episode_id=pilot&rev=r2
-  assert.ok(DASHBOARD_SRC.includes('panel='), 'timeline deep link must be recognized in the page source')
+  assert.ok(DASHBOARD_SRC.includes('params.get("panel")'), 'timeline deep link must be recognized in the page source')
   assert.ok(DASHBOARD_SRC.includes('"timeline"'), 'timeline panel id must exist in the page source')
   // The rendered page is the timeline, not the snapshot home.
   assert.ok(h.texts().some((t) => t.includes('Timeline')), `no timeline in ${h.dump().slice(0, 800)}`)
@@ -476,14 +528,57 @@ test('every assembly GET carries the host capability header; media is fetched wi
   assert.ok(h.byTag('video').length === 1 || h.byClass('hsr-tl-fallback').length === 1, 'no preview')
 })
 
-test('missing or malformed host capability yields an auth-required state with no requests', async () => {
-  for (const search of [
-    '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2',
-    '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2&assembly_token=not-a-token',
-  ]) {
-    const h = await timelineFrame({ r2: CONTRACT }, { search })
+test('SDK-only capability: URL tokens are never accepted or retained, and legacy links are scrubbed', async () => {
+  // A pasted link carrying a capability must never become an authenticated
+  // session: the token is not read from the URL at all.
+  const withUrlToken = await timelineFrame({ r2: CONTRACT }, {
+    search: TIMELINE_SEARCH + '&assembly_token=' + TOKEN,
+    sdkToken: '',
+  })
+  assert.ok(withUrlToken.dump().includes('capability is required'), 'URL token was accepted as a capability')
+  assert.equal(withUrlToken.calls.length, 0, 'requested data from a URL-only capability')
+  assert.ok(withUrlToken.history.replacements.some((u) => !u.includes('assembly_token=')),
+    'legacy URL token was not scrubbed from address/history')
+
+  // With a valid SDK capability, no request or navigation URL may contain it.
+  const h = await timelineFrame({ r2: CONTRACT })
+  for (const call of h.calls) {
+    assert.equal(String(call.url).includes(TOKEN), false, 'capability leaked into a request URL')
+  }
+  for (const url of h.history.replacements) {
+    assert.equal(url.includes(TOKEN), false, 'capability leaked into address/history')
+  }
+  for (const url of h.history.assignments) {
+    assert.equal(url.includes(TOKEN), false, 'capability leaked into a navigation URL')
+  }
+})
+
+test('missing or malformed SDK capability yields an auth-required state with no requests', async () => {
+  for (const sdkToken of ['', 'not-a-token', 'A'.repeat(64)]) {
+    const h = await timelineFrame({ r2: CONTRACT }, { sdkToken })
     assert.ok(h.dump().includes('capability is required'), 'auth-required state missing')
     assert.equal(h.calls.length, 0, 'requested data without a valid capability')
+  }
+})
+
+test('revision switching is in-place and never reloads or loses the capability', async () => {
+  const h = await timelineFrame({ r1: CONTRACT, r2: CONTRACT }, {
+    items: [
+      { revision_id: 'r1', parent_id: null, state: 'built' },
+      { revision_id: 'r2', parent_id: 'r1', state: 'built' },
+    ],
+  })
+  const rev = h.all((n) => n.tag === 'button' && n.textContent.includes('r1 · built'))[0]
+  assert.ok(rev, 'revision history control missing')
+  rev.click()
+  await h.settle()
+  assert.equal(h.history.assignments.length, 0, 'revision change reloaded the document via URL')
+  assert.ok(h.dump().includes('r1'), 'revision did not change in place')
+  assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false)
+  const assemblyCalls = h.calls.filter((c) => String(c.url).includes('/assemblies/r1'))
+  assert.ok(assemblyCalls.length >= 1, 'new revision was not fetched')
+  for (const call of assemblyCalls) {
+    assert.equal(call.headers['X-Hermes-Assembly-Token'], TOKEN, 'capability lost on revision switch')
   }
 })
 
@@ -526,4 +621,17 @@ test('excerpt placement with a built rendition shows a bounded-excerpt fallback'
   assert.ok(well, 'media well missing')
   assert.ok(/bounded excerpt/i.test(well.textContent), 'excerpt well is blank')
   assert.equal(h.byTag('video').length, 0, 'no source clip for an excerpt')
+})
+
+test('authorized media blob URLs are revoked on unmount and on part change', async () => {
+  const mounted = await timelineFrame({ r2: CONTRACT })
+  assert.ok(mounted.byTag('video').length === 1, 'no authorized preview video')
+  mounted.unmount()
+  assert.ok(mounted.urlRevokes.includes('blob:synthetic'), 'blob URL not revoked on unmount')
+
+  const h = await timelineFrame({ r2: CONTRACT })
+  const next = h.all((n) => n.tag === 'button' && /Next →/.test(n.textContent || ''))[0]
+  next.click()
+  await h.settle()
+  assert.ok(h.urlRevokes.includes('blob:synthetic'), 'previous blob URL not revoked on part change')
 })

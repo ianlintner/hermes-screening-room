@@ -5,6 +5,11 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 
+// The dashboard's read-only timeline assertions live in their own file so the
+// targeted lane command can run them alone. Importing them here also makes the
+// existing CI dashboard step execute the whole surface test set.
+import './test_assembly_ui.mjs'
+
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..')
 const DESKTOP_SRC = readFileSync(resolve(REPO, 'desktop/plugin.js'), 'utf8')
