@@ -144,3 +144,205 @@
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: 14px;
 }
+/* --- Read-only assembly timeline (assembly/v1) --------------------------- */
+/* All colours reuse host tokens where possible; the media well stays muted
+ * and dark so pinned source and selected cut remain visually distinct. */
+.hsr-tl-root {
+  gap: 12px;
+}
+
+.hsr-tl-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.12));
+  background: var(--bg-input, rgba(255, 255, 255, 0.04));
+  color: var(--text-primary, #e5e7eb);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.hsr-tl-btn:hover:not(:disabled) {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+  border-color: #10b981;
+}
+
+.hsr-tl-btn:focus-visible,
+.hsr-tl-card:focus-visible {
+  outline: 2px solid #10b981;
+  outline-offset: 2px;
+}
+
+.hsr-tl-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hsr-tl-state,
+.hsr-tl-source,
+.hsr-tl-producers,
+.hsr-tl-inspection {
+  font-size: 12px;
+  color: var(--text-secondary, #9ca3af);
+}
+
+.hsr-tl-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+  color: var(--text-primary, #e5e7eb);
+}
+
+.hsr-tl-media-well {
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
+  background: #10141a;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hsr-tl-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.hsr-tl-preview-note {
+  font-size: 12px;
+  color: var(--text-secondary, #9ca3af);
+  border-left: 2px solid #f59e0b;
+  padding-left: 8px;
+}
+
+.hsr-tl-fallback {
+  max-width: 80%;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary, #9ca3af);
+}
+
+.hsr-tl-seek {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hsr-tl-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hsr-tl-error,
+.hsr-tl-empty {
+  border-color: #f59e0b;
+  color: var(--text-secondary, #9ca3af);
+  font-size: 13px;
+}
+
+.hsr-tl-alternates {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.hsr-tl-alt {
+  min-height: 44px;
+  border-color: rgba(245, 158, 11, 0.5);
+}
+
+.hsr-tl-alt[aria-pressed="true"] {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.hsr-tl-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hsr-tl-rev {
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.hsr-tl-rev[aria-pressed="true"] {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.hsr-tl-diff {
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--bg-muted, rgba(255, 255, 255, 0.04));
+  white-space: pre-wrap;
+}
+
+.hsr-tl-strip {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 4px 2px 10px;
+  scrollbar-width: thin;
+}
+
+.hsr-tl-card {
+  flex: 0 0 92px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.65);
+  background: rgba(245, 158, 11, 0.09);
+  color: var(--text-primary, #e5e7eb);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.hsr-tl-card:hover {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.16);
+}
+
+.hsr-tl-card.hsr-tl-selected {
+  border-color: #10b981;
+  background: rgba(16, 185, 129, 0.18);
+  box-shadow: inset 0 0 0 1px rgba(16, 185, 129, 0.55);
+}
+
+.hsr-tl-title {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hsr-tl-kind {
+  font-size: 11px;
+  color: var(--text-secondary, #9ca3af);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

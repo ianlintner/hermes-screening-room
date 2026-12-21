@@ -82,6 +82,71 @@
     return tenths ? base + "." + tenths : base;
   }
 
+  // --- read-only timeline (assembly/v1) -----------------------------------
+  // Pure helpers live at module scope so the timeline remains independent of
+  // the native review surface and can be reasoned about without a browser.
+
+  function timelineParams() {
+    try {
+      const params = new URLSearchParams(window.location.search || "");
+      if ((params.get("panel") || "") !== "timeline") return null;
+      const projectId = (params.get("project_id") || "").trim();
+      const episodeId = (params.get("episode_id") || "").trim();
+      const revisionId = (params.get("rev") || "").trim();
+      if (!projectId || !episodeId || !revisionId) return null;
+      return { projectId, episodeId, revisionId };
+    } catch {
+      return null;
+    }
+  }
+
+  function assemblyPath(scope, tail) {
+    return (
+      tail +
+      "?project_id=" + encodeURIComponent(scope.projectId) +
+      "&episode_id=" + encodeURIComponent(scope.episodeId)
+    );
+  }
+
+  // Exact per-rendition timing map: the greatest run.frame <= f wins; runs
+  // never share a point. fps is presentation metadata, never a time source.
+  function mapFrame(rendition, frame) {
+    if (!rendition || !Number.isFinite(frame)) return null;
+    let run = null;
+    for (const candidate of rendition.runs || []) {
+      if (Number(candidate.frame) <= frame && (!run || Number(candidate.frame) > Number(run.frame))) {
+        run = candidate;
+      }
+    }
+    if (!run) return null;
+    const ticks = Number(run.pts) + (frame - Number(run.frame)) * Number(run.step);
+    return (ticks - Number(rendition.origin_ticks || 0)) / Number(rendition.timescale);
+  }
+
+  function timecode(seconds) {
+    if (seconds === null || seconds === undefined || !Number.isFinite(Number(seconds))) return "--:--";
+    const total = Math.max(0, Number(seconds));
+    const m = Math.floor(total / 60);
+    const s = Math.floor(total % 60);
+    const tenth = Math.floor((total - Math.floor(total)) * 10 + 1e-6);
+    return (
+      String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0") + "." + String(tenth)
+    );
+  }
+
+  function partTiming(part, rendition) {
+    if (part.start === null || part.start === undefined) return { start: "--:--", end: "--:--" };
+    return {
+      start: timecode(mapFrame(rendition, part.start)),
+      end: timecode(mapFrame(rendition, part.end)),
+    };
+  }
+
+  function pinLabel(pin) {
+    if (!pin) return "no pinned source";
+    return (pin.video_id || "") + " · " + (pin.role || "") + " · " + (pin.revision || "");
+  }
+
   function decisionBadge(decision) {
     const label = decision === "approved" ? "Approved" : decision === "feedback" ? "Feedback" : "Needs review";
     const variant = decision === "approved" ? "default" : decision === "feedback" ? "destructive" : "secondary";
@@ -109,6 +174,298 @@
         e("span", null, (props.approved || 0) + "/" + total + " approved"),
         e("span", null, (props.feedback || 0) + " feedback · " + (props.open || 0) + " open")
       )
+    );
+  }
+
+  // Self-contained read-only timeline. It never calls snapshot, sync-kanban,
+  // review writes, uploads or any POST; deep-link entry fetches only the pinned
+  // assembly view (and its immutable revision history for the diff panel).
+  function AssemblyTimelinePage(props) {
+    const scope = props.scope;
+    const [doc, setDoc] = useState(null);
+    const [history, setHistory] = useState([]);
+    const [diff, setDiff] = useState(null);
+    const [error, setError] = useState("");
+    const [loading, setLoading] = useState(true);
+    const [cursor, setCursor] = useState(0);
+    const [inspected, setInspected] = useState(null);
+    const [previewFrame, setPreviewFrame] = useState(null);
+    const requestSeq = useRef(0);
+    const mediaRef = useRef(null);
+
+    const revision = scope.revisionId;
+
+    useEffect(() => {
+      const seq = ++requestSeq.current;
+      let live = true;
+      setLoading(true);
+      setError("");
+      Promise.all([
+        apiFetch(assemblyPath(scope, "/assemblies/" + encodeURIComponent(revision))),
+        apiFetch(assemblyPath(scope, "/assemblies")).catch(() => ({ items: [] })),
+      ]).then(([view, list]) => {
+        // A newer deep-link/draft request supersedes this response: the old
+        // cut can never repaint after the newer draft arrives.
+        if (!live || seq !== requestSeq.current) return;
+        setDoc(view);
+        setHistory(Array.isArray(list && list.items) ? list.items : []);
+        setCursor(0);
+        setInspected(null);
+        setPreviewFrame(null);
+      }).catch((err) => {
+        if (!live || seq !== requestSeq.current) return;
+        setDoc(null);
+        setError(String((err && err.message) || err || "Timeline unavailable"));
+      }).finally(() => {
+        if (live && seq === requestSeq.current) setLoading(false);
+      });
+      return () => { live = false; };
+    }, [scope.projectId, scope.episodeId, revision]);
+
+    const parts = (doc && Array.isArray(doc.parts)) ? doc.parts : [];
+    const rendition = doc ? doc.review : null;
+    const active = parts[Math.min(cursor, Math.max(0, parts.length - 1))] || null;
+    const timing = active ? partTiming(active, rendition) : { start: "--:--", end: "--:--" };
+
+    useEffect(() => {
+      setPreviewFrame(active && active.start !== null ? active.start : null);
+    }, [active && active.id, revision]);
+
+    function go(delta) {
+      if (!parts.length) return;
+      setCursor((c) => (c + delta + parts.length) % parts.length);
+    }
+
+    function onCardKey(ev, index) {
+      const key = ev && ev.key;
+      if (key === "ArrowRight" || key === "ArrowDown") {
+        ev.preventDefault && ev.preventDefault();
+        setCursor(Math.min(index + 1, parts.length - 1));
+      } else if (key === "ArrowLeft" || key === "ArrowUp") {
+        ev.preventDefault && ev.preventDefault();
+        setCursor(Math.max(index - 1, 0));
+      } else if (key === "Enter" || key === " ") {
+        ev.preventDefault && ev.preventDefault();
+        setInspected(null);
+      }
+    }
+
+    function seek(delta) {
+      setPreviewFrame((f) => {
+        const base = Number.isFinite(f) ? f : 0;
+        return Math.max(0, base + delta);
+      });
+      if (mediaRef.current && Number.isFinite(mediaRef.current.currentTime)) {
+        const seconds = mapFrame(rendition, previewFrame);
+        if (seconds !== null) mediaRef.current.currentTime = seconds;
+      }
+    }
+
+    function openDiff(baseId) {
+      if (!baseId) return;
+      apiFetch(assemblyPath(scope, "/assemblies/" + encodeURIComponent(revision) + "/diff") + "&base=" + encodeURIComponent(baseId))
+        .then(setDiff)
+        .catch(() => setDiff(null));
+    }
+
+    function previewMedia() {
+      if (!active || !active.source || !doc || !doc.review) return null;
+      const src = withProfile(
+        API_BASE +
+        "/assemblies/" + encodeURIComponent(revision) +
+        "/media/" + encodeURIComponent(active.source.video_id) +
+        "?project_id=" + encodeURIComponent(scope.projectId) +
+        "&episode_id=" + encodeURIComponent(scope.episodeId) +
+        "&rev=" + encodeURIComponent(active.source.revision || "")
+      );
+      return e("video", {
+        key: revision + ":" + active.id,
+        ref: mediaRef,
+        className: "hsr-tl-video",
+        src,
+        controls: true,
+        playsInline: true,
+        preload: "metadata",
+      });
+    }
+
+    function stateLabel() {
+      const state = doc ? doc.state : "error";
+      if (state === "draft") return "Draft — no build receipt";
+      if (state === "partial") return "Partial — build follows a parent revision";
+      if (state === "built") return "Built — pinned render";
+      return "No assembly";
+    }
+
+    return e(
+      "div",
+      { className: "hsr-root hsr-tl-root" },
+      e(
+        "div",
+        { className: "hsr-toolbar" },
+        e(
+          "div",
+          { className: "hsr-toolbar-group" },
+          e("button", {
+            type: "button",
+            className: "hsr-tl-btn",
+            onClick: () => { if (window.history && window.history.back) window.history.back(); },
+          }, "← Back"),
+          e("strong", null, "Timeline · " + scope.projectId + " / " + scope.episodeId),
+          e("span", { className: "hsr-tl-state" }, stateLabel())
+        ),
+        e(
+          "div",
+          { className: "hsr-toolbar-group" },
+          e("button", { type: "button", className: "hsr-tl-btn", disabled: !parts.length, onClick: () => go(-1) }, "← Previous"),
+          e("button", { type: "button", className: "hsr-tl-btn", disabled: !parts.length, onClick: () => go(1) }, "Next →")
+        )
+      ),
+      loading && !doc
+        ? e("div", { className: "hsr-panel" }, "Loading timeline…")
+        : null,
+      error
+        ? e("div", { className: "hsr-panel hsr-tl-error", role: "status" }, "Timeline unavailable: " + error)
+        : null,
+      doc && !parts.length
+        ? e("div", { className: "hsr-panel hsr-tl-empty", role: "status" }, "Empty timeline — this pinned revision has no placements yet.")
+        : null,
+      doc && parts.length
+        ? e(
+            React.Fragment,
+            null,
+            e(
+              "div",
+              { className: "hsr-viewer-grid" },
+              e(
+                "div",
+                { style: { display: "flex", flexDirection: "column", gap: 12 } },
+                e(
+                  "div",
+                  { className: "hsr-tl-media-well hsr-tl-preview" },
+                  rendition
+                    ? previewMedia()
+                    : e(
+                        "div",
+                        { className: "hsr-tl-fallback", role: "status" },
+                        "Bounded excerpt preview — no source clip is available for this " +
+                        (doc.state || "revision") + " revision."
+                      )
+                ),
+                active && active.status === "excerpt"
+                  ? e("div", { className: "hsr-tl-preview-note", role: "status" },
+                      "Bounded excerpt preview — assembled from a recipe, not a source clip.")
+                  : null,
+                e(
+                  "div",
+                  { className: "hsr-panel hsr-tl-seek" },
+                  e("span", { className: "hsr-tl-mono" }, "Seek " + timecode(mapFrame(rendition, previewFrame))),
+                  e("button", { type: "button", className: "hsr-tl-btn", onClick: () => seek(-1) }, "−1 frame"),
+                  e("button", { type: "button", className: "hsr-tl-btn", onClick: () => seek(1) }, "+1 frame")
+                )
+              ),
+              e(
+                "div",
+                { className: "hsr-panel hsr-tl-detail", role: "region", "aria-label": "Selected rendition" },
+                e("strong", null, active ? active.title : "No selection"),
+                e("div", { className: "hsr-meta-row" }, e("span", null, "Selected cut"), e("span", { className: "hsr-tl-mono" }, timing.start + " → " + timing.end)),
+                rendition && rendition.media
+                  ? e("div", { className: "hsr-tl-source" }, "Pinned rendition · " + pinLabel(rendition.media) + " · rev " + (rendition.media.revision || ""))
+                  : null,
+                active && active.source
+                  ? e("div", { className: "hsr-tl-source" }, "Pinned source · " + pinLabel(active.source))
+                  : e("div", { className: "hsr-tl-source" }, "Pinned source · recipe / no source clip"),
+                e("div", { className: "hsr-meta-row" },
+                  e("span", null, "Keyframe role: " + ((active && active.keyframes[0] && active.keyframes[0].role) || "none")),
+                  e("span", null, "Status: " + (active ? active.status : "—"))
+                ),
+                active && active.producers.length
+                  ? e("div", { className: "hsr-tl-producers" }, "Producers: " + active.producers.map((p) => p.board + "/" + p.card).join(", "))
+                  : null,
+                e(
+                  "div",
+                  { className: "hsr-tl-alternates" },
+                  e("strong", { style: { fontSize: 12 } }, "Inspect alternates (does not change selected take)"),
+                  (active && active.keyframes.length
+                    ? active.keyframes
+                    : [{ role: "sample", take_id: active && active.selected, image: null, offset: null }]
+                  ).map((kf, i) =>
+                    e("button", {
+                      key: (kf.take_id || "alt") + ":" + i,
+                      type: "button",
+                      className: "hsr-tl-btn hsr-tl-alt",
+                      "aria-pressed": inspected === i,
+                      onClick: () => setInspected(inspected === i ? null : i),
+                    }, "inspect " + (kf.take_id || "alternate") + " · " + kf.role)
+                  )
+                ),
+                inspected !== null
+                  ? e("div", { className: "hsr-tl-inspection", role: "status" }, "Inspecting alternate only; selected take remains " + (active.selected || "unset") + ".")
+                  : null
+              )
+            ),
+            e(
+              "div",
+              { className: "hsr-panel hsr-tl-history" },
+              e("strong", { style: { fontSize: 13 } }, "Revision history / diff"),
+              e(
+                "div",
+                { className: "hsr-toolbar-group" },
+                history.map((item) =>
+                  e("button", {
+                    key: item.revision_id,
+                    type: "button",
+                    className: "hsr-tl-btn hsr-tl-rev",
+                    "aria-pressed": item.revision_id === revision,
+                    onClick: () => {
+                      if (item.revision_id === revision) return;
+                      const url =
+                        window.location.pathname + "?panel=timeline&project_id=" +
+                        encodeURIComponent(scope.projectId) + "&episode_id=" +
+                        encodeURIComponent(scope.episodeId) + "&rev=" +
+                        encodeURIComponent(item.revision_id);
+                      if (window.location.assign) window.location.assign(url);
+                    },
+                  }, item.revision_id + " · " + item.state)
+                )
+              ),
+              history.length > 1
+                ? e("button", {
+                    type: "button",
+                    className: "hsr-tl-btn",
+                    onClick: () => {
+                      const other = history.find((i) => i.revision_id !== revision);
+                      if (other) openDiff(other.revision_id);
+                    },
+                  }, "Diff vs previous")
+                : null,
+              diff
+                ? e("pre", { className: "hsr-tl-mono hsr-tl-diff" }, JSON.stringify(diff, null, 2))
+                : null
+            ),
+            e(
+              "div",
+              { className: "hsr-tl-strip", role: "list" },
+              parts.map((part, index) => {
+                const t = partTiming(part, rendition);
+                return e("button", {
+                  key: part.id + ":" + index,
+                  type: "button",
+                  role: "listitem",
+                  tabIndex: 0,
+                  className: "hsr-tl-card" + (index === cursor ? " hsr-tl-selected" : ""),
+                  "aria-current": index === cursor ? "true" : undefined,
+                  onClick: () => setCursor(index),
+                  onKeyDown: (ev) => onCardKey(ev, index),
+                },
+                  e("span", { className: "hsr-tl-mono" }, t.start + "–" + t.end),
+                  e("span", { className: "hsr-tl-title" }, part.title),
+                  e("span", { className: "hsr-tl-kind" }, part.kind + " · " + (part.status === "excerpt" ? "bounded excerpt" : "cut"))
+                );
+              })
+            )
+          )
+        : null
     );
   }
 
@@ -657,7 +1014,14 @@
     );
   }
 
+  // Direct deep-link entry never mounts the snapshot-based review page.
+  function ScreeningRoomPage(props) {
+    const timeline = timelineParams();
+    if (timeline) return e(AssemblyTimelinePage, { scope: timeline, ...(props || {}) });
+    return e(ScreeningRoomDashboardPage, props || {});
+  }
+
   if (window.__HERMES_PLUGINS__ && typeof window.__HERMES_PLUGINS__.register === "function") {
-    window.__HERMES_PLUGINS__.register(PLUGIN_ID, ScreeningRoomDashboardPage);
+    window.__HERMES_PLUGINS__.register(PLUGIN_ID, ScreeningRoomPage);
   }
 })();
