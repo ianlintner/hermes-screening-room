@@ -100,6 +100,54 @@ def _cfg():
     return config_mod.load_screening_config()
 
 
+def _load_view():
+    """Load the read-only assembly view module once, via the same core package."""
+    full = "hermes_screening_room_core.assembly_view"
+    if full not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            full, PLUGIN_DIR / "screening_room" / "assembly_view.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load {full}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules[full]
+
+
+def _assembly_profile(view, cfg, request) -> None:
+    """Require the host-injected single-owner profile on every assembly GET."""
+    try:
+        view._profile(cfg, request)
+    except view.Unauthorized as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+def _view_http_error(view, exc) -> HTTPException:
+    """Map view errors to stable HTTP statuses without leaking local paths."""
+    if isinstance(exc, view.Unauthorized):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, view.InvalidScope):
+        return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, view.ProfileUnavailable):
+        return HTTPException(status_code=404, detail="Assembly profile is not available")
+    if isinstance(exc, view.UnknownAssembly):
+        return HTTPException(status_code=404, detail="Assembly not found")
+    if isinstance(exc, view.StaleAssemblyMedia):
+        return HTTPException(status_code=410, detail="Pinned media is stale")
+    return HTTPException(status_code=400, detail="Invalid assembly request")
+
+
+def _view_call(view, fn, *args, **kwargs):
+    """Run a read-only view function and translate its guarded errors."""
+    try:
+        return fn(*args, **kwargs)
+    except view.ViewError as exc:
+        raise _view_http_error(view, exc) from exc
+    except view.store.NotFound as exc:
+        raise HTTPException(status_code=404, detail="Assembly not found") from exc
+
+
 def _maybe_sync(cfg: Any, *, force: bool = False, board: str | None = None) -> list[dict[str, Any]]:
     if not force and not cfg.auto_sync_kanban:
         return []
@@ -501,6 +549,127 @@ async def stream_media(
             "Content-Length": str(content_length),
             "Content-Disposition": disposition,
             "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.get("/assemblies")
+async def list_assemblies(
+    request: Request,
+    project_id: str = Query(...),
+    episode_id: str = Query(...),
+) -> dict[str, Any]:
+    """List pinned revisions in a scope for the human read-only timeline."""
+    view = _load_view()
+    cfg = _cfg()
+    _assembly_profile(view, cfg, request)
+    items = await asyncio.to_thread(
+        _view_call, view, view.list_assembly_views, project_id, episode_id
+    )
+    return {"items": items}
+
+
+@router.get("/assemblies/{revision_id}")
+async def get_assembly_view(
+    revision_id: str,
+    request: Request,
+    project_id: str = Query(...),
+    episode_id: str = Query(...),
+) -> dict[str, Any]:
+    """Return one pinned revision as a sanitized, read-only timeline."""
+    view = _load_view()
+    cfg = _cfg()
+    _assembly_profile(view, cfg, request)
+    return await asyncio.to_thread(
+        _view_call, view, view.build_assembly_view, project_id, episode_id, revision_id
+    )
+
+
+@router.get("/assemblies/{revision_id}/diff")
+async def get_assembly_diff(
+    revision_id: str,
+    request: Request,
+    base: str = Query(...),
+    project_id: str = Query(...),
+    episode_id: str = Query(...),
+) -> dict[str, Any]:
+    """Expose the exact agent-tool diff for two immutable revisions."""
+    view = _load_view()
+    cfg = _cfg()
+    _assembly_profile(view, cfg, request)
+    return await asyncio.to_thread(
+        _view_call, view, view.diff_view, project_id, episode_id, base, revision_id
+    )
+
+
+@router.get("/assemblies/{revision_id}/media/{video_id}")
+async def stream_assembly_media(
+    revision_id: str,
+    video_id: str,
+    request: Request,
+    rev: str | None = Query(default=None),
+    project_id: str = Query(...),
+    episode_id: str = Query(...),
+):
+    """Stream one exact pinned member from a scoped, verified file descriptor."""
+    view = _load_view()
+    cfg = _cfg()
+    _assembly_profile(view, cfg, request)
+    path, meta, file_size = await asyncio.to_thread(
+        _view_call, view, view.resolve_assembly_media,
+        project_id, episode_id, revision_id, video_id, rev, cfg,
+    )
+    mime = meta["mime_type"]
+    disposition = f'inline; filename="{meta["filename"]}"'
+    common_headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": disposition,
+        "Cache-Control": "no-store",
+    }
+    range_header = request.headers.get("range")
+    if not range_header:
+        return FileResponse(path, media_type=mime, headers=common_headers)
+
+    match = _RANGE_RE.match(range_header.strip())
+    if not match:
+        raise HTTPException(status_code=416, detail="Invalid Range header")
+    start_s, end_s = match.group(1), match.group(2)
+    if not start_s and not end_s:
+        raise HTTPException(status_code=416, detail="Empty Range header")
+    if not start_s:
+        start = max(0, file_size - int(end_s))
+        end = file_size - 1
+    else:
+        start = int(start_s)
+        end = int(end_s) if end_s else file_size - 1
+    if start >= file_size or start > end:
+        raise HTTPException(
+            status_code=416,
+            detail="Requested Range Not Satisfiable",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+    end = min(end, file_size - 1)
+    content_length = end - start + 1
+
+    def _iter_file():
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            remaining = content_length
+            while remaining > 0:
+                chunk = handle.read(min(_CHUNK_SIZE, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(
+        _iter_file(),
+        status_code=206,
+        media_type=mime,
+        headers={
+            **common_headers,
+            "Content-Range": f"bytes {start}-{end}/{file_size}",
+            "Content-Length": str(content_length),
         },
     )
 

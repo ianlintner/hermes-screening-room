@@ -1,0 +1,499 @@
+"""Read-only assembly view API tests (synthetic inputs only).
+
+Every fixture is created under a temporary directory; no real project data,
+private paths or cards appear here. Tests assert the host-authenticated,
+single-owner scope boundary, exact revision pinning, sanitized responses,
+byte-range media, stale/swapped/symlink rejection and zero side effects.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PREFIX = "/api/plugins/screening-room"
+PROFILE_HEADER = "X-Hermes-Assembly-Profile"
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_router():
+    return _load_module("hermes_screening_room_api_assembly", REPO_ROOT / "dashboard" / "plugin_api.py").router
+
+
+FIXTURES = REPO_ROOT / "tests" / "fixtures"
+
+
+def _fixture(name: str) -> dict:
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+class AssemblyApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.library = self.home / "plugin-data" / "screening-room" / "library"
+        self.project = "demo"
+        self.episode = "pilot"
+        self.assets = self.library / "projects" / self.project / "episodes" / self.episode / "assets"
+        self.assets.mkdir(parents=True)
+        self.video_bytes = b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 8
+        self.media = self.assets / "shot.mp4"
+        self.media.write_bytes(self.video_bytes)
+        self.digest = hashlib.sha256(self.video_bytes).hexdigest()
+
+        self.fake_catalog = {}
+        self._old = {k: os.environ.get(k) for k in (
+            "HERMES_HOME", "HERMES_SCREENING_LIBRARY_ROOT", "HERMES_SCREENING_REVIEWS_DB",
+            "HERMES_SCREENING_ASSEMBLY_WRITER",
+        )}
+        os.environ["HERMES_HOME"] = str(self.home)
+        os.environ["HERMES_SCREENING_LIBRARY_ROOT"] = str(self.library)
+        os.environ.pop("HERMES_SCREENING_REVIEWS_DB", None)
+        os.environ.pop("HERMES_SCREENING_ASSEMBLY_WRITER", None)
+
+        from screening_room import assembly_contract as ac
+
+        self.ac = ac
+        self.view = _load_module(
+            "hermes_screening_room_assembly_view", REPO_ROOT / "screening_room" / "assembly_view.py"
+        )
+        self.store = self.view.store
+        self._seed_catalog()
+        self._seed_store()
+
+        app = FastAPI()
+        app.include_router(_load_router(), prefix=PREFIX)
+        self.client = TestClient(app)
+
+    def tearDown(self) -> None:
+        for key, value in self._old.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self._tmp.cleanup()
+
+    # --- fixtures ---------------------------------------------------------
+
+    def _pin(self, revision: str = "v1") -> dict:
+        return {
+            "project_id": self.project,
+            "episode_id": self.episode,
+            "asset_id": "a1b2c3d4e5f60708",
+            "video_id": "0f1e2d3c4b5a6978",
+            "revision": revision,
+            "version": "a1-b2",
+            "sha256": self.digest,
+            "role": "source",
+        }
+
+    def _rendition(self, role: str) -> dict:
+        pin = self._pin()
+        pin["role"] = role
+        return {
+            "media": pin,
+            "timescale": 90000,
+            "origin_ticks": 0,
+            "runs": [{"frame": 0, "pts": 0, "step": 3000}],
+        }
+
+    def _assembly(self, revision: str = "r1", *, parent=None, frames=120) -> dict:
+        pin = self._pin()
+        part = {
+            "id": "a",
+            "kind": "scene",
+            "title": "First scene",
+            "group": "act-one",
+            "frames": frames,
+            "selected": "blue",
+            "takes": [{
+                "id": "blue",
+                "clip": pin,
+                "recipe_sha256": None,
+                "audio": "embedded",
+                "mix_sha256": "2" * 64,
+                "inputs": ["3" * 64],
+            }],
+            "keyframes": [{"role": "sample", "image": None, "offset": 10, "take_id": "blue"}],
+            "producers": [{"board": "board-1", "card": "card-1"}],
+        }
+        return {
+            "schema": "assembly/v1",
+            "project_id": self.project,
+            "episode_id": self.episode,
+            "revision_id": revision,
+            "parent_id": parent,
+            "fps": {"num": 30, "den": 1},
+            "placements": [part],
+            "operation_id": "op-" + revision,
+            "reason": "Synthetic assembly for API tests",
+            "author_card": "card-1",
+        }
+
+    def _receipt(self, assembly: dict, *, frames: int = 120, job: str = "job-1") -> dict:
+        doc = {
+            "schema": "build/v1",
+            "assembly_sha256": self.ac.canonical_digest(assembly),
+            "job_id": job,
+            "renderer": "synthetic-renderer",
+            "frames": frames,
+            "ranges": [{"id": "a", "start": 0, "end": frames, "input_sha256": self.digest}],
+            "master": self._rendition("master"),
+            "review": self._rendition("review"),
+            "qa_sha256": "4" * 64,
+            "audio_sha256": "5" * 64,
+        }
+        self.ac.validate_receipt(doc, assembly)
+        return doc
+
+    def _seed_catalog(self) -> None:
+        meta = {
+            "id": "0f1e2d3c4b5a6978",
+            "title": "shot",
+            "kind": "Episode asset",
+            "media_type": "video",
+            "mime_type": "video/mp4",
+            "filename": self.media.name,
+            "file_path": str(self.media.resolve()),
+            "rel_path": str(self.media.relative_to(self.library)),
+            "note": "",
+            "pinned": True,
+            "size": len(self.video_bytes),
+            "modified": 1,
+            "version": "a1-b2",
+            "asset_id": "a1b2c3d4e5f60708",
+            "asset_title": "shot",
+            "group": "pilot",
+            "revision": "v1",
+            "revision_num": 1,
+            "asset_note": "",
+            "project_id": self.project,
+            "episode_id": self.episode,
+        }
+        self.fake_catalog = {self.media.name: (self.media, meta)}
+        patcher = mock.patch.object(self.view.catalog, "scan_catalog", return_value=self.fake_catalog)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _seed_store(self) -> None:
+        patcher = mock.patch.dict(os.environ, {self.store.WRITER_ENV: "1"})
+        patcher.start()
+        conn = sqlite3.connect(self.store.db_path())
+        conn.executescript(self.store.SCHEMA)
+        docs = {
+            "r1": self._assembly("r1"),
+            "r2": self._assembly("r2", parent="r1", frames=60),
+            "r3": self._assembly("r3", parent="r2"),
+        }
+        for rev, doc in docs.items():
+            conn.execute(
+                "INSERT INTO revisions (project_id,episode_id,revision_id,parent_id,operation_id,document,created_utc)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (self.project, self.episode, rev, doc["parent_id"], doc["operation_id"],
+                 json.dumps(doc, sort_keys=True), "2026-01-01T00:00:00Z"),
+            )
+        conn.execute(
+            "INSERT INTO heads (project_id,episode_id,revision_id) VALUES (?,?,?)",
+            (self.project, self.episode, "r3"),
+        )
+        conn.execute(
+            "INSERT INTO builds (project_id,episode_id,revision_id,job_id,receipt,created_utc) VALUES (?,?,?,?,?,?)",
+            (self.project, self.episode, "r1", "job-1",
+             json.dumps(self._receipt(docs["r1"]), sort_keys=True), "2026-01-01T00:00:00Z"),
+        )
+        conn.commit()
+        conn.close()
+        patcher.stop()
+
+    def _tree(self) -> dict[str, tuple[int, int]]:
+        """Snapshot of every file's size and mtime_ns under the fake home."""
+        return {
+            str(p.relative_to(self.home)): (p.stat().st_size, p.stat().st_mtime_ns)
+            for p in self.home.rglob("*") if p.is_file()
+        }
+
+    def _get(self, path: str, **kwargs):
+        headers = {PROFILE_HEADER: self.home.name, **kwargs.pop("headers", {})}
+        if "project_id=" not in path:
+            path = path + ("&" if "?" in path else "?") + self._url().lstrip("?")
+        return self.client.get(PREFIX + path, headers=headers, **kwargs)
+
+    def _url(self, project=None, episode=None) -> str:
+        return "?project_id={}&episode_id={}".format(project or self.project, episode or self.episode)
+
+    # --- tests ------------------------------------------------------------
+
+    def test_first_the_view_module_exists(self) -> None:
+        self.assertTrue(hasattr(self.view, "build_assembly_view"))
+
+    def test_list_and_detail_shape(self) -> None:
+        response = self._get("/assemblies" + self._url())
+        self.assertEqual(response.status_code, 200, response.text)
+        items = response.json()["items"]
+        self.assertEqual(
+            [(i["revision_id"], i["parent_id"], i["state"]) for i in items],
+            [("r1", None, "built"), ("r2", "r1", "partial"), ("r3", "r2", "draft")],
+        )
+        self.assertTrue(all(set(i) == {"revision_id", "parent_id", "state"} for i in items))
+
+        detail = self._get("/assemblies/r1" + self._url()).json()
+        self.assertEqual(
+            set(detail),
+            {"revision_id", "parent_id", "state", "fps", "review", "parts"},
+        )
+        self.assertEqual(detail["revision_id"], "r1")
+        self.assertEqual(detail["fps"], {"num": 30, "den": 1})
+        self.assertEqual(detail["state"], "built")
+        self.assertEqual(
+            set(detail["review"]), {"media", "timescale", "origin_ticks", "runs"}
+        )
+        self.assertEqual(
+            set(detail["review"]["media"]),
+            {"video_id", "version", "revision", "role"},
+        )
+        part = detail["parts"][0]
+        self.assertEqual(
+            set(part),
+            {"id", "kind", "title", "frames", "start", "end", "status",
+             "selected", "source", "keyframes", "producers"},
+        )
+        self.assertEqual((part["frames"], part["start"], part["end"]), (120, 0, 120))
+        self.assertEqual(part["status"], "ready")
+        self.assertEqual(part["selected"], "blue")
+        self.assertEqual(
+            set(part["source"]), {"video_id", "version", "revision", "role"}
+        )
+        self.assertEqual(len(part["keyframes"]), 1)
+        self.assertEqual(
+            set(part["keyframes"][0]),
+            {"role", "image", "offset", "take_id"},
+        )
+        self.assertEqual(part["producers"], [{"board": "board-1", "card": "card-1"}])
+
+    def test_draft_detail_has_null_numeric_ranges_and_review(self) -> None:
+        detail = self._get("/assemblies/r3" + self._url()).json()
+        self.assertEqual(detail["state"], "draft")
+        self.assertIsNone(detail["review"])
+        part = detail["parts"][0]
+        self.assertEqual(part["frames"], 120)
+        self.assertIsNone(part["start"])
+        self.assertIsNone(part["end"])
+        self.assertEqual(part["status"], "planned")
+
+    def test_diff_matches_tool_changes(self) -> None:
+        from screening_room import assembly_tools
+
+        response = self._get("/assemblies/r2/diff?base=r1" + "&" + self._url().lstrip("?"))
+        self.assertEqual(response.status_code, 200, response.text)
+        expected = assembly_tools.assembly_diff(self.project, self.episode, "r1", "r2")
+        self.assertEqual(response.json(), expected)
+        self.assertEqual(response.json()["changes"][0]["id"], "a")
+        self.assertEqual(response.json()["changes"][0]["fields"], ["frames"])
+
+    def test_exact_revision_scope_and_unknown(self) -> None:
+        self.assertEqual(self._get("/assemblies/r9" + self._url()).status_code, 404)
+        self.assertEqual(
+            self._get("/assemblies/r1" + self._url(project="other")).status_code, 400
+        )
+        self.assertEqual(
+            self._get("/assemblies/r1" + self._url(episode="other")).status_code, 400
+        )
+        self.assertEqual(
+            self._get("/assemblies/r1/diff?base=r9&" + self._url().lstrip("?")).status_code,
+            404,
+        )
+        self.assertEqual(
+            self._get("/assemblies" + "?project_id=bad.id&episode_id=pilot").status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.get(
+                PREFIX + "/assemblies", headers={PROFILE_HEADER: self.home.name}
+            ).status_code,
+            422,
+        )
+
+    def test_host_profile_auth_rejects_mismatch_and_missing(self) -> None:
+        response = self.client.get(PREFIX + "/assemblies" + self._url())
+        self.assertEqual(response.status_code, 403)
+        response = self.client.get(
+            PREFIX + "/assemblies" + self._url(),
+            headers={PROFILE_HEADER: "another-profile"},
+        )
+        self.assertEqual(response.status_code, 403)
+        response = self._get(
+            "/assemblies" + self._url(), headers={PROFILE_HEADER: "another-profile"}
+        )
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["detail"], "assembly profile mismatch")
+
+    def test_unavailable_board_and_empty_profile(self) -> None:
+        # Missing boards directory is not consulted by assembly routes.
+        with mock.patch.object(self.view.kanban_sync, "sync_kanban_events", side_effect=AssertionError("sync called")):
+            response = self._get("/assemblies" + self._url())
+            self.assertEqual(response.status_code, 200)
+        empty_home = self.tmp / "empty-home"
+        empty_home.mkdir()
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(empty_home)}):
+            response = self.client.get(
+                PREFIX + "/assemblies" + self._url(),
+                headers={PROFILE_HEADER: empty_home.name},
+            )
+            self.assertEqual(response.status_code, 404)
+
+    def test_media_byte_range_and_descriptor(self) -> None:
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"
+        full = self._get(base)
+        self.assertEqual(full.status_code, 200, full.text)
+        self.assertEqual(full.content, self.video_bytes)
+        self.assertEqual(full.headers["accept-ranges"], "bytes")
+        self.assertIn("no-store", full.headers["cache-control"])
+
+        ranged = self._get(base, headers={"Range": "bytes=10-99"})
+        self.assertEqual(ranged.status_code, 206, ranged.text)
+        self.assertEqual(ranged.content, self.video_bytes[10:100])
+        self.assertEqual(ranged.headers["content-range"], f"bytes 10-99/{len(self.video_bytes)}")
+        self.assertEqual(ranged.headers["content-length"], "90")
+        suffix = self._get(base, headers={"Range": "bytes=-32"})
+        self.assertEqual(suffix.status_code, 206)
+        self.assertEqual(suffix.content, self.video_bytes[-32:])
+        unsatisfiable = self._get(base, headers={"Range": "bytes=999999-"})
+        self.assertEqual(unsatisfiable.status_code, 416)
+
+    def test_media_stale_token_stale_digest_and_swap(self) -> None:
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev="
+        self.assertEqual(self._get(base + "v2").status_code, 410)
+        self.assertEqual(self._get(base + "stale").status_code, 410)
+        # Foreign video id or assembly id cannot reach the media.
+        self.assertEqual(
+            self._get("/assemblies/r1/media/deadbeefdeadbeef?rev=v1").status_code, 404
+        )
+        self.assertEqual(
+            self._get("/assemblies/r3/media/0f1e2d3c4b5a6978?rev=v1").status_code, 404
+        )
+        original = self.media.read_bytes()
+        try:
+            self.media.write_bytes(original + b"tampered")
+            self.assertEqual(self._get(base + "v1").status_code, 410)
+        finally:
+            self.media.write_bytes(original)
+        # The pin's opened identity is remembered: a restored file with a new
+        # identity/mtime stays stale until the digest cache is explicitly reset.
+        self.assertEqual(self._get(base + "v1").status_code, 410)
+        for mod in sys.modules.values():
+            if getattr(mod, "__file__", None) == str(REPO_ROOT / "screening_room" / "assembly_view.py"):
+                getattr(mod, "_pin_identity", {}).clear()
+                getattr(mod, "_digest_cache", {}).clear()
+        self.assertEqual(self._get(base + "v1").status_code, 200)
+
+    def test_media_stale_catalog_version_and_ctime_swap(self) -> None:
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"
+        self.assertEqual(self._get(base).status_code, 200)
+        catalog = self.fake_catalog[self.media.name][1]
+        with mock.patch.object(self.view.catalog, "scan_catalog", return_value={
+            self.media.name: (self.media, {**catalog, "version": "ff-ee"})
+        }):
+            self.assertEqual(self._get(base).status_code, 410)
+        # Same bytes and mtime but a new inode: ctime/identity change must fail.
+        stat_before = self.media.stat()
+        replacement = self.tmp / "swap.mp4"
+        replacement.write_bytes(self.video_bytes)
+        os.replace(replacement, self.media)
+        os.utime(self.media, ns=(stat_before.st_atime_ns, stat_before.st_mtime_ns))
+        self.fake_catalog[self.media.name] = (
+            self.media, {**catalog, "file_path": str(self.media.resolve())}
+        )
+        self.assertEqual(self._get(base).status_code, 410)
+
+    def test_media_symlink_and_cross_scope_denial(self) -> None:
+        outside = self.tmp / "private.mp4"
+        outside.write_bytes(self.video_bytes)
+        link = self.assets / "escape.mp4"
+        link.symlink_to(outside)
+        self.fake_catalog[link.name] = (
+            link, {**self.fake_catalog[self.media.name][1], "id": "deadbeefdeadbeef",
+                   "filename": link.name, "file_path": str(link)}
+        )
+        self.assertEqual(
+            self._get("/assemblies/r1/media/deadbeefdeadbeef?rev=v1").status_code, 404
+        )
+        link.unlink()
+
+        catalog = self.fake_catalog[self.media.name][1]
+        with mock.patch.object(self.view.catalog, "scan_catalog", return_value={
+            self.media.name: (self.media, {**catalog, "project_id": "other"})
+        }):
+            self.assertEqual(
+                self._get("/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1").status_code,
+                404,
+            )
+
+    def test_no_writes_or_side_effects(self) -> None:
+        from screening_room import kanban_sync, reviews
+
+        tree_before = self._tree()
+        db = self.store.db_path()
+        db_before = db.read_bytes()
+        with mock.patch.object(self.view.api_module, "_maybe_sync", side_effect=AssertionError("sync")) as sync, \
+             mock.patch.object(kanban_sync, "ensure_project", side_effect=AssertionError("write")), \
+             mock.patch.object(kanban_sync, "ensure_episode_folder", side_effect=AssertionError("write")), \
+             mock.patch.object(reviews, "add_review", side_effect=AssertionError("write")), \
+             mock.patch.object(self.store, "init_db", side_effect=AssertionError("init")):
+            for path in (
+                "/assemblies" + self._url(),
+                "/assemblies/r1" + self._url(),
+                "/assemblies/r2/diff?base=r1&" + self._url().lstrip("?"),
+                "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1",
+            ):
+                self.assertEqual(self._get(path).status_code, 200)
+            sync.assert_not_called()
+        self.assertEqual(self._tree(), tree_before)
+        self.assertEqual(db.read_bytes(), db_before)
+
+    def test_no_mutating_routes_registered(self) -> None:
+        routes = []
+        for route in _load_router().routes:
+            methods = getattr(route, "methods", set()) or set()
+            routes.append((route.path, sorted(methods)))
+        mutators = [
+            (path, methods) for path, methods in routes
+            if any(m in methods for m in ("POST", "PUT", "PATCH", "DELETE"))
+        ]
+        # Existing unrelated routes are preserved; no assembly mutator exists.
+        assembly_mutators = [entry for entry in mutators if "/assembl" in entry[0]]
+        self.assertEqual(assembly_mutators, [])
+        self.assertTrue(mutators)
+
+    def test_response_has_no_local_paths_or_secrets(self) -> None:
+        for path in (
+            "/assemblies" + self._url(),
+            "/assemblies/r1" + self._url(),
+            "/assemblies/r2/diff?base=r1&" + self._url().lstrip("?"),
+        ):
+            text = self._get(path).text
+            for secret in (str(self.home), str(self.tmp), "/home/", "HERMES_", "plugin-data"):
+                self.assertNotIn(secret, text)
+
+
+if __name__ == "__main__":
+    unittest.main()
