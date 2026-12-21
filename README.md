@@ -100,6 +100,26 @@ When an agent publishes a new revision with `screening_publish_asset`, it return
 
 Paste that line in chat and Hermes Desktop renders an interactive review card that jumps directly to the revision in Screening Room.
 
+## Assembly contract (frozen)
+
+A deterministic, read-only **assembly contract** defines the ordered cut that agents
+own and the timeline that humans review. It is intentionally pure data: the JSON
+Schema in `schema/assembly.schema.json` (draft 2020-12) freezes the structural
+shapes, and `screening_room/assembly_contract.py` implements the semantic rules and
+a canonical SHA-256 digest using only the standard library. There is no IO, store
+or API surface in the contract layer.
+
+- `validate_assembly(doc)` and `validate_receipt(doc, assembly)` raise `ValueError`
+  on any contract violation (closed objects, scoped pins, local take references,
+  contiguous ranges, monotonic rendition timing, and digest agreement).
+- Agents own the ordered assembly; the human surface receives a **read-only
+  timeline** derived from build receipts. No gate semantics or approval authority
+  change.
+- Synthetic fixtures (`tests/fixtures/assembly.json`, `receipt.json`, `draft.json`)
+  exercise the contract without any real episode data.
+
+See `ARCHITECTURE.md` for the frozen plan and invariants.
+
 ## Security & Architecture Invariants
 
 - **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.
