@@ -297,7 +297,7 @@ function frame(seconds, scope = {}) {
   render()
 
   const harness = {
-    calls, errors, history: sandboxHistory, urlRevokes: sandbox.urlRevokes, get root() { return root }, get renderCount() { return renderCount },
+    calls, errors, sdk, history: sandboxHistory, urlRevokes: sandbox.urlRevokes, get root() { return root }, get renderCount() { return renderCount },
     render, active: null,
     async settle() {
       for (let i = 0; i < 20; i++) {
@@ -528,28 +528,46 @@ test('every assembly GET carries the host capability header; media is fetched wi
   assert.ok(h.byTag('video').length === 1 || h.byClass('hsr-tl-fallback').length === 1, 'no preview')
 })
 
-test('SDK-only capability: URL tokens are never accepted or retained, and legacy links are scrubbed', async () => {
-  // A pasted link carrying a capability must never become an authenticated
-  // session: the token is not read from the URL at all.
-  const withUrlToken = await timelineFrame({ r2: CONTRACT }, {
+test('host-injected deep-link capability is promoted into the SDK session and scrubbed from the URL', async () => {
+  // The CLI `view-token` capability is the only in-repo producer. A host
+  // injects it into the deep link; the plugin promotes it into the in-memory
+  // SDK on load and removes it from address/history before any read.
+  const h = await timelineFrame({ r2: CONTRACT }, {
     search: TIMELINE_SEARCH + '&assembly_token=' + TOKEN,
     sdkToken: '',
   })
-  assert.ok(withUrlToken.dump().includes('capability is required'), 'URL token was accepted as a capability')
-  assert.equal(withUrlToken.calls.length, 0, 'requested data from a URL-only capability')
-  assert.ok(withUrlToken.history.replacements.some((u) => !u.includes('assembly_token=')),
-    'legacy URL token was not scrubbed from address/history')
-
-  // With a valid SDK capability, no request or navigation URL may contain it.
-  const h = await timelineFrame({ r2: CONTRACT })
+  assert.equal(h.sdk.assemblyToken, TOKEN, 'host capability did not reach the SDK session')
+  assert.ok(h.texts().some((t) => t.includes('Timeline')), 'timeline did not load with host capability')
+  assert.ok(h.history.replacements.some((u) => !u.includes('assembly_token=')), 'URL token was not scrubbed')
   for (const call of h.calls) {
     assert.equal(String(call.url).includes(TOKEN), false, 'capability leaked into a request URL')
+    if (String(call.url).includes('/assemblies')) {
+      assert.equal(call.headers['X-Hermes-Assembly-Token'], TOKEN, 'missing capability header')
+    }
   }
-  for (const url of h.history.replacements) {
-    assert.equal(url.includes(TOKEN), false, 'capability leaked into address/history')
-  }
-  for (const url of h.history.assignments) {
+  for (const url of [...h.history.replacements, ...h.history.assignments]) {
     assert.equal(url.includes(TOKEN), false, 'capability leaked into a navigation URL')
+  }
+})
+
+test('non-timeline routes also scrub URL capabilities on plugin load', async () => {
+  const h = frame({}, { search: '?profile=demo&assembly_token=' + TOKEN, sdkToken: '' })
+  await h.settle()
+  assert.ok(h.history.replacements.length > 0, 'no scrub on a non-timeline route')
+  assert.ok(h.history.replacements.every((u) => !u.includes('assembly_token=')), 'token left in the address')
+  assert.equal(h.sdk.assemblyToken, TOKEN, 'capability should still be promoted for the session')
+})
+
+test('invalid URL capabilities are scrubbed and never promoted', async () => {
+  for (const value of ['not-a-token', 'A'.repeat(64)]) {
+    const h = await timelineFrame({}, {
+      search: TIMELINE_SEARCH + '&assembly_token=' + value,
+      sdkToken: '',
+    })
+    await h.settle()
+    assert.ok(h.history.replacements.some((u) => !u.includes('assembly_token=')), 'invalid token not scrubbed')
+    assert.ok(h.dump().includes('capability is required'), 'invalid token became a capability')
+    assert.equal(h.calls.length, 0, 'requested data with an invalid capability')
   }
 })
 
@@ -562,6 +580,7 @@ test('missing or malformed SDK capability yields an auth-required state with no 
 })
 
 test('revision switching is in-place and never reloads or loses the capability', async () => {
+  assert.ok(DASHBOARD_SRC.includes('setRevisionOverride(null)'), 'stale revision override has no reset')
   const h = await timelineFrame({ r1: CONTRACT, r2: CONTRACT }, {
     items: [
       { revision_id: 'r1', parent_id: null, state: 'built' },

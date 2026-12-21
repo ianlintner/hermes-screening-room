@@ -41,35 +41,44 @@
     return path + sep + "profile=" + encodeURIComponent(profile);
   }
 
-  // A capability is a bearer secret: it must never travel in a URL, where it
-  // leaks to history, Referer and proxy logs. Hosts inject it through the SDK.
-  // Legacy links that still carry `assembly_token` are scrubbed immediately,
-  // but the value is NEVER consumed as a credential.
-  let legacyTokenScrubbed = false;
+  // Capability transport: the host injects the CLI-printed read capability
+  // into the deep link (the only in-repo producer is `view-token`), or a host
+  // SDK may expose it directly. On load we promote a well-formed value into an
+  // in-memory SDK session and immediately scrub it from address/history, so no
+  // subsequent URL, Referer or proxy log carries the bearer secret. A profile
+  // NAME is metadata only and is never a credential.
+  let sessionCapability = null;
 
-  function scrubLegacyToken() {
-    if (legacyTokenScrubbed) return;
-    legacyTokenScrubbed = true;
+  function bootstrapCapability() {
+    let injected = "";
     try {
       const params = new URLSearchParams(window.location.search || "");
-      if (!params.has("assembly_token")) return;
-      params.delete("assembly_token");
-      const query = params.toString();
-      const path = (window.location.pathname || "").split("?")[0];
-      const clean = path + (query ? "?" + query : "");
-      if (window.history && window.history.replaceState) {
-        window.history.replaceState(null, "", clean);
+      injected = (params.get("assembly_token") || "").trim();
+      if (injected && TOKEN_RE.test(injected)) {
+        SDK.assemblyToken = injected;
+        sessionCapability = { token: injected, profile: selectedProfile() };
+      }
+      if (params.has("assembly_token")) {
+        params.delete("assembly_token");
+        const query = params.toString();
+        const path = (window.location.pathname || "").split("?")[0];
+        if (window.history && window.history.replaceState) {
+          window.history.replaceState(null, "", path + (query ? "?" + query : ""));
+        }
       }
     } catch {}
+    if (!sessionCapability) {
+      const token = String(SDK.assemblyToken || (SDK.config && SDK.config.assemblyToken) || "").trim();
+      if (TOKEN_RE.test(token)) sessionCapability = { token: token, profile: selectedProfile() };
+    }
   }
 
+  // Scrub on plugin load, not on timeline entry: tokens must never remain in
+  // the address/history of any route, even the native dashboard home.
+  bootstrapCapability();
+
   function assemblyCapability() {
-    scrubLegacyToken();
-    // A profile NAME is metadata only and is never treated as a credential.
-    // Only a syntactically valid 64-hex SDK capability is accepted.
-    const token = String(SDK.assemblyToken || (SDK.config && SDK.config.assemblyToken) || "").trim();
-    if (!TOKEN_RE.test(token)) return null;
-    return { token: token, profile: selectedProfile() };
+    return sessionCapability;
   }
 
   function assemblyHeaders(capability, extra) {
@@ -269,6 +278,12 @@
     const capability = scope.capability;
 
     const revision = revisionOverride || scope.revisionId;
+
+    // A deep-link revision change while mounted must win over an older
+    // in-place history selection; otherwise a stale override shadows it.
+    useEffect(() => {
+      setRevisionOverride(null);
+    }, [scope.revisionId]);
 
     // A blob URL must never outlive the component, even when a revision list
     // is still mounted while its detail pane is replaced.

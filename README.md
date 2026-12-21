@@ -164,19 +164,18 @@ Hosts can deep-link directly into a pinned, human read-only timeline without
 touching the native review surface or its snapshot:
 
 ```text
-/screening-room?panel=timeline&project_id=<project>&episode_id=<episode>&rev=<revision>
+/screening-room?panel=timeline&project_id=<project>&episode_id=<episode>&rev=<revision>&assembly_token=<capability>
 ```
 
-The host injects the CLI-printed capability **only through the plugin SDK**
-(`sdk.assemblyToken`, or `sdk.config.assemblyToken`), never in the URL. It is
-sent as `X-Hermes-Assembly-Token` on every read GET, including authorized
-preview-byte fetches. A missing or malformed SDK capability renders an
-auth-required state without requests. Legacy deep links that still carry
-`assembly_token` are scrubbed from the address and history immediately and the
-value is never consumed as a credential: pasted or shared links cannot become
-authenticated sessions, and no bearer token reaches history, Referer or proxy
-logs. Revision history/diff switches the pinned revision in place, with no
-document reload and no capability in the navigation URL. Because a native
+The host injects the CLI-printed capability into the deep link under
+`assembly_token` (a host SDK may also expose it as `sdk.assemblyToken` or
+`sdk.config.assemblyToken`). On plugin load a well-formed value is promoted
+once into the in-memory SDK session and removed from the address and history
+immediately, before any read. No request, revision switch or subsequent
+navigation URL ever carries the bearer token, so it cannot leak through
+history, Referer or proxy logs. A missing or malformed capability renders an
+auth-required state without requests. Revision history/diff switches the pinned
+revision in place, with no document reload. Because a native
 `<video src>` cannot carry custom headers, authorized preview bytes are fetched
 with the same header and played from a short-lived object URL that is revoked
 on revision change and unmount.
