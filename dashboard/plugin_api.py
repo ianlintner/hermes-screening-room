@@ -620,7 +620,12 @@ async def stream_assembly_media(
         project_id, episode_id, revision_id, video_id, rev, cfg,
     )
     mime = meta["mime_type"]
-    disposition = f'inline; filename="{meta["filename"]}"'
+    # Catalog filenames are untrusted metadata: escape quotes and backslashes
+    # and drop control characters before placing them in a header.
+    safe_name = "".join(
+        char for char in str(meta["filename"]) if 32 <= ord(char) < 127
+    ).replace("\\", "\\\\").replace('"', '\\"')
+    disposition = f'inline; filename="{safe_name}"'
     common_headers = {
         "Accept-Ranges": "bytes",
         "Content-Disposition": disposition,

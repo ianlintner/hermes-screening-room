@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any, Mapping
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
@@ -145,14 +146,46 @@ def provision_view_token(cfg: Any) -> str:
     import secrets
 
     path = token_path(cfg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.is_file():
-        token = secrets.token_hex(32)
+    parent = path.parent
+    # The capability lives in a private directory: create it 0700 even when
+    # the data dir does not exist yet (mode is independent of the umask).
+    parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    if path.is_symlink():
+        raise Unauthorized("assembly view token is a symlink")
+    try:
+        return _read_view_token(path)
+    except (OSError, UnicodeError):
+        pass
+    # O_EXCL makes concurrent provisioners converge: the loser re-reads the
+    # winner's token instead of raising. fsync makes the capability durable
+    # before it can be handed to a host process.
+    token = secrets.token_hex(32)
+    try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return _read_view_token(path)
+    try:
         with os.fdopen(fd, "w", encoding="ascii") as handle:
             handle.write(token + "\n")
-    else:
-        token = path.read_text(encoding="ascii").strip()
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise
+    return token
+
+
+def _read_view_token(path: Path) -> str:
+    if path.is_symlink():
+        raise Unauthorized("assembly view token is a symlink")
+    token = path.read_text(encoding="ascii").strip()
     if not _TOKEN_RE.fullmatch(token):
         raise Unauthorized("invalid assembly view token")
     return token
@@ -357,6 +390,7 @@ def diff_view(
 _digest_cache: dict[tuple[int, int, int, int, int], str] = {}
 _pin_identity: dict[tuple[str, ...], tuple[int, int, int, int, int]] = {}
 _CACHE_LIMIT = 256
+_CACHE_LOCK = threading.RLock()
 
 
 def _file_identity(path: Path) -> os.stat_result:
@@ -369,16 +403,13 @@ def _identity_key(info: os.stat_result) -> tuple[int, int, int, int, int]:
     )
 
 
-def _verified_digest(
-    path: Path, root: Path, expected: str,
-    pin_key: tuple[str, ...] | None = None,
-) -> int:
-    """Hash through a no-follow fd; bind the digest to the opened identity.
+def _safe_realpath(path: Path, root: Path) -> Path:
+    """Resolve once, then re-check containment on every later use.
 
-    The stat before open, the fstat of the descriptor and the stat after read
-    must all agree on device/inode/size/mtime/ctime. A cached digest is reused
-    only for that exact identity, so a swap with restored timestamps (ctime
-    changes) or a content edit (size/mtime changes) fails closed.
+    The path eventually opened must be the path that was checked: intermediate
+    symlinked directories are rejected, and containment is verified against
+    the resolved root. Callers open the returned realpath with O_NOFOLLOW, so
+    the final component cannot be swapped for a symlink either.
     """
     try:
         resolved_root = root.resolve(strict=True)
@@ -389,19 +420,49 @@ def _verified_digest(
         raise StaleAssemblyMedia("media escapes the library root")
     if path.is_symlink() or resolved.is_symlink():
         raise StaleAssemblyMedia("media is a symlink")
+    return resolved
+
+
+def _open_verified(resolved: Path):
+    """Open a resolved path with no-follow, checking before/after identity."""
     try:
-        before = _file_identity(path)
-        if not os.path.isfile(path) or not hasattr(os, "O_NOFOLLOW"):
+        before = _file_identity(resolved)
+        if not resolved.is_file() or not hasattr(os, "O_NOFOLLOW"):
             raise StaleAssemblyMedia("media is not a regular file")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
     except OSError as exc:
         raise StaleAssemblyMedia(f"media cannot be opened safely: {exc}") from None
     try:
         opened = os.fstat(fd)
-        if _identity_key(opened) != _identity_key(before):
-            raise StaleAssemblyMedia("media was replaced before opening")
         key = _identity_key(opened)
-        digest = _digest_cache.get(key)
+        if key != _identity_key(before):
+            raise StaleAssemblyMedia("media was replaced before opening")
+        return fd, key
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _evict(cache: dict) -> None:
+    while len(cache) > _CACHE_LIMIT:
+        cache.pop(next(iter(cache)))
+
+
+def _verified_digest(
+    path: Path, root: Path, expected: str,
+    pin_key: tuple[str, ...] | None = None,
+) -> int:
+    """Hash through a no-follow fd; bind the digest to the opened identity.
+
+    The stat before open, the fstat of the descriptor and the stat after read
+    must all agree on device/inode/size/mtime/ctime. Caches are guarded by a
+    process-wide reentrant lock because requests run in worker threads.
+    """
+    resolved = _safe_realpath(path, root)
+    fd, key = _open_verified(resolved)
+    try:
+        with _CACHE_LOCK:
+            digest = _digest_cache.get(key)
         if digest is None:
             import hashlib
 
@@ -409,10 +470,13 @@ def _verified_digest(
             while chunk := os.read(fd, 65536):
                 hasher.update(chunk)
             digest = hasher.hexdigest()
-            _digest_cache[key] = digest
-            if len(_digest_cache) > _CACHE_LIMIT:
-                _digest_cache.pop(next(iter(_digest_cache)))
-        after = _file_identity(path)
+            with _CACHE_LOCK:
+                _digest_cache[key] = digest
+                _evict(_digest_cache)
+        try:
+            after = _file_identity(resolved)
+        except OSError as exc:
+            raise StaleAssemblyMedia(f"media identity check failed: {exc}") from None
     except OSError as exc:
         raise StaleAssemblyMedia(f"media hash failed: {exc}") from None
     finally:
@@ -420,32 +484,26 @@ def _verified_digest(
     if _identity_key(after) != key:
         raise StaleAssemblyMedia("media identity changed during verification")
     if pin_key is not None:
-        recorded = _pin_identity.setdefault(pin_key, key)
-        if recorded != key:
-            raise StaleAssemblyMedia("pinned media identity changed since first verification")
-        if len(_pin_identity) > _CACHE_LIMIT:
-            _pin_identity.pop(next(iter(_pin_identity)))
+        with _CACHE_LOCK:
+            recorded = _pin_identity.setdefault(pin_key, key)
+            if recorded != key:
+                raise StaleAssemblyMedia(
+                    "pinned media identity changed since first verification"
+                )
+            _evict(_pin_identity)
     if digest != expected:
         raise StaleAssemblyMedia("media digest mismatch")
-    return opened.st_size
+    return key[2]
 
 
 def check_stream_identity(path: Path, root: Path, pin_key: tuple[str, ...]) -> None:
     """Pre-flight the stream descriptor without reading any bytes."""
-    try:
-        before = _file_identity(path)
-        if path.is_symlink():
-            raise StaleAssemblyMedia("media is a symlink")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-        try:
-            if _identity_key(os.fstat(fd)) != _identity_key(before):
-                raise StaleAssemblyMedia("media was replaced before streaming")
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        raise StaleAssemblyMedia(f"media cannot be opened safely: {exc}") from None
-    recorded = _pin_identity.get(pin_key)
-    if recorded is None or recorded != _identity_key(before):
+    resolved = _safe_realpath(path, root)
+    fd, key = _open_verified(resolved)
+    os.close(fd)
+    with _CACHE_LOCK:
+        recorded = _pin_identity.get(pin_key)
+    if recorded is None or recorded != key:
         raise StaleAssemblyMedia("pinned media identity changed before streaming")
 
 
@@ -456,25 +514,18 @@ def stream_verified_range(
     start: int,
     length: int,
 ):
-    """Yield bytes from a freshly opened no-follow descriptor.
+    """Yield bytes from a freshly opened, re-checked no-follow descriptor.
 
-    The descriptor identity is re-checked against the first verified pin
-    identity before the first byte is read, closing the gap between the digest
-    check and the stream in the HTTP layer.
+    Containment is re-evaluated at stream time: a directory swap between the
+    digest check and the response must fail closed even when the final file
+    identity is unchanged.
     """
+    resolved = _safe_realpath(path, root)
+    fd, key = _open_verified(resolved)
     try:
-        before = _file_identity(path)
-        if path.is_symlink():
-            raise StaleAssemblyMedia("media is a symlink")
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
-    except OSError as exc:
-        raise StaleAssemblyMedia(f"media cannot be opened safely: {exc}") from None
-    try:
-        opened = os.fstat(fd)
-        if _identity_key(opened) != _identity_key(before):
-            raise StaleAssemblyMedia("media was replaced before streaming")
-        recorded = _pin_identity.get(pin_key)
-        if recorded is None or recorded != _identity_key(opened):
+        with _CACHE_LOCK:
+            recorded = _pin_identity.get(pin_key)
+        if recorded is None or recorded != key:
             raise StaleAssemblyMedia("pinned media identity changed before streaming")
         os.lseek(fd, start, os.SEEK_SET)
         remaining = length
@@ -501,6 +552,19 @@ def _eligible_pins(view: Mapping[str, Any], video_id: str, rev: str) -> list[dic
             if image and image["video_id"] == video_id:
                 pins.append(image)
     return pins
+
+
+def _exact_pin(pins: list[dict[str, Any]], version: str, rev: str) -> dict[str, Any] | None:
+    """Select the one pin matching all three identity components.
+
+    Revision-only matching let a wrong-version pin win by list order; the
+    catalog version and requested revision must both agree before a digest is
+    trusted.
+    """
+    return next(
+        (pin for pin in pins if pin["version"] == version and pin["revision"] == rev),
+        None,
+    )
 
 
 def resolve_assembly_media(
@@ -536,30 +600,37 @@ def resolve_assembly_media(
     if len(matches) != 1:
         raise UnknownAssembly("pinned media is not uniquely in scope")
     path, meta = matches[0]
-    pin = next((p for p in pins if p["version"] == meta["version"]), None)
+    pin = _exact_pin(pins, meta["version"], rev)
     if pin is None:
         raise StaleAssemblyMedia("pinned media version is stale")
     # The pin in the stored assembly carries the authoritative digest; the
     # sanitized view omits it, so recover it from the underlying revision.
     doc = _read_assembly(project_id, episode_id, revision_id)
-    expected = None
+    expected_values: set[str] = set()
+
+    def _record(media: Any) -> None:
+        if (
+            media
+            and media["video_id"] == video_id
+            and media["version"] == meta["version"]
+            and media["revision"] == rev
+        ):
+            expected_values.add(media["sha256"])
+
     for part in doc["placements"]:
         for take in part["takes"]:
-            clip = take.get("clip")
-            if clip and clip["video_id"] == video_id and clip["version"] == meta["version"] and clip["revision"] == rev:
-                expected = clip["sha256"]
+            _record(take.get("clip"))
         for frame in part["keyframes"]:
-            image = frame.get("image")
-            if image and image["video_id"] == video_id and image["version"] == meta["version"] and image["revision"] == rev:
-                expected = image["sha256"]
+            _record(frame.get("image"))
     receipt = _receipt_for(project_id, episode_id, doc)
     if receipt:
         for key in ("master", "review"):
-            media = receipt.get(key, {}).get("media")
-            if media and media["video_id"] == video_id and media["version"] == meta["version"] and media["revision"] == rev:
-                expected = media["sha256"]
-    if expected is None:
+            _record(receipt.get(key, {}).get("media"))
+    if len(expected_values) != 1:
+        # No pin, or conflicting digests for the same identity: never let
+        # iteration order pick an arbitrary digest.
         raise UnknownAssembly("pinned media digest is unavailable")
+    expected = expected_values.pop()
     pin_key = (
         str(cfg.library_root), project_id, episode_id, revision_id, video_id, rev
     )

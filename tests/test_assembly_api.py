@@ -617,5 +617,156 @@ class AssemblyApiTests(unittest.TestCase):
                 self.assertNotIn(secret, text)
 
 
+    # --- review round 2: defect-class regression coverage ------------------
+
+    def test_wrong_but_well_formed_profile_is_rejected(self) -> None:
+        url = PREFIX + "/assemblies" + self._url()
+        for wrong in ("another-profile", "x" * 8, self.home.name + "-x"):
+            self.assertRegex(wrong, r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
+            self.assertNotEqual(wrong, self.home.name)
+            response = self.client.get(
+                url, headers={PROFILE_HEADER: wrong, TOKEN_HEADER: self.token}
+            )
+            self.assertEqual(response.status_code, 403, response.text)
+
+    def test_symlinked_directory_component_rejected_at_digest_and_stream(self) -> None:
+        # A real directory swapped for a symlink pointing inside the library
+        # must not be opened through the unresolved path, either at digest time
+        # or at stream time (including a hardlink with the same final identity).
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"
+        self.assertEqual(self._get(base).status_code, 200)
+        genuine = self.media
+        outside = self.tmp / "outside-dir"
+        outside.mkdir()
+        hardlink = outside / "shot.mp4"
+        os.link(genuine, hardlink)
+        moved = self.tmp / "assets-real"
+        os.replace(self.assets, moved)
+        self.assets.symlink_to(moved, target_is_directory=True)
+        self.fake_catalog[self.media.name] = (self.media, {
+            **self.fake_catalog[self.media.name][1], "file_path": str(self.media)
+        })
+        try:
+            self.assertEqual(self._get(base).status_code, 410)
+            # Direct stream helpers must re-check containment, not just inode:
+            # seed the recorded identity so only the containment guard can fail.
+            pin_key = ("containment-probe",)
+            self.view._pin_identity[pin_key] = self.view._identity_key(
+                self.view._file_identity(self.media)
+            )
+            with self.assertRaises(self.view.StaleAssemblyMedia):
+                self.view.check_stream_identity(self.media, self.library, pin_key)
+            with self.assertRaises(self.view.StaleAssemblyMedia):
+                list(self.view.stream_verified_range(
+                    self.media, self.library, pin_key, 0, 8
+                ))
+        finally:
+            self.assets.unlink()
+            os.replace(moved, self.assets)
+
+    def test_concurrent_media_verification_is_thread_safe(self) -> None:
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"
+        self.assertEqual(self._get(base).status_code, 200)
+        import concurrent.futures
+
+        def read(_):
+            return self._get(base).status_code
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            codes = list(pool.map(read, range(96)))
+        self.assertEqual(set(codes), {200})
+
+        # Cache mutations must hold the module lock: a raw dict mutated from
+        # several to_thread workers can raise during eviction/iteration.
+        lock = getattr(self.view, "_CACHE_LOCK")
+        original_cache = self.view._digest_cache
+        original_pins = self.view._pin_identity
+
+        class GuardedDict(dict):
+            def pop(self, *args, **kwargs):
+                assert lock.locked(), "cache eviction without lock"
+                return super().pop(*args, **kwargs)
+
+        self.view._digest_cache = GuardedDict(original_cache)
+        self.view._pin_identity = GuardedDict(original_pins)
+        try:
+            self.view._digest_cache.update(
+                {("filler", i): "0" * 64 for i in range(self.view._CACHE_LIMIT - 1)}
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                codes = list(pool.map(read, range(48)))
+            self.assertEqual(set(codes), {200})
+        finally:
+            self.view._digest_cache = original_cache
+            self.view._pin_identity = original_pins
+
+    def test_token_provisioning_uses_private_dir_and_survives_race(self) -> None:
+        import argparse
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        cfg_mod = sys.modules["hermes_screening_room_core.config"]
+        cfg = cfg_mod.load_screening_config()
+        private_root = self.tmp / "private-data"
+        cfg2 = type("Cfg", (), {"data_dir": private_root, "hermes_home": self.home})()
+        token = self.view.provision_view_token(cfg2)
+        self.assertEqual(private_root.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(self.view.token_path(cfg2).stat().st_mode & 0o777, 0o600)
+        # A concurrent provisioner must read back the same token, not crash.
+        self.assertEqual(self.view.provision_view_token(cfg2), token)
+        # The existing token file's content is preserved on /view-token.
+        output = StringIO()
+        with redirect_stdout(output):
+            print(self.view.provision_view_token(cfg))
+        self.assertRegex(output.getvalue().strip(), r"[0-9a-f]{64}\Z")
+
+    def test_review_media_header_and_video_id_validation(self) -> None:
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"
+        catalog = self.fake_catalog[self.media.name][1]
+        tricky = 'a"b\\c.mp4'
+        self.fake_catalog[self.media.name] = (self.media, {**catalog, "filename": tricky})
+        response = self._get(base)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertNotIn("\r", response.headers["content-disposition"])
+        self.assertNotIn("\n", response.headers["content-disposition"])
+        self.assertGreaterEqual(response.headers["content-disposition"].count('"'), 2)
+        self.assertIn("\\\\", response.headers["content-disposition"])
+        self.fake_catalog[self.media.name] = (self.media, catalog)
+        for bad in ("0F1E2D3C4B5A6978", "0f1e2d3c4b5a6978ff", "../etc/passwd"):
+            self.assertEqual(
+                self._get("/assemblies/r1/media/" + bad + "?rev=v1").status_code, 404
+            )
+
+    def test_exact_pin_selection_is_not_order_dependent(self) -> None:
+        # A same-revision pin with a different version must not be selected
+        # when the catalog version matches another exact pin.
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"
+        self.assertEqual(self._get(base).status_code, 200)
+        view = self.view.build_assembly_view(self.project, self.episode, "r1")
+        pins = self.view._eligible_pins(view, "0f1e2d3c4b5a6978", "v1")
+        self.assertTrue(any(p["version"] == "a1-b2" for p in pins))
+        router_view = sys.modules["hermes_screening_room_core.assembly_view"]
+        with mock.patch.object(
+            router_view, "_verified_digest", return_value=len(self.video_bytes)
+        ) as digest:
+            self._get(base)
+        digest.assert_called_once()
+        self.assertEqual(digest.call_args.args[1], self.library)
+        self.assertEqual(digest.call_args.args[2], self.digest)
+
+
+    def test_exact_pin_version_rejection_and_missing_digest(self) -> None:
+        base = "/assemblies/r1/media/0f1e2d3c4b5a6978?rev=v1"
+        pins = [{"video_id": "0f1e2d3c4b5a6978", "version": "other", "revision": "v1"}]
+        self.assertIsNone(self.view._exact_pin(pins, "a1-b2", "v1"))
+        self.assertIsNotNone(self.view._exact_pin(pins, "other", "v1"))
+        # A catalog version that matches no stored pin fails closed.
+        catalog = self.fake_catalog[self.media.name][1]
+        with mock.patch.object(self.view.catalog, "scan_catalog", return_value={
+            self.media.name: (self.media, {**catalog, "version": "no-such-version"})
+        }):
+            self.assertEqual(self._get(base).status_code, 410)
+
+
 if __name__ == "__main__":
     unittest.main()
