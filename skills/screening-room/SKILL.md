@@ -39,3 +39,9 @@ Publish rendered video, audio, or image cuts into the Screening Room DAM, inspec
 
 ### Sync Linked Kanban Boards
 - Episode folders auto-provision on linked Kanban boards when new episode cards are created. Call `screening_sync_kanban` if you want to force an immediate read-only scan.
+
+### Versioned Assembly Operations (writer-isolated only)
+- The `assembly_get`, `assembly_diff`, `assembly_commit` and `assembly_attach_build` tools are registered only in a trusted isolated orchestration process with `HERMES_SCREENING_ASSEMBLY_WRITER=1` set in its own environment. Never try to unlock them with tool arguments or a caller identity; they are absent in normal profiles.
+- Every call includes `project_id` and `episode_id`. Read a revision with `assembly_get` (omit `revision_id` for head), compare with `assembly_diff`, then commit a bounded operation batch with `assembly_commit`; the server assigns the revision ID. A retry with the same `operation_id` and payload is a no-op; a changed payload under that ID fails.
+- Pins are verified by digest on ingestion. A changed version, changed hash, symlink, path escape or cross-scope pin fails closed even when file size is unchanged.
+- Build receipts attach to one immutable revision with `assembly_attach_build`. Late builds never move the head. Human gate decisions remain exclusively in the UI; these tools never write approvals or gate history.

@@ -23,7 +23,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .screening_room import catalog, kanban_sync, publisher, reviews
+from .screening_room import assembly_tools, catalog, kanban_sync, publisher, reviews
 from .screening_room.config import PLUGIN_ID, load_screening_config
 
 log = logging.getLogger(__name__)
@@ -321,6 +321,27 @@ def register(ctx: Any) -> None:
         },
         handler=_tool_sync_kanban,
     )
+
+    # --- Guarded versioned-assembly toolset ---
+    # Registration itself is gated: in a normal agent/host profile no assembly
+    # tool exists at all. Only a trusted isolated orchestration process that
+    # sets HERMES_SCREENING_ASSEMBLY_WRITER=1 can mount the toolset; write
+    # handlers independently re-check the same process-environment guard.
+    if assembly_tools.writer_enabled():
+        for _name in sorted(assembly_tools.ASSEMBLY_TOOL_NAMES):
+            _handler = assembly_tools.HANDLERS[_name]
+
+            def _assembly_handler(args: Any = None, *, _fn: Any = _handler, **kwargs: Any) -> str:
+                payload: dict[str, Any] = dict(args) if isinstance(args, dict) else {}
+                payload.update(kwargs)
+                return json.dumps(_fn(**payload), indent=2)
+
+            ctx.register_tool(
+                name=_name,
+                toolset="screening_assembly",
+                schema=assembly_tools.TOOL_SCHEMAS[_name],
+                handler=_assembly_handler,
+            )
 
     # --- Kanban Lifecycle Hooks ---
 

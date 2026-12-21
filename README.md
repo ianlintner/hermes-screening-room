@@ -120,6 +120,29 @@ or API surface in the contract layer.
 
 See `ARCHITECTURE.md` for the frozen plan and invariants.
 
+### Guarded versioned operations
+
+The assembly store (`screening_room/assembly_store.py`) persists immutable
+revisions in `<hermes_home>/plugin-data/screening-room/assemblies.sqlite3`,
+always resolved dynamically via `resolve_hermes_home()` and kept separate from
+`reviews.sqlite3`. It is available only to trusted isolated orchestration
+processes: writes require `HERMES_SCREENING_ASSEMBLY_WRITER=1` in that process
+environment, checked both when registering the toolset and inside each write
+handler. Caller arguments cannot grant write access. Normal profiles get no
+assembly tools at all; read handlers open SQLite with `mode=ro` and never
+create a database or schema.
+
+`assembly_get`, `assembly_diff`, `assembly_commit` and `assembly_attach_build`
+all take `project_id` and `episode_id`. The server assigns each revision ID.
+Commits apply at most 128 tagged operations (`insert`, `replace`, `move`,
+`remove`, `set_take`, `set_frames`) in one immediate SQLite transaction, with
+compare-and-swap on the base revision, idempotent replay by `operation_id` and
+full rollback on stale parents or invalid batches. Pins are verified on
+controlled ingestion using a catalog scan and a safe regular file descriptor
+with before/after `stat` checks; version, hash, scope, symlinks and path escapes
+fail closed. Build receipts bind to one revision and never advance the head.
+No HTTP mutator was added and approval/gate semantics are unchanged.
+
 ## Security & Architecture Invariants
 
 - **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.

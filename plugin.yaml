@@ -15,6 +15,12 @@ provides_tools:
   - screening_publish_asset
   - screening_create_episode
   - screening_sync_kanban
+  # Guarded versioned-assembly toolset: mounted only when the trusted isolated
+  # orchestration process sets HERMES_SCREENING_ASSEMBLY_WRITER=1.
+  - assembly_get
+  - assembly_diff
+  - assembly_commit
+  - assembly_attach_build
 
 provides_hooks:
   - post_tool_call
