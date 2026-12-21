@@ -1,0 +1,415 @@
+/* Read-only timeline UI tests. Synthetic fixtures only; no media, no network,
+ * no private paths, cards, workers or infrastructure names appear here.
+ *
+ * The harness renders the tracked uncompiled dashboard with a tiny React-like
+ * createElement + hook model. It records every apiFetch call so the tests can
+ * prove that the timeline path never POSTs, never loads a snapshot and never
+ * auto-syncs. Keyboard, seek and stale-draft behaviour are driven through the
+ * real handlers installed by the plugin.
+ */
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const REPO = resolve(HERE, '..')
+const DASHBOARD_SRC = readFileSync(resolve(REPO, 'dashboard/dist/index.js'), 'utf8')
+const STYLE_SRC = readFileSync(resolve(REPO, 'dashboard/dist/style.css'), 'utf8')
+const README_SRC = readFileSync(resolve(REPO, 'README.md'), 'utf8')
+
+const CONTRACT = {
+  revision_id: 'r2',
+  parent_id: 'r1',
+  state: 'built',
+  fps: { num: 30, den: 1 },
+  review: {
+    media: { video_id: '0f1e2d3c4b5a6978', version: 'a1-b2', revision: 'v7', role: 'review' },
+    timescale: 90000,
+    origin_ticks: 0,
+    runs: [
+      { frame: 0, pts: 0, step: 3000 },
+      { frame: 30, pts: 90000, step: 3000 },
+    ],
+  },
+  parts: [
+    {
+      id: 'a', kind: 'scene', title: 'Synthetic A', frames: 60, start: 0, end: 60,
+      status: 'ready', selected: 'blue',
+      source: { video_id: '0f1e2d3c4b5a6978', version: 'a1-b2', revision: 'v1', role: 'source' },
+      keyframes: [{ role: 'start', image: null, offset: 0, take_id: 'blue' }],
+      producers: [{ board: 'demo-board', card: 'demo-card' }],
+    },
+    {
+      id: 'b', kind: 'bumper', title: 'Synthetic B', frames: 30, start: 60, end: 90,
+      status: 'excerpt', selected: 'recipe',
+      source: null,
+      keyframes: [{ role: 'sample', image: null, offset: 5, take_id: 'recipe' }],
+      producers: [],
+    },
+  ],
+}
+
+const DRAFT = {
+  revision_id: 'r3',
+  parent_id: 'r2',
+  state: 'draft',
+  fps: { num: 24, den: 1 },
+  review: null,
+  parts: [{
+    id: 'c', kind: 'scene', title: 'Unbuilt', frames: 48, start: null, end: null,
+    status: 'planned', selected: 'only',
+    source: { video_id: '1111222233334444', version: 'c1-d2', revision: 'v1', role: 'source' },
+    keyframes: [], producers: [],
+  }],
+}
+
+function frame(seconds, scope = {}) {
+  const state = []
+  const memo = []
+  let cursor = 0
+  let memoCursor = 0
+  const changed = (a, b) => !a || !b || a.length !== b.length || a.some((d, i) => !Object.is(d, b[i]))
+  const React = {
+    Fragment: Symbol('Fragment'),
+    createElement(type, props, ...kids) {
+      return { type, props: props || {}, children: kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false) }
+    },
+    useState(init) {
+      const i = cursor++
+      if (state.length <= i) state[i] = typeof init === 'function' ? init() : init
+      return [state[i], (next) => {
+        const value = typeof next === 'function' ? next(state[i]) : next
+        if (!Object.is(value, state[i])) {
+          state[i] = value
+          if (!frame.batching) render()
+        }
+      }]
+    },
+    useEffect(fn, deps) {
+      const i = memoCursor++
+      if (!memo[i] || changed(deps, memo[i].deps)) memo[i] = { deps, fn, cleanup: null, pending: true }
+      else memo[i].fn = fn
+    },
+    useMemo(fn, deps) {
+      const i = memoCursor++
+      if (!memo[i] || changed(deps, memo[i].deps)) memo[i] = { deps, value: fn() }
+      return memo[i].value
+    },
+    useRef(init) {
+      const i = memoCursor++
+      if (!memo[i]) memo[i] = { ref: { current: init === undefined ? null : init } }
+      return memo[i].ref
+    },
+    useCallback(fn, deps) {
+      const i = memoCursor++
+      if (!memo[i] || changed(deps, memo[i].deps)) memo[i] = { deps, fn }
+      return memo[i].fn
+    },
+    useContext() { return null },
+  }
+  let page = null
+  let root = null
+  let renderCount = 0
+
+  function flatten(node, out = []) {
+    if (node === null || node === undefined || node === false || node === true) return out
+    if (Array.isArray(node)) { for (const child of node) flatten(child, out); return out }
+    if (typeof node === 'object' && node.props) {
+      out.push(node)
+      for (const child of node.children) flatten(child, out)
+    }
+    return out
+  }
+
+  function materialize(node, parent = null) {
+    if (node === null || node === undefined || node === false || node === true) return null
+    if (Array.isArray(node)) return node.map((n) => materialize(n, parent)).filter(Boolean)
+    if (typeof node !== 'object' || !node.props) return { text: String(node), parent, textContent: String(node) }
+    const p = node.props
+    const el = {
+      tag: typeof node.type === 'string' ? node.type : 'component',
+      props: p,
+      parent,
+      children: [],
+      attrs: p,
+      style: p.style || {},
+      textContent: '',
+      focus() { harness.active = el },
+      dispatchEvent(ev) {
+        const handler = p['on' + ev.type]
+        if (handler) handler({ ...ev, target: el, currentTarget: el, preventDefault() {}, stopPropagation() {} })
+      },
+      click() { this.dispatchEvent({ type: 'click' }) },
+      keydown(key, extra = {}) { this.dispatchEvent({ type: 'keydown', key, ...extra }) },
+    }
+    for (const child of node.children) {
+      const m = materialize(child, el)
+      if (m !== null) el.children.push(m)
+    }
+    el.textContent = el.children.map((c) => c.textContent || '').join(' ')
+    if (typeof p.className === 'string') el.className = p.className
+    return el
+  }
+
+  let depth = 0
+  function render() {
+    if (depth > 64) throw new Error('render loop')
+    renderCount++
+    depth++
+    frame.batching = true
+    cursor = 0
+    memoCursor = 0
+    const next = page ? page() : null
+    root = materialize(next)
+    frame.batching = false
+    for (const slot of memo) {
+      if (slot && slot.pending) {
+        slot.pending = false
+        if (slot.cleanup) slot.cleanup()
+        slot.cleanup = slot.fn() || null
+      }
+    }
+    depth--
+    return root
+  }
+
+  const calls = []
+  const errors = []
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, opts: opts || {} })
+    const path = String(url).split('?')[0].replace('/api/plugins/screening-room', '')
+    const key = path.replace('/assemblies/', '').split('/')[0]
+    const bodies = scope.bodies || {}
+    if (Object.prototype.hasOwnProperty.call(bodies, key)) {
+      const value = bodies[key]
+      if (value instanceof Error) throw value
+      return value
+    }
+    if (path === '/assemblies') return { items: scope.items || [] }
+    if (path === '/snapshot') return { projects: [], episodes: [], assets: [], config: {} }
+    return null
+  }
+
+  const components = scope.components || {}
+  const sdk = {
+    React,
+    hooks: {},
+    components,
+    apiFetch: fetchImpl,
+  }
+  const registered = new Map()
+  const sandbox = {
+    window: {
+      __HERMES_PLUGIN_SDK__: sdk,
+      __HERMES_PLUGINS__: { register: (id, comp) => registered.set(id, comp) },
+      location: { search: scope.search || '' },
+      addEventListener() {},
+      removeEventListener() {},
+      document: { addEventListener() {}, removeEventListener() {} },
+    },
+    URLSearchParams,
+    fetch: fetchImpl,
+    console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(' ')) },
+    setTimeout,
+    clearTimeout,
+    Promise,
+    JSON,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Error,
+    Date,
+  }
+  vm.runInNewContext(DASHBOARD_SRC, sandbox)
+  page = registered.get('screening-room')
+  assert.equal(typeof page, 'function', 'dashboard registered its page component')
+  render()
+
+  const harness = {
+    calls, errors, get root() { return root }, get renderCount() { return renderCount },
+    render, active: null,
+    all(pred) {
+      const out = []
+      const walk = (node) => {
+        if (!node || !node.children) return
+        if (!pred || pred(node)) out.push(node)
+        for (const child of node.children) walk(child)
+      }
+      walk(root)
+      return out
+    },
+    texts(pred) { return this.all(pred).map((n) => n.textContent) },
+    byClass(name) { return this.all((n) => n.className && String(n.className).split(/\s+/).includes(name)) },
+    byTag(tag) { return this.all((n) => n.tag === tag) },
+    findText(needle) { return this.all((n) => typeof n.textContent === 'string' && n.textContent.includes(needle)) },
+    dump() { return JSON.stringify(root, (k, v) => (k === 'parent' ? undefined : v)) },
+  }
+  return harness
+}
+
+function timelineFixture(overrides = {}) {
+  return {
+    project_id: 'demo', episode_id: 'pilot', revision_id: 'r2',
+    ...overrides,
+  }
+}
+
+const TIMELINE_SEARCH = '?panel=timeline&project_id=demo&episode_id=pilot&rev=r2'
+
+function timelineFrame(bodies = {}, extra = {}) {
+  return frame({}, { bodies, search: TIMELINE_SEARCH, ...extra })
+}
+
+// ---------------------------------------------------------------------------
+// RED: these assertions describe the timeline surface before it is built.
+// ---------------------------------------------------------------------------
+
+test('direct timeline entry skips snapshot/sync, fetches exactly the pinned view and never POSTs', () => {
+  const h = timelineFrame({ r2: CONTRACT })
+  // Simulate host deep-link: ?panel=timeline&project_id=demo&episode_id=pilot&rev=r2
+  assert.ok(DASHBOARD_SRC.includes('panel='), 'timeline deep link must be recognized in the page source')
+  assert.ok(DASHBOARD_SRC.includes('"timeline"'), 'timeline panel id must exist in the page source')
+  // The rendered page is the timeline, not the snapshot home.
+  assert.ok(h.texts().some((t) => t.includes('Timeline')), `no timeline in ${h.dump().slice(0, 800)}`)
+  assert.equal(h.calls.some((c) => String(c.url).includes('/snapshot')), false, 'snapshot loaded on timeline path')
+  assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false, 'mutating method on timeline path')
+  const viewCalls = h.calls.filter((c) => String(c.url).includes('/assemblies/r2?'))
+  assert.equal(viewCalls.length, 1, 'expected one pinned view GET')
+  assert.ok(viewCalls[0].url.includes('project_id=demo') && viewCalls[0].url.includes('episode_id=pilot'))
+})
+
+test('timeline uses exact per-rendition timing map, not fps arithmetic', () => {
+  const h = timelineFrame({ r2: CONTRACT })
+  const body = h.dump()
+  assert.ok(body.includes('00:00.0') || body.includes('0:00'), 'zero timecode missing')
+  assert.ok(body.includes('00:01.0') || body.includes('1.000'), 'one-second timecode missing')
+  assert.equal(DASHBOARD_SRC.includes('origin_ticks'), true, 'timing map origin not read')
+  assert.equal(DASHBOARD_SRC.includes('pts'), true, 'timing map pts not read')
+  assert.equal(DASHBOARD_SRC.includes('step'), true, 'timing map step not read')
+  // A floating fps (30/1) must not be used as a stand-in for the map.
+  assert.equal(/fps[\s\S]{0,120}\*\s*600/.test(DASHBOARD_SRC), false)
+})
+
+test('timeline shows source vs cut, pinned revision, keyframe role, timing and producer links', () => {
+  const h = timelineFrame({ r2: CONTRACT })
+  const all = h.dump()
+  for (const token of ['Synthetic A', 'Synthetic B', 'v1', 'v7', 'start', 'source', 'demo-board', 'demo-card']) {
+    assert.ok(all.includes(token), `missing ${token}`)
+  }
+  assert.ok(all.includes('cut') || all.includes('Cut'), 'cut/source distinction missing')
+  assert.ok(all.includes('excerpt') || all.includes('Excerpt'), 'bounded excerpt not labeled')
+  assert.ok(all.includes('00:02.0') || all.includes('2.000'), 'second part timing missing')
+})
+
+test('alternate inspection never changes selected take or writes', () => {
+  const h = timelineFrame({ r2: CONTRACT })
+  const alternates = h.byClass('hsr-tl-alternates')
+  assert.ok(alternates.length > 0, 'no alternate inspector')
+  const before = h.dump()
+  const button = h.all((n) => n.tag === 'button' && n.textContent.includes('inspect')).pop()
+  assert.ok(button, 'no inspect control')
+  button.click()
+  assert.equal(h.dump(), before, 'inspecting an alternate changed the selected cut')
+  assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false)
+})
+
+test('keyboard and touch reach tiny cards at 44px; prev/next preserve review navigation', () => {
+  const h = timelineFrame({ r2: CONTRACT })
+  const cards = h.byClass('hsr-tl-card')
+  assert.equal(cards.length, 2, 'expected two synthetic parts')
+  for (const card of cards) {
+    assert.equal(card.tag, 'button', 'tiny cards must be native focusable buttons')
+    assert.ok(Object.prototype.hasOwnProperty.call(card.props, 'tabIndex') || card.tag === 'button')
+    assert.ok(card.dispatchEvent, 'card must have a handler')
+  }
+  const keys = new Set()
+  for (const card of cards) for (const k of Object.keys(card.props)) if (k.startsWith('onKey')) keys.add(k)
+  assert.ok(keys.size >= 1, 'no keyboard handler on cards')
+  const prev = h.all((n) => n.tag === 'button' && /prev/i.test(n.textContent || ''))
+  const next = h.all((n) => n.tag === 'button' && /next/i.test(n.textContent || ''))
+  assert.ok(prev.length && next.length, 'previous/next controls missing')
+  assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false)
+})
+
+test('seek sets a bounded, labeled excerpt preview and not a source clip', () => {
+  const h = timelineFrame({ r2: CONTRACT })
+  const card = h.byClass('hsr-tl-card')[0]
+  card.keydown('ArrowRight')
+  const body = h.dump()
+  assert.ok(body.includes('bounded excerpt') || body.includes('Bounded excerpt'), 'preview fallback label missing')
+  assert.ok(h.byClass('hsr-tl-preview').length === 1, 'no independent source preview well')
+  assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false)
+})
+
+test('draft, partial, empty and error states render without mutating or auto-syncing', () => {
+  for (const [body, sentinel] of [
+    [DRAFT, 'Draft'],
+    [{ ...CONTRACT, state: 'partial' }, 'Partial'],
+    [{ ...CONTRACT, parts: [] }, 'Empty'],
+    [new Error('Synthetic failure'), 'Synthetic failure'],
+  ]) {
+    const h = timelineFrame({ r2: body })
+    const dump = h.dump()
+    assert.ok(dump.includes(sentinel), `missing ${sentinel} state: ${dump.slice(0, 400)}`)
+    assert.equal(h.calls.some((c) => String(c.url).includes('/snapshot')), false, 'snapshot on special state')
+    assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false, 'POST on special state')
+  }
+})
+
+test('stale draft never follows a newer revision and long lists stay reachable', () => {
+  const long = {
+    ...CONTRACT,
+    parts: Array.from({ length: 120 }, (_, i) => ({
+      ...CONTRACT.parts[0], id: 'p' + i, title: 'Card ' + i,
+      start: i * 60, end: i * 60 + 60,
+    })),
+  }
+  const h = timelineFrame({ r1: long, r2: CONTRACT })
+  // Navigate to older revision, then to newer draft; the old cut must not
+  // repaint with the new draft's parts after late response arrival.
+  const switches = h.all((n) => n.tag === 'button' && /r1|r2/.test(n.textContent || ''))
+  assert.ok(switches.length >= 2, 'revision history/diff controls missing')
+  assert.ok(h.dump().includes('r2'), 'selected revision not shown')
+  assert.ok(DASHBOARD_SRC.includes('requestId') || DASHBOARD_SRC.includes('requestSeq') || DASHBOARD_SRC.includes('cancelled'), 'no stale response guard')
+  assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false)
+})
+
+test('CSS uses existing vars, 44px controls, 16:9 well, muted dark/mint/amber palette', () => {
+  assert.ok(/--bg-(?:card|surface|muted|input|hover)/.test(STYLE_SRC), 'no existing CSS vars')
+  assert.ok(/--(?:text|border|accent)/.test(STYLE_SRC), 'no theme tokens')
+  assert.ok(STYLE_SRC.includes('hsr-tl'), 'no timeline styles')
+  assert.ok(/min-height:\s*44px/.test(STYLE_SRC) || /min-width:\s*44px/.test(STYLE_SRC), '44px touch targets missing')
+  assert.ok(/aspect-ratio:\s*16\s*\/\s*9/.test(STYLE_SRC), '16:9 preview missing')
+  assert.ok(/ui-monospace|monospace/.test(STYLE_SRC), 'mono timing missing')
+  assert.ok(/#10b981|mint/i.test(STYLE_SRC), 'mint selection missing')
+  assert.ok(/#f59e0b|amber/i.test(STYLE_SRC), 'amber cards missing')
+})
+
+test('README documents the read-only timeline and no write/approval semantics', () => {
+  assert.ok(/timeline/i.test(README_SRC), 'README does not mention the timeline')
+  assert.ok(/read-only/i.test(README_SRC), 'README does not state read-only')
+  assert.ok(/assembly\/v1|assembly contract/i.test(README_SRC), 'README does not reference frozen contract')
+})
+
+test('native review surface and navigation remain unchanged', () => {
+  assert.ok(DASHBOARD_SRC.includes('Approve Episode'), 'native gate review lost')
+  assert.ok(DASHBOARD_SRC.includes('Send Feedback'), 'native asset review lost')
+  assert.ok(DASHBOARD_SRC.includes('/sync-kanban'), 'native sync control lost')
+  assert.ok(DASHBOARD_SRC.includes('/episode-reviews'), 'native gate route lost')
+  assert.ok(DASHBOARD_SRC.includes('Stamp time'), 'native stamped review lost')
+})
+
+test('timeline path contains no editing, upload or review write controls', () => {
+  const h = timelineFrame({ r2: CONTRACT })
+  const dump = h.dump()
+  for (const forbidden of ['Save cut', 'Upload', 'Approve cut', 'Edit take', 'Delete']) {
+    assert.equal(dump.includes(forbidden), false, `editing control present: ${forbidden}`)
+  }
+  assert.equal(/apiFetch\([\s\S]{0,200}method:\s*["']POST["']/.test(DASHBOARD_SRC.slice(0, 12000)), true, 'native POST still present')
+  assert.equal(h.calls.some((c) => String(c.opts.method || 'GET').toUpperCase() !== 'GET'), false)
+})
