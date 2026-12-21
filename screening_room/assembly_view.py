@@ -144,6 +144,7 @@ def token_path(cfg: Any) -> Path:
 def provision_view_token(cfg: Any) -> str:
     """Provision (or read) the host capability. Never called from a GET route."""
     import secrets
+    import tempfile
 
     path = token_path(cfg)
     parent = path.parent
@@ -154,38 +155,66 @@ def provision_view_token(cfg: Any) -> str:
         os.chmod(parent, 0o700)
     except OSError:
         pass
-    if path.is_symlink():
-        raise Unauthorized("assembly view token is a symlink")
     try:
         return _read_view_token(path)
+    except Unauthorized as exc:
+        if "symlink" in str(exc):
+            raise
     except (OSError, UnicodeError):
         pass
-    # O_EXCL makes concurrent provisioners converge: the loser re-reads the
-    # winner's token instead of raising. fsync makes the capability durable
-    # before it can be handed to a host process.
+    # Write a complete, durable token to a private temporary file first, then
+    # publish it with an atomic hard link. O_EXCL-style link contention means
+    # a loser can never observe an empty half-written capability file.
     token = secrets.token_hex(32)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".view-token-", dir=parent)
+    tmp = Path(tmp_name)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return _read_view_token(path)
-    try:
-        with os.fdopen(fd, "w", encoding="ascii") as handle:
+        os.fchmod(tmp_fd, 0o600)
+        with os.fdopen(tmp_fd, "w", encoding="ascii") as handle:
             handle.write(token + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return _read_view_token(path)
     except BaseException:
         try:
-            path.unlink()
+            tmp.unlink()
         except OSError:
             pass
         raise
+    else:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
     return token
 
 
 def _read_view_token(path: Path) -> str:
-    if path.is_symlink():
-        raise Unauthorized("assembly view token is a symlink")
-    token = path.read_text(encoding="ascii").strip()
+    """Read the capability through a no-follow descriptor, never by name."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise Unauthorized("assembly view token unavailable")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        raise Unauthorized("assembly view token unavailable") from None
+    try:
+        info = os.fstat(fd)
+        if not os.path.isfile(path) or info.st_size > 128:
+            raise Unauthorized("invalid assembly view token")
+        data = b""
+        while chunk := os.read(fd, 128 - len(data)):
+            data += chunk
+    except OSError:
+        raise Unauthorized("assembly view token unavailable") from None
+    finally:
+        os.close(fd)
+    try:
+        token = data.decode("ascii").strip()
+    except UnicodeError:
+        raise Unauthorized("invalid assembly view token") from None
     if not _TOKEN_RE.fullmatch(token):
         raise Unauthorized("invalid assembly view token")
     return token
@@ -217,12 +246,10 @@ def _profile(cfg: Any, request: Any) -> str:
         raise Unauthorized("assembly profile mismatch")
     path = token_path(cfg)
     try:
-        if path.is_symlink():
-            raise Unauthorized("assembly view token is a symlink")
-        expected = path.read_text(encoding="ascii").strip()
-    except (OSError, UnicodeError):
+        expected = _read_view_token(path)
+    except Unauthorized:
         raise Unauthorized("assembly view token unavailable") from None
-    if not _TOKEN_RE.fullmatch(expected) or not hmac.compare_digest(supplied_token, expected):
+    if not hmac.compare_digest(supplied_token, expected):
         raise Unauthorized("assembly profile mismatch")
     return home.name
 

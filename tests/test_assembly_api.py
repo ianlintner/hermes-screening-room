@@ -768,5 +768,83 @@ class AssemblyApiTests(unittest.TestCase):
             self.assertEqual(self._get(base).status_code, 410)
 
 
+    def test_sibling_media_route_header_is_sanitized(self) -> None:
+        # The non-assembly /media route consumes the same catalog metadata and
+        # must not allow CRLF/quotes from an on-disk basename into headers.
+        app = FastAPI()
+        app.include_router(_load_router(), prefix=PREFIX)
+        client = TestClient(app)
+        catalog = self.fake_catalog[self.media.name][1]
+        crafted = 'evil"\r\nX-Injected: 1'
+        self.fake_catalog[self.media.name] = (self.media, {**catalog, "filename": crafted})
+        try:
+            for query in ("", "&download=1"):
+                response = client.get(PREFIX + "/media/" + self.media.name + "?rev=a1-b2" + query)
+                self.assertEqual(response.status_code, 200, response.text)
+                value = response.headers["content-disposition"]
+                self.assertNotIn("\r", value)
+                self.assertNotIn("\n", value)
+                self.assertNotIn("x-injected", [key.lower() for key in response.headers])
+                self.assertEqual(response.headers.get("X-Injected"), None)
+                self.assertIn('\\"', value)
+        finally:
+            self.fake_catalog[self.media.name] = (self.media, catalog)
+
+    def test_concurrent_token_provisioning_converges(self) -> None:
+        import argparse
+        import concurrent.futures
+        import threading
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        cfg_mod = sys.modules["hermes_screening_room_core.config"]
+        cfg = cfg_mod.load_screening_config()
+        path = self.view.token_path(cfg)
+        path.unlink()
+        ready = threading.Barrier(20)
+        misses = []
+        misses_lock = threading.Lock()
+
+        def provision(_):
+            ready.wait()
+            try:
+                return self.view.provision_view_token(cfg)
+            except Exception as exc:  # record, then let the assertion fail
+                with misses_lock:
+                    misses.append(repr(exc))
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+            tokens = list(pool.map(provision, range(20)))
+        self.assertEqual(misses, [])
+        self.assertEqual(set(t for t in tokens if t), {path.read_text().strip()})
+        output = StringIO()
+        with redirect_stdout(output):
+            print(self.view.provision_view_token(cfg))
+        self.assertEqual(output.getvalue().strip(), path.read_text().strip())
+
+
+    def test_token_file_symlink_is_failed_closed(self) -> None:
+        cfg_mod = sys.modules["hermes_screening_room_core.config"]
+        cfg = cfg_mod.load_screening_config()
+        path = self.view.token_path(cfg)
+        original = path.read_text(encoding="ascii")
+        outside = self.tmp / "attacker-token"
+        outside.write_text("0" * 64 + "\n", encoding="ascii")
+        path.unlink()
+        path.symlink_to(outside)
+        try:
+            with self.assertRaises(self.view.Unauthorized):
+                self.view._read_view_token(path)
+            response = self.client.get(
+                PREFIX + "/assemblies" + self._url(),
+                headers={PROFILE_HEADER: self.home.name, TOKEN_HEADER: "0" * 64},
+            )
+            self.assertEqual(response.status_code, 403)
+        finally:
+            path.unlink()
+            path.write_text(original, encoding="ascii")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -95,6 +95,14 @@ _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _CHUNK_SIZE = 1024 * 256
 
 
+def _content_disposition(filename: Any, mode: str = "inline") -> str:
+    """Build a single-line Content-Disposition from untrusted catalog names."""
+    safe_name = "".join(
+        char for char in str(filename) if 32 <= ord(char) < 127
+    ).replace("\\", "\\\\").replace('"', '\\"')
+    return f'{mode}; filename="{safe_name}"'
+
+
 def _cfg():
     config_mod, _, _, _ = _load_core()
     return config_mod.load_screening_config()
@@ -488,7 +496,9 @@ async def stream_media(
         raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
 
     mime = meta["mime_type"]
-    disposition = f'attachment; filename="{meta["filename"]}"' if download else f'inline; filename="{meta["filename"]}"'
+    disposition = _content_disposition(
+        meta["filename"], "attachment" if download else "inline"
+    )
     file_size = path.stat().st_size
     range_header = request.headers.get("range")
 
@@ -620,12 +630,7 @@ async def stream_assembly_media(
         project_id, episode_id, revision_id, video_id, rev, cfg,
     )
     mime = meta["mime_type"]
-    # Catalog filenames are untrusted metadata: escape quotes and backslashes
-    # and drop control characters before placing them in a header.
-    safe_name = "".join(
-        char for char in str(meta["filename"]) if 32 <= ord(char) < 127
-    ).replace("\\", "\\\\").replace('"', '\\"')
-    disposition = f'inline; filename="{safe_name}"'
+    disposition = _content_disposition(meta["filename"])
     common_headers = {
         "Accept-Ranges": "bytes",
         "Content-Disposition": disposition,
