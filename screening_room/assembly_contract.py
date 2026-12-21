@@ -64,9 +64,15 @@ def _bad(message: str) -> None:
 def _object(value: Any, fields: frozenset[str], where: str) -> Mapping[str, Any]:
     if not isinstance(value, dict):
         _bad(f"{where}: expected object")
-    if frozenset(value) != fields:
-        missing = sorted(fields - frozenset(value))
-        extra = sorted(frozenset(value) - fields)
+    try:
+        keys = frozenset(value)
+    except TypeError:
+        _bad(f"{where}: object keys must be strings")
+    if any(not isinstance(key, str) for key in keys):
+        _bad(f"{where}: object keys must be strings")
+    if keys != fields:
+        missing = sorted(fields - keys)
+        extra = sorted(str(key) for key in keys - fields)
         _bad(f"{where}: field mismatch (missing={missing}, extra={extra})")
     return value
 
@@ -334,30 +340,24 @@ def _check_rendition(rendition: Any, where: str, *, role: str, assembly: Mapping
             _bad(f"{where}.runs: frame indices must strictly increase")
 
     # Within a run, ticks grow by a positive step on every frame, so seconds
-    # strictly increase unless a run boundary regresses.  Check each run's
-    # first frame against the previous run's last frame analytically: the work
-    # is O(runs), never O(total), even for a large (but capped) timeline.
-    def ticks_at(frame: int) -> int:
-        run = checked[0]
-        for candidate in checked:
-            if candidate["frame"] <= frame:
-                run = candidate
-            else:
-                break
-        return run["pts"] + (frame - run["frame"]) * run["step"]
-
-    for run in checked:
+    # strictly increase unless a run boundary regresses.  Track the previous
+    # run's last tick in an accumulator: each run is visited once, making the
+    # check O(runs), never O(runs^2) or O(total).
+    for index, run in enumerate(checked):
         if run["frame"] >= total:
             _bad(f"{where}.runs: run frame outside the total frame count")
         if run["pts"] < origin:
             _bad(f"{where}: ticks before origin at run frame {run['frame']}")
-    for i in range(1, len(checked)):
-        current = checked[i]
-        last_ticks = ticks_at(current["frame"] - 1)
-        # timescale is positive, so strict increase of (ticks - origin) is
-        # equivalent to strict increase of seconds; integers avoid float drift.
-        if current["pts"] - origin <= last_ticks - origin:
-            _bad(f"{where}: seconds must strictly increase at run frame {current['frame']}")
+        if index:
+            previous = checked[index - 1]
+            # The previous run governs every frame before this run starts.
+            last_ticks = previous["pts"] + (
+                run["frame"] - 1 - previous["frame"]
+            ) * previous["step"]
+            # timescale is positive, so strict increase of (ticks - origin) is
+            # equivalent to strict increase of seconds; integers avoid drift.
+            if run["pts"] <= last_ticks:
+                _bad(f"{where}: seconds must strictly increase at run frame {run['frame']}")
 
 
 def _check_receipt_shape(receipt: Any) -> Mapping[str, Any]:

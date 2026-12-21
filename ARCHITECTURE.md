@@ -47,8 +47,10 @@ approval write or gate-semantics change is included.
    `(ticks - origin_ticks) / timescale` must be nonnegative and strictly
    increasing across all frames, including across run boundaries. Master and
    review renditions are evaluated independently. Validation work is bounded:
-   monotonicity is checked analytically at run boundaries (O(runs), not
-   O(frames)), and `receipt.frames` is capped at `MAX_FRAMES` (1,000,000).
+   the previous run's last tick is carried in an accumulator, so each run is
+   visited once (O(runs), not O(runs^2) or O(frames)). `receipt.frames` is
+   capped at `MAX_FRAMES` (1,000,000) in both the Python validator and the
+   published schema, with a parity test enforcing the match.
 6. Rejections are exhaustive and one-field-at-a-time in tests, including
    missing pin members, trailing junk, bool/float fields, duplicate IDs/keys,
    null selections, cross-episode and cross-project refs, broken timing runs,

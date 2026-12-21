@@ -383,6 +383,54 @@ class ContractHardeningTests(unittest.TestCase):
         ac.validate_receipt(receipt, doc)
         self.assertLess(time.monotonic() - started, 1.0)
 
+    def test_many_runs_validate_in_time_independent_of_run_count(self) -> None:
+        """Timing checks are O(runs), not O(runs^2) or O(frames)."""
+        import time
+
+        doc = copy.deepcopy(self.assembly)
+        doc["placements"] = [
+            dict(doc["placements"][0], id="only", frames=ac.MAX_FRAMES)
+        ]
+        receipt = _receipt(doc)
+        receipt["frames"] = ac.MAX_FRAMES
+        receipt["ranges"] = [
+            {"id": "only", "start": 0, "end": ac.MAX_FRAMES,
+             "input_sha256": "1" * 64}
+        ]
+        count = ac.MAX_ARRAY
+        receipt["review"]["runs"] = [
+            {"frame": i * 61, "pts": i * 61 * 3000, "step": 3000}
+            for i in range(count)
+        ]
+        started = time.monotonic()
+        ac.validate_receipt(receipt, doc)
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_last_run_boundary_regression_is_caught_with_many_runs(self) -> None:
+        """The analytical boundary check still tests every run transition."""
+        doc = copy.deepcopy(self.assembly)
+        doc["placements"] = [
+            dict(doc["placements"][0], id="only", frames=ac.MAX_FRAMES)
+        ]
+        receipt = _receipt(doc)
+        receipt["frames"] = ac.MAX_FRAMES
+        receipt["ranges"] = [
+            {"id": "only", "start": 0, "end": ac.MAX_FRAMES,
+             "input_sha256": "1" * 64}
+        ]
+        count = 512
+        runs = [
+            {"frame": i * 1000, "pts": i * 1000 * 3000, "step": 3000}
+            for i in range(count)
+        ]
+        receipt["review"]["runs"] = runs
+        ac.validate_receipt(receipt, doc)
+        # Regress only the final transition: the previous run's last tick is
+        # (511*1000 + 999)*3000 = 1532997000, so 1 is behind it.
+        runs[-1]["pts"] = 1
+        with self.assertRaises(ValueError):
+            ac.validate_receipt(receipt, doc)
+
     def test_canonical_digest_wraps_type_error(self) -> None:
         with self.assertRaises(ValueError):
             ac.canonical_digest({"x": object()})
@@ -395,6 +443,26 @@ class ContractHardeningTests(unittest.TestCase):
         schema = _schema()
         self.assertIn("draft/2020-12", schema["$schema"])
         self.assertIn("oneOf", schema)
+
+    def test_schema_frames_cap_matches_python_cap(self) -> None:
+        """The published schema must reject the same oversized frames as Python."""
+        schema = _schema()
+        frames = schema["$defs"]["receipt"]["properties"]["frames"]
+        self.assertEqual(frames.get("maximum"), ac.MAX_FRAMES)
+        doc = copy.deepcopy(self.receipt)
+        doc["frames"] = ac.MAX_FRAMES + 1
+        self.assertNotEqual(_schema_errors(doc, schema), [])
+
+    def test_non_string_object_keys_are_value_errors(self) -> None:
+        """Malformed Python mappings fail at the same ValueError boundary."""
+        doc = copy.deepcopy(self.assembly)
+        doc[("extra",)] = 1
+        with self.assertRaises(ValueError):
+            ac.validate_assembly(doc)
+        doc = copy.deepcopy(self.assembly)
+        doc["fps"][("extra",)] = 1
+        with self.assertRaises(ValueError):
+            ac.validate_assembly(doc)
 
     def test_schema_required_sets_match_python_field_sets(self) -> None:
         schema = _schema()
