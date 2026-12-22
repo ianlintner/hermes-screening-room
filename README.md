@@ -158,6 +158,44 @@ registration time; the CLI prints the same token for the host to inject. GETs
 only read it. A profile name alone is never a credential, and the authenticated
 home is bound to the store path that the read handlers use.
 
+### Read-only episode timeline
+
+Hosts can deep-link directly into a pinned, human read-only timeline without
+touching the native review surface or its snapshot:
+
+```text
+/screening-room?panel=timeline&project_id=<project>&episode_id=<episode>&rev=<revision>&assembly_token=<capability>
+```
+
+The host injects the CLI-printed capability into the deep link under
+`assembly_token` (a host SDK may also expose it as `sdk.assemblyToken` or
+`sdk.config.assemblyToken`). On plugin load a well-formed value is promoted
+once into the in-memory SDK session and removed from the address and history
+immediately, before any read. No request, revision switch or subsequent
+navigation URL ever carries the bearer token, so it cannot leak through
+history, Referer or proxy logs. A missing or malformed capability renders an
+auth-required state without requests. Revision history/diff switches the pinned
+revision in place, with no document reload. Because a native
+`<video src>` cannot carry custom headers, authorized preview bytes are fetched
+with the same header and played from a short-lived object URL that is revoked
+on revision change and unmount.
+
+The timeline renders only the selected rendition of the pinned revision: an
+independent source preview in a muted dark 16:9 well, the exact timing map
+(`pts`, `step`, `origin_ticks` and `timescale`) in monospace timecodes, keyframe
+roles, pinned revisions and producer identifiers from the closed contract
+fields. Tiny cards use 44px native buttons with keyboard and touch navigation;
+previous/next and revision history/diff are GET-only. Alternates can be
+inspected without changing the selected take, and a draft, partial, empty or
+error revision shows a bounded-excerpt fallback rather than a source clip.
+Stale responses from older drafts are discarded, so an old cut never follows a
+new draft.
+
+This path performs no editing, upload, review writes or snapshot auto-sync:
+its browser trace contains only GET requests to the `/assemblies*` read routes.
+Approval and gate semantics remain in the native review UI. See
+`tests/test_assembly_ui.mjs` for the synthetic-input contract.
+
 ## Security & Architecture Invariants
 
 - **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.
