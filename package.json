@@ -1,0 +1,13 @@
+{
+  "name": "hermes-screening-room",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/test_desktop_plugin.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

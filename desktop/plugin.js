@@ -155,6 +155,27 @@ function fmtSeconds(s) {
   return tenths ? `${base}.${tenths}` : base
 }
 
+const MAX_DATE_MS = 8.64e15
+
+function toEpochMs(value) {
+  let ms = null
+  if (typeof value === 'number') ms = value
+  else if (typeof value === 'string' && value.trim()) ms = Date.parse(value)
+  // Intl.DateTimeFormat throws RangeError outside the ECMAScript Date range.
+  return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? ms : null
+}
+
+function formatUpdatedAt(seconds) {
+  if (seconds === null || seconds === undefined) return ''
+  const ms = toEpochMs(Number(seconds) * 1000)
+  return ms === null ? '' : fmtDateTime.format(ms)
+}
+
+function formatRelative(value) {
+  const ms = toEpochMs(value)
+  return ms === null ? '' : relativeTime(ms)
+}
+
 function mediaStreamSrc(rev, connectionId, profile, useHttpFallback) {
   if (!rev) return ''
   const httpUrl = `/api/plugins/${PLUGIN_ID}/media/${encodeURIComponent(rev.id)}?rev=${encodeURIComponent(rev.version || '')}`
@@ -437,6 +458,1012 @@ function NewEpisodeDialog({ open, onOpenChange, projects, defaultProject, onCrea
   })
 }
 
+const PLAYER_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]
+// Browsers do not expose a source frame rate. The player measures the frame
+// duration with requestVideoFrameCallback and uses this only until it has.
+const FALLBACK_FRAME_SECONDS = 1 / 30
+// A timestamp stamped at the last instant can round to just past the end.
+const END_TOLERANCE_SECONDS = 0.05
+const isPastEnd = (time, duration) => time > duration + END_TOLERANCE_SECONDS
+const clampToEnd = (time, duration) => (Number.isFinite(duration) ? Math.min(time, duration) : time)
+
+function PlayerIcon({ path, size = 18, viewBox = '0 0 24 24', fill = 'currentColor', stroke = 'none', strokeWidth = 0 }) {
+  return jsx('svg', {
+    width: size,
+    height: size,
+    viewBox,
+    fill,
+    stroke,
+    strokeWidth,
+    strokeLinecap: stroke !== 'none' ? 'round' : undefined,
+    strokeLinejoin: stroke !== 'none' ? 'round' : undefined,
+    'aria-hidden': true,
+    children: jsx('path', { d: path }),
+  })
+}
+
+const PLAYER_ICONS = {
+  play: 'M8 5.14v14l11-7-11-7z',
+  pause: 'M6 5h4v14H6zm8 0h4v14h-4z',
+  volumeHigh: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z',
+  volumeLow: 'M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z',
+  volumeMute: 'M16.5 12A4.5 4.5 0 0 0 14 7.97v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51A8.8 8.8 0 0 0 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06a8.99 8.99 0 0 0 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z',
+  fullscreen: 'M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5h-2v3zM14 5v2h3v3h2V5h-5z',
+  fullscreenExit: 'M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z',
+  pip: 'M19 11h-8v6h8v-6zm4 8V4.98C23 3.88 22.1 3 21 3H3c-1.1 0-2 .88-2 1.98V19c0 1.1.9 2 2 2h18c1.1 0 2-.9 2-2zm-2 .02H3V4.97h18v14.05z',
+  theater: 'M19 6H5c-1.1 0-2 .9-2 2v8c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2zm0 10H5V8h14v8z',
+  loop: 'M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z',
+  stamp: 'M17 3H7c-1.1 0-2 .9-2 2v16l7-3 7 3V5c0-1.1-.9-2-2-2z',
+  stepBack: 'M6 6h2v12H6zm3.5 6 8.5 6V6z',
+  stepForward: 'M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z',
+}
+
+function fmtPlayerTime(seconds) {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00'
+  const total = Math.floor(seconds)
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return `${m}:${String(s).padStart(2, '0')}`
+}
+
+function ScreeningVideoPlayer({
+  rev,
+  src,
+  mediaRef,
+  playbackRate,
+  onRateChange,
+  onFallbackError,
+  markers = [],
+  onStampTime,
+  useHttpFallback,
+  onRetry,
+  seekRequestRef,
+  onSeekRejected,
+}) {
+  const containerRef = useRef(null)
+  const progressRef = useRef(null)
+  const hideTimerRef = useRef(null)
+  const pulseTimerRef = useRef(null)
+  const pendingResumeRef = useRef(null)
+  const speedButtonRef = useRef(null)
+  const draggingRef = useRef(false)
+  const speedOpenRef = useRef(false)
+  const frameTimeRef = useRef(null)
+  const frameDurationRef = useRef(null)
+  const forwardStepRef = useRef(null)
+  const mediaKey = `${rev.id}:${rev.version}`
+
+  const [playing, setPlaying] = useState(false)
+  const [waiting, setWaiting] = useState(false)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [buffered, setBuffered] = useState([])
+  const [volume, setVolume] = useState(1)
+  const [muted, setMuted] = useState(false)
+  const [loop, setLoop] = useState(false)
+  const [theater, setTheater] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [controlsVisible, setControlsVisible] = useState(true)
+  const [speedOpen, setSpeedOpen] = useState(false)
+  const [dragging, setDragging] = useState(false)
+  const [hoverTime, setHoverTime] = useState(null)
+  const [hoverPct, setHoverPct] = useState(0)
+  const [hoverMarker, setHoverMarker] = useState(null)
+  const [pulseIcon, setPulseIcon] = useState(null)
+  const [resolution, setResolution] = useState(null)
+  const [volHover, setVolHover] = useState(false)
+  const [mediaError, setMediaError] = useState(false)
+  const [reloadTick, setReloadTick] = useState(0)
+  const [frameMeasured, setFrameMeasured] = useState(false)
+  const [controlFocused, setControlFocused] = useState(false)
+  const [volFocus, setVolFocus] = useState(false)
+  speedOpenRef.current = speedOpen
+
+  const pipSupported = typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled)
+
+  const clearHideTimer = useCallback(() => {
+    if (hideTimerRef.current) {
+      clearTimeout(hideTimerRef.current)
+      hideTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleHide = useCallback(() => {
+    clearHideTimer()
+    setControlsVisible(true)
+    hideTimerRef.current = setTimeout(() => {
+      const el = mediaRef.current
+      if (el && !el.paused && !draggingRef.current && !speedOpenRef.current) {
+        setControlsVisible(false)
+      }
+    }, 2400)
+  }, [clearHideTimer, mediaRef])
+
+  useEffect(() => () => {
+    clearHideTimer()
+    if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current)
+  }, [clearHideTimer])
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(document.fullscreenElement === containerRef.current)
+    }
+    document.addEventListener('fullscreenchange', onFsChange)
+    return () => document.removeEventListener('fullscreenchange', onFsChange)
+  }, [])
+
+  // Per-revision state: nothing below may carry over to other media.
+  useEffect(() => {
+    pendingResumeRef.current = null
+    frameDurationRef.current = null
+    setFrameMeasured(false)
+    setReloadTick(0)
+    setSpeedOpen(false)
+  }, [mediaKey])
+
+  // Per-<video> state: a new element (revision, transport or Retry) starts clean.
+  useEffect(() => {
+    clearHideTimer()
+    draggingRef.current = false
+    frameTimeRef.current = null
+    forwardStepRef.current = null
+    setDragging(false)
+    setPlaying(false)
+    setCurrentTime(0)
+    setDuration(0)
+    setBuffered([])
+    setResolution(null)
+    setWaiting(false)
+    setMediaError(false)
+    setHoverTime(null)
+    setHoverMarker(null)
+    setControlsVisible(true)
+  }, [mediaKey, useHttpFallback, reloadTick, clearHideTimer])
+
+  useEffect(() => {
+    const el = mediaRef.current
+    if (!el?.requestVideoFrameCallback) return undefined
+    let previous = null
+    let handle = null
+    const forget = () => {
+      previous = null
+      frameTimeRef.current = null
+    }
+    // Variable frame rate: a forward step can land inside the frame it left.
+    // Keep seeking until another frame is presented.
+    const finishForwardStep = (mediaTime) => {
+      const pending = forwardStepRef.current
+      if (!pending || el.seeking) return
+      const held = pending.from !== null && Math.abs(mediaTime - pending.from) < 1e-4
+      if (held && el.paused && Math.abs(el.currentTime - pending.target) < 0.002) {
+        const step = frameDurationRef.current ?? FALLBACK_FRAME_SECONDS
+        const target = clampToEnd(pending.target + step, el.duration)
+        if (target > pending.target) {
+          pending.target = target
+          el.currentTime = target
+          setCurrentTime(target)
+          return
+        }
+      }
+      forwardStepRef.current = null
+    }
+    const onFrame = (_now, meta) => {
+      if (previous && !el.paused && !el.seeking) {
+        const frames = meta.presentedFrames - previous.presentedFrames
+        const step = (meta.mediaTime - previous.mediaTime) / frames
+        const best = frameDurationRef.current
+        // Keep the shortest plausible frame so a step never skips one.
+        if (frames > 0 && step >= 1 / 240 && step <= 0.5 && (best === null || step < best)) {
+          frameDurationRef.current = step
+          setFrameMeasured(true)
+        }
+      }
+      previous = meta
+      frameTimeRef.current = meta.mediaTime
+      handle = el.requestVideoFrameCallback(onFrame)
+      finishForwardStep(meta.mediaTime)
+    }
+    el.addEventListener('seeking', forget)
+    handle = el.requestVideoFrameCallback(onFrame)
+    return () => {
+      el.removeEventListener('seeking', forget)
+      el.cancelVideoFrameCallback?.(handle)
+    }
+  }, [mediaKey, useHttpFallback, reloadTick, mediaRef])
+
+  useEffect(() => {
+    if (mediaRef.current) mediaRef.current.playbackRate = playbackRate
+  }, [playbackRate, mediaRef])
+
+  const triggerPulse = useCallback((kind) => {
+    setPulseIcon(kind)
+    if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current)
+    pulseTimerRef.current = setTimeout(() => setPulseIcon(null), 480)
+  }, [])
+
+  const focusPlayer = useCallback(() => {
+    containerRef.current?.focus?.({ preventScroll: true })
+  }, [])
+
+  const togglePlay = useCallback(() => {
+    const el = mediaRef.current
+    if (!el) return
+    setSpeedOpen(false)
+    if (el.paused || el.ended) {
+      el.play?.().catch?.(() => {})
+      triggerPulse('play')
+      scheduleHide()
+    } else {
+      el.pause?.()
+      triggerPulse('pause')
+      clearHideTimer()
+      setControlsVisible(true)
+    }
+  }, [clearHideTimer, mediaRef, scheduleHide, triggerPulse])
+
+  const seekBy = useCallback((delta) => {
+    const el = mediaRef.current
+    if (!el) return
+    const max = Number.isFinite(el.duration) ? el.duration : Infinity
+    const next = Math.min(max, Math.max(0, (el.currentTime || 0) + delta))
+    el.currentTime = next
+    setCurrentTime(next)
+    scheduleHide()
+  }, [mediaRef, scheduleHide])
+
+  const seekExact = useCallback((target) => {
+    const el = mediaRef.current
+    if (!el || !Number.isFinite(target)) return
+    const max = Number.isFinite(el.duration) ? el.duration : target
+    const next = Math.min(Math.max(0, max), Math.max(0, target))
+    el.currentTime = next
+    setCurrentTime(next)
+    scheduleHide()
+  }, [mediaRef, scheduleHide])
+
+  const stepFrame = useCallback((dir) => {
+    const el = mediaRef.current
+    if (!el) return
+    if (!el.paused) el.pause?.()
+    const step = frameDurationRef.current ?? FALLBACK_FRAME_SECONDS
+    const now = el.currentTime || 0
+    const t = frameTimeRef.current
+    // Start time of the frame on screen. A seek clears it until the next callback.
+    const shown = t !== null && t <= now + 0.002 ? t : null
+    const last = forwardStepRef.current
+    // The last forward step has not left its frame yet: carry on from its target.
+    const carry = dir > 0 && last !== null && Math.abs(now - last.target) < 0.002
+      && (shown === null || (last.from !== null && Math.abs(shown - last.from) < 1e-4))
+    // Just before the shown frame is the previous frame at any frame rate.
+    const target = dir > 0
+      ? (carry ? last.target + step : (shown ?? now) + step + 0.001)
+      : shown !== null ? shown - 0.001 : now - step
+    frameTimeRef.current = null
+    seekExact(target)
+    forwardStepRef.current = dir > 0 ? { from: carry ? last.from : shown, target: el.currentTime } : null
+  }, [mediaRef, seekExact])
+
+  const toggleMute = useCallback(() => {
+    const el = mediaRef.current
+    if (!el) return
+    if (el.muted || el.volume === 0) {
+      el.muted = false
+      if (el.volume === 0) {
+        el.volume = 0.7
+        setVolume(0.7)
+      }
+      setMuted(false)
+    } else {
+      el.muted = true
+      setMuted(true)
+    }
+    scheduleHide()
+  }, [mediaRef, scheduleHide])
+
+  const changeVolume = useCallback((val) => {
+    const el = mediaRef.current
+    const v = Math.min(1, Math.max(0, Number(val)))
+    setVolume(v)
+    if (el) {
+      el.volume = v
+      el.muted = v === 0
+    }
+    setMuted(v === 0)
+    scheduleHide()
+  }, [mediaRef, scheduleHide])
+
+  const toggleFullscreen = useCallback(() => {
+    const hostEl = containerRef.current
+    if (!hostEl) return
+    if (document.fullscreenElement === hostEl) {
+      document.exitFullscreen?.().catch?.(() => {})
+    } else {
+      hostEl.requestFullscreen?.().catch?.(() => {})
+    }
+  }, [])
+
+  const togglePip = useCallback(() => {
+    const el = mediaRef.current
+    if (!el || !pipSupported) return
+    if (document.pictureInPictureElement === el) {
+      document.exitPictureInPicture?.().catch?.(() => {})
+    } else {
+      el.requestPictureInPicture?.().catch?.(() => {})
+    }
+  }, [mediaRef, pipSupported])
+
+  const updateBuffered = useCallback(() => {
+    const el = mediaRef.current
+    if (!el || !el.buffered) return
+    const ranges = []
+    try {
+      for (let i = 0; i < el.buffered.length; i += 1) {
+        ranges.push([el.buffered.start(i), el.buffered.end(i)])
+      }
+    } catch {
+      // ranges changed while reading; keep what was read
+    }
+    setBuffered(ranges)
+  }, [mediaRef])
+
+  const pointerToTime = useCallback((clientX) => {
+    const bar = progressRef.current
+    if (!bar || !duration) return { time: 0, pct: 0 }
+    const rect = bar.getBoundingClientRect()
+    const pct = Math.min(1, Math.max(0, (clientX - rect.left) / Math.max(1, rect.width)))
+    return { time: pct * duration, pct }
+  }, [duration])
+
+  // A note past the end belongs to no point of this file: do not pin it there.
+  const shownMarkers = duration > 0 ? markers.filter((m) => !isPastEnd(Number(m.time_s), duration)) : []
+
+  const onProgressPointerDown = (ev) => {
+    if (!duration) return
+    ev.preventDefault()
+    ev.stopPropagation()
+    containerRef.current?.focus?.({ preventScroll: true })
+    draggingRef.current = true
+    setDragging(true)
+    const { time } = pointerToTime(ev.clientX)
+    seekExact(time)
+    ev.currentTarget.setPointerCapture?.(ev.pointerId)
+  }
+
+  const onProgressPointerMove = (ev) => {
+    if (!duration) return
+    const { time, pct } = pointerToTime(ev.clientX)
+    setHoverTime(time)
+    setHoverPct(pct)
+    const hit = shownMarkers.find((m) => Math.abs((m.time_s / duration) - pct) < 0.015) || null
+    setHoverMarker(hit)
+    if (dragging) seekExact(time)
+  }
+
+  const endDrag = () => {
+    if (!draggingRef.current) return
+    draggingRef.current = false
+    setDragging(false)
+    scheduleHide()
+  }
+
+  const onProgressPointerUp = (ev) => {
+    if (!draggingRef.current) return
+    endDrag()
+    ev.currentTarget.releasePointerCapture?.(ev.pointerId)
+  }
+
+  const handleKeyDown = (ev) => {
+    const tag = (ev.target?.tagName || '').toLowerCase()
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable) return
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return
+
+    const k = ev.key
+    if (k === 'Escape' && speedOpen) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      setSpeedOpen(false)
+      speedButtonRef.current?.focus?.()
+      return
+    }
+    // Space/Enter on a focused control activates that control, not the player.
+    if ((k === ' ' || k === 'Enter') && ev.target?.closest?.('button, a, [role="button"]')) {
+      ev.stopPropagation()
+      return
+    }
+    if (ev.target?.getAttribute?.('role') === 'slider') {
+      const jump = { Home: -Infinity, End: Infinity, ArrowDown: -5, ArrowUp: 5 }[k]
+      if (jump !== undefined) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        seekBy(jump)
+        return
+      }
+    }
+    if (k === ' ' || k === 'k' || k === 'K') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      togglePlay()
+    } else if (k === 'ArrowLeft') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      seekBy(-5)
+    } else if (k === 'ArrowRight') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      seekBy(5)
+    } else if (k === 'j' || k === 'J') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      seekBy(-10)
+    } else if (k === 'l' || k === 'L') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      seekBy(10)
+    } else if (k === ',') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      stepFrame(-1)
+    } else if (k === '.') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      stepFrame(1)
+    } else if (k === 'm' || k === 'M') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      toggleMute()
+    } else if (k === 'f' || k === 'F') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      toggleFullscreen()
+    } else if (k === 't' || k === 'T') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      setTheater((v) => !v)
+    } else if (k === 's' || k === 'S') {
+      if (onStampTime) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        onStampTime()
+      }
+    } else if (k === '<') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const idx = PLAYER_RATES.indexOf(playbackRate)
+      if (idx > 0) onRateChange(PLAYER_RATES[idx - 1])
+    } else if (k === '>') {
+      ev.preventDefault()
+      ev.stopPropagation()
+      const idx = PLAYER_RATES.indexOf(playbackRate)
+      if (idx >= 0 && idx < PLAYER_RATES.length - 1) onRateChange(PLAYER_RATES[idx + 1])
+    } else if (/^[0-9]$/.test(k) && duration > 0) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      seekExact((Number(k) / 10) * duration)
+    }
+  }
+
+  const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
+  const volIcon = muted || volume === 0 ? PLAYER_ICONS.volumeMute : volume < 0.5 ? PLAYER_ICONS.volumeLow : PLAYER_ICONS.volumeHigh
+  const showChrome = controlsVisible || !playing || dragging || speedOpen || controlFocused
+  const showVolume = volHover || volFocus
+
+  const onPlayerFocus = (ev) => {
+    let keyboard = ev.target !== containerRef.current
+    if (keyboard) {
+      try {
+        keyboard = ev.target.matches(':focus-visible')
+      } catch {
+        // selector unsupported: keep the controls visible
+      }
+    }
+    setControlFocused(keyboard)
+  }
+
+  return jsxs('div', {
+    className: 'overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-black',
+    children: [
+      jsxs('div', {
+        ref: containerRef,
+        tabIndex: 0,
+        'data-sr-player': 'true',
+        onKeyDown: handleKeyDown,
+        onFocus: onPlayerFocus,
+        onBlur: (ev) => {
+          if (!ev.currentTarget.contains(ev.relatedTarget)) setControlFocused(false)
+        },
+        onMouseMove: scheduleHide,
+        onMouseLeave: () => {
+          setVolHover(false)
+          setHoverTime(null)
+          setHoverMarker(null)
+          if (playing && !dragging && !speedOpen) {
+            clearHideTimer()
+            setControlsVisible(false)
+          }
+        },
+        className: cn(
+          'group relative flex w-full items-center justify-center bg-black outline-none select-none',
+          isFullscreen ? 'h-screen w-screen' : theater ? 'max-h-[82vh]' : 'max-h-[64vh]'
+        ),
+        children: [
+          jsx('video', {
+            ref: mediaRef,
+            src,
+            playsInline: true,
+            loop,
+            preload: 'auto',
+            className: cn(
+              'w-full bg-black object-contain',
+              isFullscreen ? 'h-full' : theater ? 'max-h-[82vh]' : 'max-h-[64vh]'
+            ),
+            onClick: () => {
+              focusPlayer()
+              togglePlay()
+            },
+            onDoubleClick: (ev) => {
+              ev.preventDefault()
+              toggleFullscreen()
+            },
+            onLoadedMetadata: (ev) => {
+              const el = ev.currentTarget
+              setMediaError(false)
+              el.playbackRate = playbackRate
+              el.volume = volume
+              el.muted = muted
+              if (Number.isFinite(el.duration)) setDuration(el.duration)
+              if (el.videoWidth && el.videoHeight) {
+                setResolution(`${el.videoWidth}×${el.videoHeight}`)
+              }
+              const resume = pendingResumeRef.current
+              pendingResumeRef.current = null
+              if (resume?.key === mediaKey) el.currentTime = resume.time
+              const request = seekRequestRef?.current
+              if (request?.key === mediaKey) {
+                seekRequestRef.current = null
+                if (isPastEnd(request.time, el.duration)) onSeekRejected?.()
+                else {
+                  el.currentTime = clampToEnd(request.time, el.duration)
+                  el.play?.().catch?.(() => {})
+                }
+              }
+              updateBuffered()
+            },
+            onTimeUpdate: (ev) => {
+              if (!dragging) setCurrentTime(ev.currentTarget.currentTime || 0)
+            },
+            onSeeked: (ev) => {
+              setCurrentTime(ev.currentTarget.currentTime || 0)
+            },
+            onDurationChange: (ev) => {
+              if (Number.isFinite(ev.currentTarget.duration)) setDuration(ev.currentTarget.duration)
+            },
+            onProgress: updateBuffered,
+            onEmptied: () => setBuffered([]),
+            onPlay: () => {
+              setPlaying(true)
+              setWaiting(false)
+              scheduleHide()
+            },
+            onPause: () => {
+              setPlaying(false)
+              clearHideTimer()
+              setControlsVisible(true)
+            },
+            onEnded: () => {
+              setPlaying(false)
+              clearHideTimer()
+              setControlsVisible(true)
+            },
+            onWaiting: () => setWaiting(true),
+            onCanPlay: () => {
+              setWaiting(false)
+              setMediaError(false)
+            },
+            onError: () => {
+              if (!useHttpFallback) {
+                const time = mediaRef.current?.currentTime
+                if (time > 0) pendingResumeRef.current = { key: mediaKey, time }
+                onFallbackError?.()
+              } else {
+                pendingResumeRef.current = null
+                setWaiting(false)
+                setPlaying(false)
+                setMediaError(true)
+                clearHideTimer()
+                setControlsVisible(true)
+              }
+            },
+          }, `${rev.id}:${rev.version}:${useHttpFallback ? 'http' : 'media'}:${reloadTick}`),
+
+          // Buffering spinner
+          waiting
+            ? jsx('div', {
+                className: 'pointer-events-none absolute inset-0 flex items-center justify-center',
+                children: jsx('div', {
+                  className: 'h-10 w-10 animate-spin rounded-full border-2 border-white/25 border-t-white',
+                }),
+              })
+            : null,
+
+          // Playback error overlay (after fallback)
+          mediaError
+            ? jsxs('div', {
+                className: 'absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-black/80 px-4 text-center text-white',
+                children: [
+                  jsx('div', { className: 'text-xs font-medium text-white/90', children: 'Unable to play video stream.' }),
+                  jsx('button', {
+                    type: 'button',
+                    onClick: (ev) => {
+                      ev.stopPropagation()
+                      pendingResumeRef.current = null
+                      focusPlayer()
+                      setReloadTick((n) => n + 1)
+                      onRetry?.()
+                    },
+                    className: 'rounded bg-white/15 px-3 py-1 text-xs font-medium text-white hover:bg-white/25',
+                    children: 'Retry',
+                  }),
+                ],
+              })
+            : null,
+
+          // Big centered play/pause pulse feedback
+          pulseIcon
+            ? jsx('div', {
+                className: 'pointer-events-none absolute inset-0 flex items-center justify-center',
+                children: jsx('div', {
+                  className: 'flex h-16 w-16 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur-xs',
+                  children: jsx(PlayerIcon, {
+                    path: pulseIcon === 'play' ? PLAYER_ICONS.play : PLAYER_ICONS.pause,
+                    size: 32,
+                  }),
+                }),
+              })
+            : !playing && !waiting && !mediaError
+              ? jsx('button', {
+                  type: 'button',
+                  onClick: () => {
+                    focusPlayer()
+                    togglePlay()
+                  },
+                  'aria-label': 'Play',
+                  className: 'absolute flex h-16 w-16 items-center justify-center rounded-full bg-black/60 text-white shadow-lg ring-1 ring-white/20 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#ff0033]',
+                  children: jsx(PlayerIcon, { path: PLAYER_ICONS.play, size: 30 }),
+                })
+              : null,
+
+          // YouTube-style bottom chrome overlay
+          jsxs('div', {
+            className: cn(
+              'absolute inset-x-0 bottom-0 z-10 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 pb-2 pt-10 transition-opacity duration-200',
+              showChrome ? 'opacity-100' : 'pointer-events-none opacity-0'
+            ),
+            onClick: (ev) => ev.stopPropagation(),
+            children: [
+              // Interactive scrubber bar with buffered range + review markers
+              jsxs('div', {
+                ref: progressRef,
+                onPointerDown: onProgressPointerDown,
+                onPointerMove: onProgressPointerMove,
+                onPointerUp: onProgressPointerUp,
+                onPointerCancel: onProgressPointerUp,
+                onLostPointerCapture: endDrag,
+                onPointerLeave: () => {
+                  if (!dragging) {
+                    setHoverTime(null)
+                    setHoverMarker(null)
+                  }
+                },
+                className: 'group/bar relative flex h-5 cursor-pointer items-center touch-none',
+                children: [
+                  // Keyboard/AT slider; a sibling of the markers so they stay reachable.
+                  jsx('div', {
+                    role: 'slider',
+                    tabIndex: 0,
+                    'aria-label': 'Seek',
+                    'aria-valuemin': 0,
+                    'aria-valuemax': Math.round(duration),
+                    'aria-valuenow': Math.round(currentTime),
+                    'aria-valuetext': `${fmtPlayerTime(currentTime)} of ${fmtPlayerTime(duration)}`,
+                    className: 'absolute inset-0 rounded focus-visible:ring-2 focus-visible:ring-white',
+                  }),
+
+                  // Hover timestamp / marker preview bubble
+                  hoverTime !== null && duration > 0
+                    ? jsxs('div', {
+                        style: { left: `${Math.min(96, Math.max(4, hoverPct * 100))}%` },
+                        className: 'pointer-events-none absolute -top-9 -translate-x-1/2 whitespace-nowrap rounded bg-black/90 px-2 py-0.5 text-[0.6875rem] font-medium tabular-nums text-white shadow ring-1 ring-white/15',
+                        children: [
+                          fmtPlayerTime(hoverTime),
+                          hoverMarker?.note
+                            ? ` · ${hoverMarker.note.slice(0, 38)}${hoverMarker.note.length > 38 ? '…' : ''}`
+                            : '',
+                        ],
+                      })
+                    : null,
+
+                  // Track rail
+                  jsxs('div', {
+                    className: 'relative h-1 w-full rounded-full bg-white/25 transition-all group-hover/bar:h-1.5',
+                    children: [
+                      // Buffered
+                      ...(duration > 0 ? buffered : []).map(([start, end]) =>
+                        jsx(
+                          'div',
+                          {
+                            'data-sr-buffered': true,
+                            style: {
+                              left: `${Math.min(100, (start / duration) * 100)}%`,
+                              width: `${Math.max(0, Math.min(100, (end / duration) * 100) - (start / duration) * 100)}%`,
+                            },
+                            className: 'absolute inset-y-0 rounded-full bg-white/40',
+                          },
+                          `b-${start}`
+                        )
+                      ),
+                      // Played
+                      jsx('div', {
+                        style: { width: `${playedPct}%` },
+                        className: 'absolute inset-y-0 left-0 rounded-full bg-[#ff0033]',
+                      }),
+                      // Review note markers along the timeline
+                      duration > 0
+                        ? shownMarkers.map((m) => {
+                            const pct = Math.min(100, Math.max(0, (Number(m.time_s) / duration) * 100))
+                            return jsx(
+                              'button',
+                              {
+                                type: 'button',
+                                title: `${fmtPlayerTime(Number(m.time_s))} — ${m.note || m.decision}`,
+                                'aria-label': `Review note at ${fmtPlayerTime(Number(m.time_s))}: ${m.note || m.decision}`,
+                                onPointerDown: (ev) => ev.stopPropagation(),
+                                onClick: (ev) => {
+                                  ev.stopPropagation()
+                                  seekExact(Number(m.time_s))
+                                },
+                                style: { left: `${pct}%` },
+                                className: cn(
+                                  'absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-black/80 transition-transform hover:scale-125',
+                                  m.decision === 'approved' ? 'bg-emerald-400' : 'bg-amber-400'
+                                ),
+                              },
+                              `m-${m.id}`
+                            )
+                          })
+                        : null,
+                      // Scrub thumb
+                      jsx('div', {
+                        style: { left: `${playedPct}%` },
+                        className: cn(
+                          'absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[#ff0033] shadow transition-transform',
+                          dragging ? 'scale-110' : 'scale-0 group-hover/bar:scale-100'
+                        ),
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+
+              // Controls row
+              jsxs('div', {
+                className: 'flex items-center justify-between gap-2 text-white',
+                children: [
+                  // Left cluster
+                  jsxs('div', {
+                    className: 'flex items-center gap-1',
+                    children: [
+                      jsx('button', {
+                        type: 'button',
+                        onClick: togglePlay,
+                        title: playing ? 'Pause (K / Space)' : 'Play (K / Space)',
+                        'aria-label': playing ? 'Pause' : 'Play',
+                        className: 'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                        children: jsx(PlayerIcon, {
+                          path: playing ? PLAYER_ICONS.pause : PLAYER_ICONS.play,
+                          size: 20,
+                        }),
+                      }),
+                      jsx('button', {
+                        type: 'button',
+                        onClick: () => stepFrame(-1),
+                        title: frameMeasured ? 'Previous frame (,)' : 'Step back ≈1/30 s (,) · play briefly to measure frames',
+                        'aria-label': 'Step back',
+                        className: 'hidden h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100 sm:flex',
+                        children: jsx(PlayerIcon, { path: PLAYER_ICONS.stepBack, size: 15 }),
+                      }),
+                      jsx('button', {
+                        type: 'button',
+                        onClick: () => stepFrame(1),
+                        title: frameMeasured ? 'Next frame (.)' : 'Step forward ≈1/30 s (.) · play briefly to measure frames',
+                        'aria-label': 'Step forward',
+                        className: 'hidden h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100 sm:flex',
+                        children: jsx(PlayerIcon, { path: PLAYER_ICONS.stepForward, size: 15 }),
+                      }),
+
+                      // Volume + expand slider
+                      jsxs('div', {
+                        onMouseEnter: () => setVolHover(true),
+                        onMouseLeave: () => setVolHover(false),
+                        onFocus: () => setVolFocus(true),
+                        onBlur: (ev) => {
+                          if (!ev.currentTarget.contains(ev.relatedTarget)) setVolFocus(false)
+                        },
+                        className: 'flex items-center',
+                        children: [
+                          jsx('button', {
+                            type: 'button',
+                            onClick: toggleMute,
+                            title: muted ? 'Unmute (M)' : 'Mute (M)',
+                            'aria-label': muted ? 'Unmute' : 'Mute',
+                            className: 'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                            children: jsx(PlayerIcon, { path: volIcon, size: 18 }),
+                          }),
+                          jsx('div', {
+                            className: cn(
+                              'flex items-center overflow-hidden transition-all duration-150',
+                              showVolume ? 'ml-1 w-16 opacity-100' : 'w-0 opacity-0'
+                            ),
+                            children: jsx('input', {
+                              type: 'range',
+                              min: 0,
+                              max: 1,
+                              step: 0.05,
+                              value: muted ? 0 : volume,
+                              onChange: (ev) => changeVolume(ev.target.value),
+                              'aria-label': 'Volume',
+                              className: 'h-1 w-16 cursor-pointer accent-white',
+                            }),
+                          }),
+                        ],
+                      }),
+
+                      // Time readout
+                      jsxs('span', {
+                        className: 'ml-1 text-[0.75rem] tabular-nums text-white/95',
+                        children: [
+                          fmtPlayerTime(currentTime),
+                          jsx('span', { className: 'mx-1 text-white/50', children: '/' }),
+                          fmtPlayerTime(duration),
+                        ],
+                      }),
+                    ],
+                  }),
+
+                  // Right cluster
+                  jsxs('div', {
+                    className: 'relative flex items-center gap-0.5',
+                    children: [
+                      onStampTime
+                        ? jsx('button', {
+                            type: 'button',
+                            onClick: onStampTime,
+                            title: 'Stamp current time for feedback (S)',
+                            'aria-label': 'Stamp current time',
+                            className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-amber-300',
+                            children: jsx(PlayerIcon, { path: PLAYER_ICONS.stamp, size: 16 }),
+                          })
+                        : null,
+                      jsx('button', {
+                        type: 'button',
+                        onClick: () => setLoop((v) => !v),
+                        title: loop ? 'Loop: on' : 'Loop: off',
+                        'aria-label': 'Loop',
+                        'aria-pressed': loop,
+                        className: cn(
+                          'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                          loop ? 'text-[#ff4d6d]' : 'text-white/80'
+                        ),
+                        children: jsx(PlayerIcon, { path: PLAYER_ICONS.loop, size: 17 }),
+                      }),
+
+                      // Speed dropdown trigger
+                      jsxs('div', {
+                        className: 'relative',
+                        children: [
+                          jsx('button', {
+                            type: 'button',
+                            ref: speedButtonRef,
+                            onClick: () => setSpeedOpen((v) => !v),
+                            title: 'Playback speed (< / >)',
+                            'aria-label': 'Playback speed',
+                            'aria-expanded': speedOpen,
+                            className: 'flex h-8 min-w-[2.5rem] items-center justify-center rounded px-1.5 text-[0.72rem] font-semibold tabular-nums hover:bg-white/15',
+                            children: `${playbackRate}x`,
+                          }),
+                          speedOpen
+                            ? jsx('div', {
+                                className: 'absolute bottom-10 right-0 z-20 flex flex-col rounded-md border border-white/15 bg-zinc-950/95 p-1 shadow-xl backdrop-blur',
+                                children: PLAYER_RATES.map((r) =>
+                                  jsx(
+                                    'button',
+                                    {
+                                      type: 'button',
+                                      onClick: () => {
+                                        onRateChange(r)
+                                        setSpeedOpen(false)
+                                        speedButtonRef.current?.focus?.()
+                                      },
+                                      className: cn(
+                                        'rounded px-3 py-1 text-left text-xs tabular-nums hover:bg-white/15',
+                                        playbackRate === r ? 'bg-white/20 font-semibold text-white' : 'text-white/80'
+                                      ),
+                                      children: r === 1 ? 'Normal' : `${r}x`,
+                                    },
+                                    String(r)
+                                  )
+                                ),
+                              })
+                            : null,
+                        ],
+                      }),
+
+                      pipSupported
+                        ? jsx('button', {
+                            type: 'button',
+                            onClick: togglePip,
+                            title: 'Picture-in-picture',
+                            'aria-label': 'Picture-in-picture',
+                            className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
+                            children: jsx(PlayerIcon, { path: PLAYER_ICONS.pip, size: 18 }),
+                          })
+                        : null,
+                      jsx('button', {
+                        type: 'button',
+                        onClick: () => setTheater((v) => !v),
+                        title: theater ? 'Default view (T)' : 'Theater mode (T)',
+                        'aria-label': 'Theater mode',
+                        'aria-pressed': theater,
+                        className: cn(
+                          'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                          theater ? 'text-[#ff4d6d]' : 'text-white/85 hover:text-white'
+                        ),
+                        children: jsx(PlayerIcon, { path: PLAYER_ICONS.theater, size: 18 }),
+                      }),
+                      jsx('button', {
+                        type: 'button',
+                        onClick: toggleFullscreen,
+                        title: isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)',
+                        'aria-label': isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
+                        className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
+                        children: jsx(PlayerIcon, {
+                          path: isFullscreen ? PLAYER_ICONS.fullscreenExit : PLAYER_ICONS.fullscreen,
+                          size: 20,
+                        }),
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
+
+      // Compact metadata + shortcut hint strip below video
+      jsxs('div', {
+        className: 'flex flex-wrap items-center justify-between gap-2 border-t border-(--ui-stroke-secondary) bg-(--ui-bg-card) px-3 py-1.5 text-[0.7rem] text-(--ui-text-secondary)',
+        children: [
+          jsxs('span', {
+            className: 'truncate tabular-nums',
+            children: [
+              rev.filename,
+              ` · ${fmtBytes(rev.size)}`,
+              resolution ? ` · ${resolution}` : '',
+              useHttpFallback ? ' · HTTP' : '',
+            ],
+          }),
+          jsx('span', {
+            className: 'hidden text-[0.65rem] text-(--ui-text-tertiary) md:inline',
+            children: 'Space/K play · ←/→ 5s · J/L 10s · ,/. frame · M mute · F full · T theater',
+          }),
+        ],
+      }),
+    ],
+  })
+}
+
 function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack, onSelectAsset, onMutated }) {
   const connectionId = useValue(host.state.connectionId)
   const profile = useValue(host.state.profile)
@@ -452,7 +1479,11 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     return revisions[0] || null
   }, [revisions, selectedVideoId])
 
-  const [useHttpFallback, setUseHttpFallback] = useState(false)
+  // The fallback is keyed to one file, so a new revision never starts on it.
+  const mediaKey = activeRev ? `${activeRev.id}:${activeRev.version}` : ''
+  const [fallbackKey, setFallbackKey] = useState(null)
+  const useHttpFallback = fallbackKey !== null && fallbackKey === mediaKey
+  const seekRequestRef = useRef(null)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
   const [note, setNote] = useState('')
@@ -461,22 +1492,24 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   const mediaRef = useRef(null)
 
   useEffect(() => {
-    setUseHttpFallback(false)
+    setFallbackKey(null)
     setStampedTime(null)
     setFormError('')
-  }, [activeRev?.id, activeRev?.version])
+    if (seekRequestRef.current?.key !== mediaKey) seekRequestRef.current = null
+  }, [mediaKey])
 
   const siblings = episode ? episode.assets || [] : allAssets || []
   const currentIdx = siblings.findIndex((a) => a.asset_id === asset.asset_id)
   const prevAsset = currentIdx > 0 ? siblings[currentIdx - 1] : null
   const nextAsset = currentIdx >= 0 && currentIdx < siblings.length - 1 ? siblings[currentIdx + 1] : null
 
-  // Keyboard navigation inside viewer (Left/Right for prev/next asset when not typing)
+  // Keyboard navigation inside viewer (Left/Right for prev/next asset when not typing or inside video player)
   useEffect(() => {
     if (!_ctx) return undefined
     return _ctx.addEventListener(window, 'keydown', (ev) => {
       const tag = (ev.target?.tagName || '').toLowerCase()
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || ev.target?.isContentEditable) return
+      if (ev.target?.closest?.('[data-sr-player]')) return
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return
       if (ev.key === 'ArrowLeft' && prevAsset) {
         ev.preventDefault()
@@ -544,12 +1577,26 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     }
   }
 
-  const seekTo = (timeS) => {
+  const rejectSeek = () => setFormError('That timestamp is past the end of this file.')
+
+  // The revision a review was written against, or null if that file was replaced.
+  const reviewedRevision = (row) => revisions.find((r) => r.id === row.video_id && r.version === row.version) || null
+
+  const seekToReview = (row) => {
+    const target = reviewedRevision(row)
+    const time = Math.max(0, Number(row.time_s))
+    if (!target || !Number.isFinite(time)) return
+    setFormError('')
     const el = mediaRef.current
-    if (el && Number.isFinite(Number(timeS))) {
-      el.currentTime = Math.max(0, Number(timeS))
+    if (target.id === activeRev?.id && el && el.readyState >= 1) {
+      if (isPastEnd(time, el.duration)) return rejectSeek()
+      el.currentTime = clampToEnd(time, el.duration)
       el.play?.().catch?.(() => {})
+      return
     }
+    // Apply once the right file has loaded, never to the outgoing element.
+    seekRequestRef.current = { key: `${target.id}:${target.version}`, time }
+    $selectedVideoId.set(target.id)
   }
 
   const applyRate = (rate) => {
@@ -631,7 +1678,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                   })
                 : null,
               activeRev?.file_path
-                ? jsx(Button, {
+                ? jsxs(Button, {
                     variant: 'secondary',
                     size: 'sm',
                     onClick: () => _ctx?.os?.revealPath(activeRev.file_path),
@@ -639,7 +1686,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                   })
                 : null,
               activeRev?.file_path && _downloadFile
-                ? jsx(Button, {
+                ? jsxs(Button, {
                     variant: 'outline',
                     size: 'sm',
                     onClick: () => _downloadFile(activeRev.file_path, activeRev.filename),
@@ -661,49 +1708,27 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
               className: 'space-y-3',
               children: [
                 activeRev?.media_type === 'video'
-                  ? jsxs('div', {
-                      className: 'overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-black',
-                      children: [
-                        jsx('video', {
-                          key: `${activeRev.id}:${activeRev.version}:${useHttpFallback ? 'http' : 'media'}`,
-                          ref: mediaRef,
-                          src: mediaUrl,
-                          controls: true,
-                          playsInline: true,
-                          preload: 'metadata',
-                          className: 'max-h-[62vh] w-full bg-black',
-                          onLoadedMetadata: () => {
-                            if (mediaRef.current) mediaRef.current.playbackRate = playbackRate
-                          },
-                          onError: () => {
-                            if (!useHttpFallback) setUseHttpFallback(true)
-                          },
-                        }),
-                        jsxs('div', {
-                          className: 'flex items-center justify-between border-t border-(--ui-stroke-secondary) bg-(--ui-bg-card) px-3 py-1.5 text-[0.7rem] text-(--ui-text-secondary)',
-                          children: [
-                            jsxs('span', {
-                              className: 'truncate',
-                              children: [`${activeRev.filename} · ${fmtBytes(activeRev.size)}`],
-                            }),
-                            jsxs('div', {
-                              className: 'flex items-center gap-1',
-                              children: [0.5, 1, 1.25, 1.5].map((r) =>
-                                jsx(
-                                  Button,
-                                  {
-                                    variant: playbackRate === r ? 'secondary' : 'ghost',
-                                    size: 'xs',
-                                    onClick: () => applyRate(r),
-                                    children: `${r}x`,
-                                  },
-                                  String(r)
-                                )
-                              ),
-                            }),
-                          ],
-                        }),
-                      ],
+                  ? jsx(ScreeningVideoPlayer, {
+                      rev: activeRev,
+                      src: mediaUrl,
+                      mediaRef,
+                      playbackRate,
+                      onRateChange: applyRate,
+                      onFallbackError: () => setFallbackKey(mediaKey),
+                      onRetry: () => setFallbackKey(null),
+                      seekRequestRef,
+                      onSeekRejected: rejectSeek,
+                      markers: reviewRows.filter(
+                        (r) =>
+                          r.video_id === activeRev.id &&
+                          r.version === activeRev.version &&
+                          r.time_s !== null &&
+                          r.time_s !== undefined &&
+                          Number.isFinite(Number(r.time_s)) &&
+                          Number(r.time_s) >= 0
+                      ),
+                      onStampTime: stampCurrentTime,
+                      useHttpFallback,
                     })
                   : activeRev?.media_type === 'audio'
                     ? jsxs('div', {
@@ -718,16 +1743,22 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                             ],
                           }),
                           jsx('audio', {
-                            key: `${activeRev.id}:${activeRev.version}:${useHttpFallback ? 'http' : 'media'}`,
                             ref: mediaRef,
                             src: mediaUrl,
                             controls: true,
                             preload: 'metadata',
                             className: 'w-full',
-                            onError: () => {
-                              if (!useHttpFallback) setUseHttpFallback(true)
+                            onError: () => setFallbackKey(mediaKey),
+                            onLoadedMetadata: (ev) => {
+                              const request = seekRequestRef.current
+                              if (request?.key !== mediaKey) return
+                              seekRequestRef.current = null
+                              const { duration } = ev.currentTarget
+                              if (isPastEnd(request.time, duration)) return rejectSeek()
+                              ev.currentTarget.currentTime = clampToEnd(request.time, duration)
+                              ev.currentTarget.play?.().catch?.(() => {})
                             },
-                          }),
+                          }, `${activeRev.id}:${activeRev.version}:${useHttpFallback ? 'http' : 'media'}`),
                         ],
                       })
                     : activeRev?.media_type === 'image'
@@ -748,7 +1779,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                         activeRev
                           ? jsx('span', {
                               className: 'text-[0.6875rem] tabular-nums text-(--ui-text-tertiary)',
-                              children: `Updated ${fmtDateTime(activeRev.modified * 1000)}`,
+                              children: formatUpdatedAt(activeRev.modified) ? `Updated ${formatUpdatedAt(activeRev.modified)}` : '',
                             })
                           : null,
                       ],
@@ -915,20 +1946,17 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                                                 variant: 'chip',
                                                 size: 'xs',
                                                 type: 'button',
-                                                onClick: () => {
-                                                  if (activeRev?.id !== row.video_id) {
-                                                    $selectedVideoId.set(row.video_id)
-                                                  }
-                                                  seekTo(row.time_s)
-                                                },
-                                                children: `@ ${fmtSeconds(row.time_s)}`,
+                                                disabled: !reviewedRevision(row),
+                                                title: reviewedRevision(row) ? 'Jump to this time' : 'Written for a file that has since been replaced',
+                                                onClick: () => seekToReview(row),
+                                                children: `@ ${fmtSeconds(row.time_s)}${reviewedRevision(row) ? '' : ' · replaced file'}`,
                                               })
                                             : null,
                                         ],
                                       }),
                                       jsx('span', {
                                         className: 'text-[0.65rem] text-(--ui-text-tertiary)',
-                                        children: `${row.reviewer} · ${relativeTime(row.created_utc)}`,
+                                        children: `${row.reviewer} · ${formatRelative(row.created_utc)}`,
                                       }),
                                     ],
                                   }),
@@ -1145,7 +2173,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                                     }),
                                     jsx('span', {
                                       className: 'shrink-0 text-[0.65rem] text-(--ui-text-tertiary)',
-                                      children: `${gr.reviewer} · ${relativeTime(gr.created_utc)}`,
+                                      children: `${gr.reviewer} · ${formatRelative(gr.created_utc)}`,
                                     }),
                                   ],
                                 },
@@ -1345,7 +2373,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                                   ` · ${fmtBytes(asset.latest_size)}`,
                                 ],
                               }),
-                              jsx('span', { children: relativeTime(asset.latest_modified * 1000) }),
+                              jsx('span', { children: asset.latest_modified != null ? formatRelative(asset.latest_modified * 1000) : '' }),
                             ],
                           }),
                         ],
@@ -1719,8 +2747,8 @@ function ScreeningRoomPage() {
                                             jsx('span', {
                                               children: `${ep.asset_count} asset${ep.asset_count === 1 ? '' : 's'} · ${ep.revision_count} rev${ep.revision_count === 1 ? '' : 's'}`,
                                             }),
-                                            ep.latest_modified
-                                              ? jsx('span', { children: relativeTime(ep.latest_modified * 1000) })
+                                            ep.asset_count
+                                              ? jsx('span', { children: formatRelative(ep.latest_modified * 1000) })
                                               : jsx('span', { children: 'Empty' }),
                                           ],
                                         }),
@@ -1775,7 +2803,7 @@ function ScreeningRoomPage() {
                               className: 'flex items-center justify-between text-[0.6875rem] tabular-nums text-(--ui-text-tertiary)',
                               children: [
                                 jsx('span', { children: `${asset.latest_revision} · ${fmtBytes(asset.latest_size)}` }),
-                                jsx('span', { children: relativeTime(asset.latest_modified * 1000) }),
+                                jsx('span', { children: asset.latest_modified != null ? formatRelative(asset.latest_modified * 1000) : '' }),
                               ],
                             }),
                           ],
@@ -1876,7 +2904,7 @@ function ScreeningDirectiveCard({ attrs }) {
         size: 'xs',
         variant: 'secondary',
         onClick: () => openInScreeningRoom({ project, episode, asset: matchedAsset?.asset_id || assetId, video: videoId }),
-        children: [jsxs(Codicon, { name: 'link-external', size: '0.7rem' }), jsx('span', { children: 'Review' })],
+        children: [jsx(Codicon, { name: 'link-external', size: '0.7rem' }), jsx('span', { children: 'Review' })],
       }),
     ],
   })
