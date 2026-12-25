@@ -179,6 +179,76 @@ for (const fps of [24, 60]) {
   })
 }
 
+// The browser presents whichever frame covers the seek position.
+const present = async (ui, starts) => {
+  const at = ui.video().currentTime
+  await frame(ui.video(), starts.findLast((s) => s <= at), 200)
+}
+// 60 fps up to 0.1 s, 24 fps after it, then one frame held for two seconds.
+const VFR = [0, 1 / 60, 2 / 60, 3 / 60, 4 / 60, 5 / 60, 0.1, 0.1 + 1 / 24, 0.1 + 2 / 24, 2.2]
+
+async function mountVfr() {
+  const ui = await mount([rev('r1')])
+  await ui.load()
+  await act(async () => void ui.video().play())
+  await frame(ui.video(), 0, 100)
+  await frame(ui.video(), 1 / 60, 101)
+  await act(async () => ui.video().pause())
+  stateOf(ui.video()).currentTime = VFR[5]
+  await ui.emit('seeking')
+  await present(ui, VFR)
+  return ui
+}
+
+test('one forward step per frame on variable-frame-rate footage', async () => {
+  const ui = await mountVfr()
+  for (const next of VFR.slice(6)) {
+    await ui.click(ui.button('Step forward'))
+    let previous
+    do {
+      previous = ui.video().currentTime
+      await present(ui, VFR)
+    } while (ui.video().currentTime !== previous)
+    assert.equal(VFR.findLast((s) => s <= ui.video().currentTime), next)
+  }
+})
+
+test('repeated forward steps advance even if no frame is presented in between', async () => {
+  const ui = await mountVfr()
+  const positions = []
+  for (let i = 0; i < 3; i += 1) {
+    await ui.click(ui.button('Step forward'))
+    positions.push(ui.video().currentTime)
+  }
+  assert.ok(positions[0] < positions[1] && positions[1] < positions[2], String(positions))
+})
+
+test('a later seek abandons an unfinished forward step', async () => {
+  const ui = await mountVfr()
+  await ui.click(ui.button('Step forward'))
+  stateOf(ui.video()).currentTime = 50
+  await frame(ui.video(), VFR[5], 201)
+  assert.equal(ui.video().currentTime, 50)
+})
+
+test('a stamp rounded just past the end still seeks, clamped to the end', async () => {
+  sdk.reviews = [review(1, { time_s: 10.01 })]
+  const ui = await mount([rev('r1')])
+  await ui.load(10.006)
+  await ui.click(ui.byText('@ 00:10'))
+  assert.equal(ui.video().currentTime, 10.006)
+  assert.doesNotMatch(ui.container.textContent, /past the end/)
+})
+
+test('a stamp at the end of another revision seeks once it loads', async () => {
+  sdk.reviews = [review(1, { time_s: 10.01 })]
+  const ui = await mount([rev('r2'), rev('r1')])
+  await ui.load()
+  await ui.click(ui.byText('@ 00:10'))
+  await ui.load(10.006)
+  assert.equal(ui.video().currentTime, 10.006)
+})
+
 test('frame step is labelled approximate until a frame rate is measured', async () => {
   const ui = await mount([rev('r1')])
   await ui.load()

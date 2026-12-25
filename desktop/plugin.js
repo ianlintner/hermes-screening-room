@@ -462,6 +462,10 @@ const PLAYER_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]
 // Browsers do not expose a source frame rate. The player measures the frame
 // duration with requestVideoFrameCallback and uses this only until it has.
 const FALLBACK_FRAME_SECONDS = 1 / 30
+// A timestamp stamped at the last instant can round to just past the end.
+const END_TOLERANCE_SECONDS = 0.05
+const isPastEnd = (time, duration) => time > duration + END_TOLERANCE_SECONDS
+const clampToEnd = (time, duration) => (Number.isFinite(duration) ? Math.min(time, duration) : time)
 
 function PlayerIcon({ path, size = 18, viewBox = '0 0 24 24', fill = 'currentColor', stroke = 'none', strokeWidth = 0 }) {
   return jsx('svg', {
@@ -528,6 +532,7 @@ function ScreeningVideoPlayer({
   const speedOpenRef = useRef(false)
   const frameTimeRef = useRef(null)
   const frameDurationRef = useRef(null)
+  const forwardStepRef = useRef(null)
   const mediaKey = `${rev.id}:${rev.version}`
 
   const [playing, setPlaying] = useState(false)
@@ -603,6 +608,7 @@ function ScreeningVideoPlayer({
     clearHideTimer()
     draggingRef.current = false
     frameTimeRef.current = null
+    forwardStepRef.current = null
     setDragging(false)
     setPlaying(false)
     setCurrentTime(0)
@@ -623,6 +629,25 @@ function ScreeningVideoPlayer({
     let handle = null
     const forget = () => {
       previous = null
+      frameTimeRef.current = null
+    }
+    // Variable frame rate: a forward step can land inside the frame it left.
+    // Keep seeking until another frame is presented.
+    const finishForwardStep = (mediaTime) => {
+      const pending = forwardStepRef.current
+      if (!pending || el.seeking) return
+      const held = pending.from !== null && Math.abs(mediaTime - pending.from) < 1e-4
+      if (held && el.paused && Math.abs(el.currentTime - pending.target) < 0.002) {
+        const step = frameDurationRef.current ?? FALLBACK_FRAME_SECONDS
+        const target = clampToEnd(pending.target + step, el.duration)
+        if (target > pending.target) {
+          pending.target = target
+          el.currentTime = target
+          setCurrentTime(target)
+          return
+        }
+      }
+      forwardStepRef.current = null
     }
     const onFrame = (_now, meta) => {
       if (previous && !el.paused && !el.seeking) {
@@ -638,6 +663,7 @@ function ScreeningVideoPlayer({
       previous = meta
       frameTimeRef.current = meta.mediaTime
       handle = el.requestVideoFrameCallback(onFrame)
+      finishForwardStep(meta.mediaTime)
     }
     el.addEventListener('seeking', forget)
     handle = el.requestVideoFrameCallback(onFrame)
@@ -704,12 +730,19 @@ function ScreeningVideoPlayer({
     const step = frameDurationRef.current ?? FALLBACK_FRAME_SECONDS
     const now = el.currentTime || 0
     const t = frameTimeRef.current
-    // Start time of the frame on screen, unless it predates the last seek.
-    const shown = t !== null && t <= now + 0.002 && now - t < 1 ? t : null
+    // Start time of the frame on screen. A seek clears it until the next callback.
+    const shown = t !== null && t <= now + 0.002 ? t : null
+    const last = forwardStepRef.current
+    // The last forward step has not left its frame yet: carry on from its target.
+    const carry = dir > 0 && last !== null && Math.abs(now - last.target) < 0.002
+      && (shown === null || (last.from !== null && Math.abs(shown - last.from) < 1e-4))
     // Just before the shown frame is the previous frame at any frame rate.
-    const target = dir > 0 ? (shown ?? now) + step + 0.001 : shown !== null ? shown - 0.001 : now - step
+    const target = dir > 0
+      ? (carry ? last.target + step : (shown ?? now) + step + 0.001)
+      : shown !== null ? shown - 0.001 : now - step
     frameTimeRef.current = null
     seekExact(target)
+    forwardStepRef.current = dir > 0 ? { from: carry ? last.from : shown, target: el.currentTime } : null
   }, [mediaRef, seekExact])
 
   const toggleMute = useCallback(() => {
@@ -784,7 +817,7 @@ function ScreeningVideoPlayer({
   }, [duration])
 
   // A note past the end belongs to no point of this file: do not pin it there.
-  const shownMarkers = duration > 0 ? markers.filter((m) => Number(m.time_s) <= duration + 0.05) : []
+  const shownMarkers = duration > 0 ? markers.filter((m) => !isPastEnd(Number(m.time_s), duration)) : []
 
   const onProgressPointerDown = (ev) => {
     if (!duration) return
@@ -989,9 +1022,9 @@ function ScreeningVideoPlayer({
               const request = seekRequestRef?.current
               if (request?.key === mediaKey) {
                 seekRequestRef.current = null
-                if (request.time > el.duration) onSeekRejected?.()
+                if (isPastEnd(request.time, el.duration)) onSeekRejected?.()
                 else {
-                  el.currentTime = request.time
+                  el.currentTime = clampToEnd(request.time, el.duration)
                   el.play?.().catch?.(() => {})
                 }
               }
@@ -1556,8 +1589,8 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     setFormError('')
     const el = mediaRef.current
     if (target.id === activeRev?.id && el && el.readyState >= 1) {
-      if (time > el.duration) return rejectSeek()
-      el.currentTime = time
+      if (isPastEnd(time, el.duration)) return rejectSeek()
+      el.currentTime = clampToEnd(time, el.duration)
       el.play?.().catch?.(() => {})
       return
     }
@@ -1720,8 +1753,9 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                               const request = seekRequestRef.current
                               if (request?.key !== mediaKey) return
                               seekRequestRef.current = null
-                              if (request.time > ev.currentTarget.duration) return rejectSeek()
-                              ev.currentTarget.currentTime = request.time
+                              const { duration } = ev.currentTarget
+                              if (isPastEnd(request.time, duration)) return rejectSeek()
+                              ev.currentTarget.currentTime = clampToEnd(request.time, duration)
                               ev.currentTarget.play?.().catch?.(() => {})
                             },
                           }, `${activeRev.id}:${activeRev.version}:${useHttpFallback ? 'http' : 'media'}`),
