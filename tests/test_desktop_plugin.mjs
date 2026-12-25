@@ -9,6 +9,8 @@ import vm from 'node:vm'
 // targeted lane command can run them alone. Importing them here also makes the
 // existing CI dashboard step execute the whole surface test set.
 import './test_assembly_ui.mjs'
+// Mounted React behavior tests for the Desktop player (needs `npm ci`).
+import './test_desktop_player.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..')
@@ -78,10 +80,7 @@ test('dashboard/dist/index.js registers screening-room on window.__HERMES_PLUGIN
   assert.equal(typeof registered.get('screening-room'), 'function')
 })
 
-test('desktop/plugin.js ScreeningVideoPlayer resets playing on revision change, syncs onSeeked, and handles fallback errors', () => {
-  assert.ok(/setPlaying\(false\)/.test(DESKTOP_SRC), 'Expected setPlaying(false) on revision reset')
-  assert.ok(/onSeeked\s*:/.test(DESKTOP_SRC), 'Expected onSeeked handler on <video>')
-  assert.ok(/setMediaError\(true\)/.test(DESKTOP_SRC), 'Expected fallback mediaError state')
+test('desktop/plugin.js guards latest_modified before relativeTime', () => {
   assert.equal(/relativeTime\([^)]*latest_modified\s*\*/.test(DESKTOP_SRC), false, 'Guard latest_modified before relativeTime via formatRelative')
 })
 

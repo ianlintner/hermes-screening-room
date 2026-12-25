@@ -155,13 +155,14 @@ function fmtSeconds(s) {
   return tenths ? `${base}.${tenths}` : base
 }
 
+const MAX_DATE_MS = 8.64e15
+
 function toEpochMs(value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  if (typeof value === 'string' && value.trim()) {
-    const parsed = Date.parse(value)
-    return Number.isFinite(parsed) ? parsed : null
-  }
-  return null
+  let ms = null
+  if (typeof value === 'number') ms = value
+  else if (typeof value === 'string' && value.trim()) ms = Date.parse(value)
+  // Intl.DateTimeFormat throws RangeError outside the ECMAScript Date range.
+  return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? ms : null
 }
 
 function formatUpdatedAt(seconds) {
@@ -458,7 +459,9 @@ function NewEpisodeDialog({ open, onOpenChange, projects, defaultProject, onCrea
 }
 
 const PLAYER_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]
-const FRAME_STEP_SECONDS = 1 / 30
+// Browsers do not expose a source frame rate. The player measures the frame
+// duration with requestVideoFrameCallback and uses this only until it has.
+const FALLBACK_FRAME_SECONDS = 1 / 30
 
 function PlayerIcon({ path, size = 18, viewBox = '0 0 24 24', fill = 'currentColor', stroke = 'none', strokeWidth = 0 }) {
   return jsx('svg', {
@@ -511,18 +514,27 @@ function ScreeningVideoPlayer({
   markers = [],
   onStampTime,
   useHttpFallback,
+  onRetry,
+  seekRequestRef,
+  onSeekRejected,
 }) {
   const containerRef = useRef(null)
   const progressRef = useRef(null)
   const hideTimerRef = useRef(null)
   const pulseTimerRef = useRef(null)
   const pendingResumeRef = useRef(null)
+  const speedButtonRef = useRef(null)
+  const draggingRef = useRef(false)
+  const speedOpenRef = useRef(false)
+  const frameTimeRef = useRef(null)
+  const frameDurationRef = useRef(null)
+  const mediaKey = `${rev.id}:${rev.version}`
 
   const [playing, setPlaying] = useState(false)
   const [waiting, setWaiting] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
-  const [bufferedEnd, setBufferedEnd] = useState(0)
+  const [buffered, setBuffered] = useState([])
   const [volume, setVolume] = useState(1)
   const [muted, setMuted] = useState(false)
   const [loop, setLoop] = useState(false)
@@ -539,6 +551,10 @@ function ScreeningVideoPlayer({
   const [volHover, setVolHover] = useState(false)
   const [mediaError, setMediaError] = useState(false)
   const [reloadTick, setReloadTick] = useState(0)
+  const [frameMeasured, setFrameMeasured] = useState(false)
+  const [controlFocused, setControlFocused] = useState(false)
+  const [volFocus, setVolFocus] = useState(false)
+  speedOpenRef.current = speedOpen
 
   const pipSupported = typeof document !== 'undefined' && Boolean(document.pictureInPictureEnabled)
 
@@ -554,11 +570,11 @@ function ScreeningVideoPlayer({
     setControlsVisible(true)
     hideTimerRef.current = setTimeout(() => {
       const el = mediaRef.current
-      if (el && !el.paused && !dragging && !speedOpen) {
+      if (el && !el.paused && !draggingRef.current && !speedOpenRef.current) {
         setControlsVisible(false)
       }
     }, 2400)
-  }, [clearHideTimer, dragging, mediaRef, speedOpen])
+  }, [clearHideTimer, mediaRef])
 
   useEffect(() => () => {
     clearHideTimer()
@@ -573,23 +589,63 @@ function ScreeningVideoPlayer({
     return () => document.removeEventListener('fullscreenchange', onFsChange)
   }, [])
 
+  // Per-revision state: nothing below may carry over to other media.
+  useEffect(() => {
+    pendingResumeRef.current = null
+    frameDurationRef.current = null
+    setFrameMeasured(false)
+    setReloadTick(0)
+    setSpeedOpen(false)
+  }, [mediaKey])
+
+  // Per-<video> state: a new element (revision, transport or Retry) starts clean.
   useEffect(() => {
     clearHideTimer()
+    draggingRef.current = false
+    frameTimeRef.current = null
+    setDragging(false)
     setPlaying(false)
     setCurrentTime(0)
     setDuration(0)
-    setBufferedEnd(0)
+    setBuffered([])
     setResolution(null)
     setWaiting(false)
     setMediaError(false)
-    setReloadTick(0)
+    setHoverTime(null)
+    setHoverMarker(null)
     setControlsVisible(true)
-    setSpeedOpen(false)
-  }, [rev?.id, rev?.version, clearHideTimer])
+  }, [mediaKey, useHttpFallback, reloadTick, clearHideTimer])
 
   useEffect(() => {
-    setMediaError(false)
-  }, [useHttpFallback])
+    const el = mediaRef.current
+    if (!el?.requestVideoFrameCallback) return undefined
+    let previous = null
+    let handle = null
+    const forget = () => {
+      previous = null
+    }
+    const onFrame = (_now, meta) => {
+      if (previous && !el.paused && !el.seeking) {
+        const frames = meta.presentedFrames - previous.presentedFrames
+        const step = (meta.mediaTime - previous.mediaTime) / frames
+        const best = frameDurationRef.current
+        // Keep the shortest plausible frame so a step never skips one.
+        if (frames > 0 && step >= 1 / 240 && step <= 0.5 && (best === null || step < best)) {
+          frameDurationRef.current = step
+          setFrameMeasured(true)
+        }
+      }
+      previous = meta
+      frameTimeRef.current = meta.mediaTime
+      handle = el.requestVideoFrameCallback(onFrame)
+    }
+    el.addEventListener('seeking', forget)
+    handle = el.requestVideoFrameCallback(onFrame)
+    return () => {
+      el.removeEventListener('seeking', forget)
+      el.cancelVideoFrameCallback?.(handle)
+    }
+  }, [mediaKey, useHttpFallback, reloadTick, mediaRef])
 
   useEffect(() => {
     if (mediaRef.current) mediaRef.current.playbackRate = playbackRate
@@ -601,10 +657,13 @@ function ScreeningVideoPlayer({
     pulseTimerRef.current = setTimeout(() => setPulseIcon(null), 480)
   }, [])
 
+  const focusPlayer = useCallback(() => {
+    containerRef.current?.focus?.({ preventScroll: true })
+  }, [])
+
   const togglePlay = useCallback(() => {
     const el = mediaRef.current
     if (!el) return
-    containerRef.current?.focus?.({ preventScroll: true })
     setSpeedOpen(false)
     if (el.paused || el.ended) {
       el.play?.().catch?.(() => {})
@@ -642,8 +701,16 @@ function ScreeningVideoPlayer({
     const el = mediaRef.current
     if (!el) return
     if (!el.paused) el.pause?.()
-    seekBy(dir * FRAME_STEP_SECONDS)
-  }, [mediaRef, seekBy])
+    const step = frameDurationRef.current ?? FALLBACK_FRAME_SECONDS
+    const now = el.currentTime || 0
+    const t = frameTimeRef.current
+    // Start time of the frame on screen, unless it predates the last seek.
+    const shown = t !== null && t <= now + 0.002 && now - t < 1 ? t : null
+    // Just before the shown frame is the previous frame at any frame rate.
+    const target = dir > 0 ? (shown ?? now) + step + 0.001 : shown !== null ? shown - 0.001 : now - step
+    frameTimeRef.current = null
+    seekExact(target)
+  }, [mediaRef, seekExact])
 
   const toggleMute = useCallback(() => {
     const el = mediaRef.current
@@ -696,23 +763,16 @@ function ScreeningVideoPlayer({
 
   const updateBuffered = useCallback(() => {
     const el = mediaRef.current
-    if (!el || !el.buffered || el.buffered.length === 0) return
+    if (!el || !el.buffered) return
+    const ranges = []
     try {
-      const ct = el.currentTime || 0
-      let end = el.buffered.end(0)
       for (let i = 0; i < el.buffered.length; i += 1) {
-        const s = el.buffered.start(i)
-        const e = el.buffered.end(i)
-        if (ct >= s && ct <= e) {
-          end = e
-          break
-        }
-        if (e > end) end = e
+        ranges.push([el.buffered.start(i), el.buffered.end(i)])
       }
-      setBufferedEnd(end)
     } catch {
-      // ignore empty buffer range
+      // ranges changed while reading; keep what was read
     }
+    setBuffered(ranges)
   }, [mediaRef])
 
   const pointerToTime = useCallback((clientX) => {
@@ -723,11 +783,15 @@ function ScreeningVideoPlayer({
     return { time: pct * duration, pct }
   }, [duration])
 
+  // A note past the end belongs to no point of this file: do not pin it there.
+  const shownMarkers = duration > 0 ? markers.filter((m) => Number(m.time_s) <= duration + 0.05) : []
+
   const onProgressPointerDown = (ev) => {
     if (!duration) return
     ev.preventDefault()
     ev.stopPropagation()
     containerRef.current?.focus?.({ preventScroll: true })
+    draggingRef.current = true
     setDragging(true)
     const { time } = pointerToTime(ev.clientX)
     seekExact(time)
@@ -739,17 +803,22 @@ function ScreeningVideoPlayer({
     const { time, pct } = pointerToTime(ev.clientX)
     setHoverTime(time)
     setHoverPct(pct)
-    const hit = markers.find((m) => Math.abs((m.time_s / duration) - pct) < 0.015) || null
+    const hit = shownMarkers.find((m) => Math.abs((m.time_s / duration) - pct) < 0.015) || null
     setHoverMarker(hit)
     if (dragging) seekExact(time)
   }
 
+  const endDrag = () => {
+    if (!draggingRef.current) return
+    draggingRef.current = false
+    setDragging(false)
+    scheduleHide()
+  }
+
   const onProgressPointerUp = (ev) => {
-    if (dragging) {
-      setDragging(false)
-      ev.currentTarget.releasePointerCapture?.(ev.pointerId)
-      scheduleHide()
-    }
+    if (!draggingRef.current) return
+    endDrag()
+    ev.currentTarget.releasePointerCapture?.(ev.pointerId)
   }
 
   const handleKeyDown = (ev) => {
@@ -762,7 +831,22 @@ function ScreeningVideoPlayer({
       ev.preventDefault()
       ev.stopPropagation()
       setSpeedOpen(false)
+      speedButtonRef.current?.focus?.()
       return
+    }
+    // Space/Enter on a focused control activates that control, not the player.
+    if ((k === ' ' || k === 'Enter') && ev.target?.closest?.('button, a, [role="button"]')) {
+      ev.stopPropagation()
+      return
+    }
+    if (ev.target?.getAttribute?.('role') === 'slider') {
+      const jump = { Home: -Infinity, End: Infinity, ArrowDown: -5, ArrowUp: 5 }[k]
+      if (jump !== undefined) {
+        ev.preventDefault()
+        ev.stopPropagation()
+        seekBy(jump)
+        return
+      }
     }
     if (k === ' ' || k === 'k' || k === 'K') {
       ev.preventDefault()
@@ -828,9 +912,21 @@ function ScreeningVideoPlayer({
   }
 
   const playedPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0
-  const bufferedPct = duration > 0 ? Math.min(100, (bufferedEnd / duration) * 100) : 0
   const volIcon = muted || volume === 0 ? PLAYER_ICONS.volumeMute : volume < 0.5 ? PLAYER_ICONS.volumeLow : PLAYER_ICONS.volumeHigh
-  const showChrome = controlsVisible || !playing || dragging || speedOpen
+  const showChrome = controlsVisible || !playing || dragging || speedOpen || controlFocused
+  const showVolume = volHover || volFocus
+
+  const onPlayerFocus = (ev) => {
+    let keyboard = ev.target !== containerRef.current
+    if (keyboard) {
+      try {
+        keyboard = ev.target.matches(':focus-visible')
+      } catch {
+        // selector unsupported: keep the controls visible
+      }
+    }
+    setControlFocused(keyboard)
+  }
 
   return jsxs('div', {
     className: 'overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-black',
@@ -840,6 +936,10 @@ function ScreeningVideoPlayer({
         tabIndex: 0,
         'data-sr-player': 'true',
         onKeyDown: handleKeyDown,
+        onFocus: onPlayerFocus,
+        onBlur: (ev) => {
+          if (!ev.currentTarget.contains(ev.relatedTarget)) setControlFocused(false)
+        },
         onMouseMove: scheduleHide,
         onMouseLeave: () => {
           setVolHover(false)
@@ -856,7 +956,6 @@ function ScreeningVideoPlayer({
         ),
         children: [
           jsx('video', {
-            key: `${rev.id}:${rev.version}:${useHttpFallback ? 'http' : 'media'}:${reloadTick}`,
             ref: mediaRef,
             src,
             playsInline: true,
@@ -866,7 +965,10 @@ function ScreeningVideoPlayer({
               'w-full bg-black object-contain',
               isFullscreen ? 'h-full' : theater ? 'max-h-[82vh]' : 'max-h-[64vh]'
             ),
-            onClick: togglePlay,
+            onClick: () => {
+              focusPlayer()
+              togglePlay()
+            },
             onDoubleClick: (ev) => {
               ev.preventDefault()
               toggleFullscreen()
@@ -881,9 +983,17 @@ function ScreeningVideoPlayer({
               if (el.videoWidth && el.videoHeight) {
                 setResolution(`${el.videoWidth}×${el.videoHeight}`)
               }
-              if (pendingResumeRef.current !== null && Number.isFinite(pendingResumeRef.current)) {
-                el.currentTime = pendingResumeRef.current
-                pendingResumeRef.current = null
+              const resume = pendingResumeRef.current
+              pendingResumeRef.current = null
+              if (resume?.key === mediaKey) el.currentTime = resume.time
+              const request = seekRequestRef?.current
+              if (request?.key === mediaKey) {
+                seekRequestRef.current = null
+                if (request.time > el.duration) onSeekRejected?.()
+                else {
+                  el.currentTime = request.time
+                  el.play?.().catch?.(() => {})
+                }
               }
               updateBuffered()
             },
@@ -897,6 +1007,7 @@ function ScreeningVideoPlayer({
               if (Number.isFinite(ev.currentTarget.duration)) setDuration(ev.currentTarget.duration)
             },
             onProgress: updateBuffered,
+            onEmptied: () => setBuffered([]),
             onPlay: () => {
               setPlaying(true)
               setWaiting(false)
@@ -919,9 +1030,11 @@ function ScreeningVideoPlayer({
             },
             onError: () => {
               if (!useHttpFallback) {
-                pendingResumeRef.current = mediaRef.current?.currentTime || null
+                const time = mediaRef.current?.currentTime
+                if (time > 0) pendingResumeRef.current = { key: mediaKey, time }
                 onFallbackError?.()
               } else {
+                pendingResumeRef.current = null
                 setWaiting(false)
                 setPlaying(false)
                 setMediaError(true)
@@ -929,7 +1042,7 @@ function ScreeningVideoPlayer({
                 setControlsVisible(true)
               }
             },
-          }),
+          }, `${rev.id}:${rev.version}:${useHttpFallback ? 'http' : 'media'}:${reloadTick}`),
 
           // Buffering spinner
           waiting
@@ -951,8 +1064,10 @@ function ScreeningVideoPlayer({
                     type: 'button',
                     onClick: (ev) => {
                       ev.stopPropagation()
-                      setMediaError(false)
+                      pendingResumeRef.current = null
+                      focusPlayer()
                       setReloadTick((n) => n + 1)
+                      onRetry?.()
                     },
                     className: 'rounded bg-white/15 px-3 py-1 text-xs font-medium text-white hover:bg-white/25',
                     children: 'Retry',
@@ -976,7 +1091,10 @@ function ScreeningVideoPlayer({
             : !playing && !waiting && !mediaError
               ? jsx('button', {
                   type: 'button',
-                  onClick: togglePlay,
+                  onClick: () => {
+                    focusPlayer()
+                    togglePlay()
+                  },
                   'aria-label': 'Play',
                   className: 'absolute flex h-16 w-16 items-center justify-center rounded-full bg-black/60 text-white shadow-lg ring-1 ring-white/20 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#ff0033]',
                   children: jsx(PlayerIcon, { path: PLAYER_ICONS.play, size: 30 }),
@@ -998,6 +1116,7 @@ function ScreeningVideoPlayer({
                 onPointerMove: onProgressPointerMove,
                 onPointerUp: onProgressPointerUp,
                 onPointerCancel: onProgressPointerUp,
+                onLostPointerCapture: endDrag,
                 onPointerLeave: () => {
                   if (!dragging) {
                     setHoverTime(null)
@@ -1006,6 +1125,18 @@ function ScreeningVideoPlayer({
                 },
                 className: 'group/bar relative flex h-5 cursor-pointer items-center touch-none',
                 children: [
+                  // Keyboard/AT slider; a sibling of the markers so they stay reachable.
+                  jsx('div', {
+                    role: 'slider',
+                    tabIndex: 0,
+                    'aria-label': 'Seek',
+                    'aria-valuemin': 0,
+                    'aria-valuemax': Math.round(duration),
+                    'aria-valuenow': Math.round(currentTime),
+                    'aria-valuetext': `${fmtPlayerTime(currentTime)} of ${fmtPlayerTime(duration)}`,
+                    className: 'absolute inset-0 rounded focus-visible:ring-2 focus-visible:ring-white',
+                  }),
+
                   // Hover timestamp / marker preview bubble
                   hoverTime !== null && duration > 0
                     ? jsxs('div', {
@@ -1025,10 +1156,20 @@ function ScreeningVideoPlayer({
                     className: 'relative h-1 w-full rounded-full bg-white/25 transition-all group-hover/bar:h-1.5',
                     children: [
                       // Buffered
-                      jsx('div', {
-                        style: { width: `${bufferedPct}%` },
-                        className: 'absolute inset-y-0 left-0 rounded-full bg-white/40',
-                      }),
+                      ...(duration > 0 ? buffered : []).map(([start, end]) =>
+                        jsx(
+                          'div',
+                          {
+                            'data-sr-buffered': true,
+                            style: {
+                              left: `${Math.min(100, (start / duration) * 100)}%`,
+                              width: `${Math.max(0, Math.min(100, (end / duration) * 100) - (start / duration) * 100)}%`,
+                            },
+                            className: 'absolute inset-y-0 rounded-full bg-white/40',
+                          },
+                          `b-${start}`
+                        )
+                      ),
                       // Played
                       jsx('div', {
                         style: { width: `${playedPct}%` },
@@ -1036,13 +1177,14 @@ function ScreeningVideoPlayer({
                       }),
                       // Review note markers along the timeline
                       duration > 0
-                        ? markers.map((m) => {
+                        ? shownMarkers.map((m) => {
                             const pct = Math.min(100, Math.max(0, (Number(m.time_s) / duration) * 100))
                             return jsx(
                               'button',
                               {
                                 type: 'button',
                                 title: `${fmtPlayerTime(Number(m.time_s))} — ${m.note || m.decision}`,
+                                'aria-label': `Review note at ${fmtPlayerTime(Number(m.time_s))}: ${m.note || m.decision}`,
                                 onPointerDown: (ev) => ev.stopPropagation(),
                                 onClick: (ev) => {
                                   ev.stopPropagation()
@@ -1083,6 +1225,7 @@ function ScreeningVideoPlayer({
                         type: 'button',
                         onClick: togglePlay,
                         title: playing ? 'Pause (K / Space)' : 'Play (K / Space)',
+                        'aria-label': playing ? 'Pause' : 'Play',
                         className: 'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                         children: jsx(PlayerIcon, {
                           path: playing ? PLAYER_ICONS.pause : PLAYER_ICONS.play,
@@ -1092,14 +1235,16 @@ function ScreeningVideoPlayer({
                       jsx('button', {
                         type: 'button',
                         onClick: () => stepFrame(-1),
-                        title: 'Previous frame (,)',
+                        title: frameMeasured ? 'Previous frame (,)' : 'Step back ≈1/30 s (,) · play briefly to measure frames',
+                        'aria-label': 'Step back',
                         className: 'hidden h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100 sm:flex',
                         children: jsx(PlayerIcon, { path: PLAYER_ICONS.stepBack, size: 15 }),
                       }),
                       jsx('button', {
                         type: 'button',
                         onClick: () => stepFrame(1),
-                        title: 'Next frame (.)',
+                        title: frameMeasured ? 'Next frame (.)' : 'Step forward ≈1/30 s (.) · play briefly to measure frames',
+                        'aria-label': 'Step forward',
                         className: 'hidden h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100 sm:flex',
                         children: jsx(PlayerIcon, { path: PLAYER_ICONS.stepForward, size: 15 }),
                       }),
@@ -1108,19 +1253,24 @@ function ScreeningVideoPlayer({
                       jsxs('div', {
                         onMouseEnter: () => setVolHover(true),
                         onMouseLeave: () => setVolHover(false),
+                        onFocus: () => setVolFocus(true),
+                        onBlur: (ev) => {
+                          if (!ev.currentTarget.contains(ev.relatedTarget)) setVolFocus(false)
+                        },
                         className: 'flex items-center',
                         children: [
                           jsx('button', {
                             type: 'button',
                             onClick: toggleMute,
                             title: muted ? 'Unmute (M)' : 'Mute (M)',
+                            'aria-label': muted ? 'Unmute' : 'Mute',
                             className: 'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                             children: jsx(PlayerIcon, { path: volIcon, size: 18 }),
                           }),
                           jsx('div', {
                             className: cn(
                               'flex items-center overflow-hidden transition-all duration-150',
-                              volHover ? 'ml-1 w-16 opacity-100' : 'w-0 opacity-0'
+                              showVolume ? 'ml-1 w-16 opacity-100' : 'w-0 opacity-0'
                             ),
                             children: jsx('input', {
                               type: 'range',
@@ -1157,6 +1307,7 @@ function ScreeningVideoPlayer({
                             type: 'button',
                             onClick: onStampTime,
                             title: 'Stamp current time for feedback (S)',
+                            'aria-label': 'Stamp current time',
                             className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-amber-300',
                             children: jsx(PlayerIcon, { path: PLAYER_ICONS.stamp, size: 16 }),
                           })
@@ -1165,6 +1316,8 @@ function ScreeningVideoPlayer({
                         type: 'button',
                         onClick: () => setLoop((v) => !v),
                         title: loop ? 'Loop: on' : 'Loop: off',
+                        'aria-label': 'Loop',
+                        'aria-pressed': loop,
                         className: cn(
                           'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                           loop ? 'text-[#ff4d6d]' : 'text-white/80'
@@ -1178,8 +1331,11 @@ function ScreeningVideoPlayer({
                         children: [
                           jsx('button', {
                             type: 'button',
+                            ref: speedButtonRef,
                             onClick: () => setSpeedOpen((v) => !v),
                             title: 'Playback speed (< / >)',
+                            'aria-label': 'Playback speed',
+                            'aria-expanded': speedOpen,
                             className: 'flex h-8 min-w-[2.5rem] items-center justify-center rounded px-1.5 text-[0.72rem] font-semibold tabular-nums hover:bg-white/15',
                             children: `${playbackRate}x`,
                           }),
@@ -1194,6 +1350,7 @@ function ScreeningVideoPlayer({
                                       onClick: () => {
                                         onRateChange(r)
                                         setSpeedOpen(false)
+                                        speedButtonRef.current?.focus?.()
                                       },
                                       className: cn(
                                         'rounded px-3 py-1 text-left text-xs tabular-nums hover:bg-white/15',
@@ -1214,6 +1371,7 @@ function ScreeningVideoPlayer({
                             type: 'button',
                             onClick: togglePip,
                             title: 'Picture-in-picture',
+                            'aria-label': 'Picture-in-picture',
                             className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
                             children: jsx(PlayerIcon, { path: PLAYER_ICONS.pip, size: 18 }),
                           })
@@ -1222,6 +1380,8 @@ function ScreeningVideoPlayer({
                         type: 'button',
                         onClick: () => setTheater((v) => !v),
                         title: theater ? 'Default view (T)' : 'Theater mode (T)',
+                        'aria-label': 'Theater mode',
+                        'aria-pressed': theater,
                         className: cn(
                           'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                           theater ? 'text-[#ff4d6d]' : 'text-white/85 hover:text-white'
@@ -1232,6 +1392,7 @@ function ScreeningVideoPlayer({
                         type: 'button',
                         onClick: toggleFullscreen,
                         title: isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)',
+                        'aria-label': isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
                         className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
                         children: jsx(PlayerIcon, {
                           path: isFullscreen ? PLAYER_ICONS.fullscreenExit : PLAYER_ICONS.fullscreen,
@@ -1285,7 +1446,11 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     return revisions[0] || null
   }, [revisions, selectedVideoId])
 
-  const [useHttpFallback, setUseHttpFallback] = useState(false)
+  // The fallback is keyed to one file, so a new revision never starts on it.
+  const mediaKey = activeRev ? `${activeRev.id}:${activeRev.version}` : ''
+  const [fallbackKey, setFallbackKey] = useState(null)
+  const useHttpFallback = fallbackKey !== null && fallbackKey === mediaKey
+  const seekRequestRef = useRef(null)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
   const [note, setNote] = useState('')
@@ -1294,10 +1459,11 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   const mediaRef = useRef(null)
 
   useEffect(() => {
-    setUseHttpFallback(false)
+    setFallbackKey(null)
     setStampedTime(null)
     setFormError('')
-  }, [activeRev?.id, activeRev?.version])
+    if (seekRequestRef.current?.key !== mediaKey) seekRequestRef.current = null
+  }, [mediaKey])
 
   const siblings = episode ? episode.assets || [] : allAssets || []
   const currentIdx = siblings.findIndex((a) => a.asset_id === asset.asset_id)
@@ -1378,12 +1544,26 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     }
   }
 
-  const seekTo = (timeS) => {
+  const rejectSeek = () => setFormError('That timestamp is past the end of this file.')
+
+  // The revision a review was written against, or null if that file was replaced.
+  const reviewedRevision = (row) => revisions.find((r) => r.id === row.video_id && r.version === row.version) || null
+
+  const seekToReview = (row) => {
+    const target = reviewedRevision(row)
+    const time = Math.max(0, Number(row.time_s))
+    if (!target || !Number.isFinite(time)) return
+    setFormError('')
     const el = mediaRef.current
-    if (el && Number.isFinite(Number(timeS))) {
-      el.currentTime = Math.max(0, Number(timeS))
+    if (target.id === activeRev?.id && el && el.readyState >= 1) {
+      if (time > el.duration) return rejectSeek()
+      el.currentTime = time
       el.play?.().catch?.(() => {})
+      return
     }
+    // Apply once the right file has loaded, never to the outgoing element.
+    seekRequestRef.current = { key: `${target.id}:${target.version}`, time }
+    $selectedVideoId.set(target.id)
   }
 
   const applyRate = (rate) => {
@@ -1465,7 +1645,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                   })
                 : null,
               activeRev?.file_path
-                ? jsx(Button, {
+                ? jsxs(Button, {
                     variant: 'secondary',
                     size: 'sm',
                     onClick: () => _ctx?.os?.revealPath(activeRev.file_path),
@@ -1473,7 +1653,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                   })
                 : null,
               activeRev?.file_path && _downloadFile
-                ? jsx(Button, {
+                ? jsxs(Button, {
                     variant: 'outline',
                     size: 'sm',
                     onClick: () => _downloadFile(activeRev.file_path, activeRev.filename),
@@ -1501,11 +1681,18 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                       mediaRef,
                       playbackRate,
                       onRateChange: applyRate,
-                      onFallbackError: () => {
-                        if (!useHttpFallback) setUseHttpFallback(true)
-                      },
+                      onFallbackError: () => setFallbackKey(mediaKey),
+                      onRetry: () => setFallbackKey(null),
+                      seekRequestRef,
+                      onSeekRejected: rejectSeek,
                       markers: reviewRows.filter(
-                        (r) => r.video_id === activeRev.id && r.time_s !== null && r.time_s !== undefined && Number.isFinite(Number(r.time_s))
+                        (r) =>
+                          r.video_id === activeRev.id &&
+                          r.version === activeRev.version &&
+                          r.time_s !== null &&
+                          r.time_s !== undefined &&
+                          Number.isFinite(Number(r.time_s)) &&
+                          Number(r.time_s) >= 0
                       ),
                       onStampTime: stampCurrentTime,
                       useHttpFallback,
@@ -1523,16 +1710,21 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                             ],
                           }),
                           jsx('audio', {
-                            key: `${activeRev.id}:${activeRev.version}:${useHttpFallback ? 'http' : 'media'}`,
                             ref: mediaRef,
                             src: mediaUrl,
                             controls: true,
                             preload: 'metadata',
                             className: 'w-full',
-                            onError: () => {
-                              if (!useHttpFallback) setUseHttpFallback(true)
+                            onError: () => setFallbackKey(mediaKey),
+                            onLoadedMetadata: (ev) => {
+                              const request = seekRequestRef.current
+                              if (request?.key !== mediaKey) return
+                              seekRequestRef.current = null
+                              if (request.time > ev.currentTarget.duration) return rejectSeek()
+                              ev.currentTarget.currentTime = request.time
+                              ev.currentTarget.play?.().catch?.(() => {})
                             },
-                          }),
+                          }, `${activeRev.id}:${activeRev.version}:${useHttpFallback ? 'http' : 'media'}`),
                         ],
                       })
                     : activeRev?.media_type === 'image'
@@ -1553,7 +1745,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                         activeRev
                           ? jsx('span', {
                               className: 'text-[0.6875rem] tabular-nums text-(--ui-text-tertiary)',
-                              children: `Updated ${formatUpdatedAt(activeRev.modified)}`,
+                              children: formatUpdatedAt(activeRev.modified) ? `Updated ${formatUpdatedAt(activeRev.modified)}` : '',
                             })
                           : null,
                       ],
@@ -1720,13 +1912,10 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                                                 variant: 'chip',
                                                 size: 'xs',
                                                 type: 'button',
-                                                onClick: () => {
-                                                  if (activeRev?.id !== row.video_id) {
-                                                    $selectedVideoId.set(row.video_id)
-                                                  }
-                                                  seekTo(row.time_s)
-                                                },
-                                                children: `@ ${fmtSeconds(row.time_s)}`,
+                                                disabled: !reviewedRevision(row),
+                                                title: reviewedRevision(row) ? 'Jump to this time' : 'Written for a file that has since been replaced',
+                                                onClick: () => seekToReview(row),
+                                                children: `@ ${fmtSeconds(row.time_s)}${reviewedRevision(row) ? '' : ' · replaced file'}`,
                                               })
                                             : null,
                                         ],
@@ -2150,7 +2339,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                                   ` · ${fmtBytes(asset.latest_size)}`,
                                 ],
                               }),
-                              jsx('span', { children: asset.latest_modified ? formatRelative(asset.latest_modified * 1000) : '' }),
+                              jsx('span', { children: asset.latest_modified != null ? formatRelative(asset.latest_modified * 1000) : '' }),
                             ],
                           }),
                         ],
@@ -2524,7 +2713,7 @@ function ScreeningRoomPage() {
                                             jsx('span', {
                                               children: `${ep.asset_count} asset${ep.asset_count === 1 ? '' : 's'} · ${ep.revision_count} rev${ep.revision_count === 1 ? '' : 's'}`,
                                             }),
-                                            ep.latest_modified
+                                            ep.asset_count
                                               ? jsx('span', { children: formatRelative(ep.latest_modified * 1000) })
                                               : jsx('span', { children: 'Empty' }),
                                           ],
@@ -2580,7 +2769,7 @@ function ScreeningRoomPage() {
                               className: 'flex items-center justify-between text-[0.6875rem] tabular-nums text-(--ui-text-tertiary)',
                               children: [
                                 jsx('span', { children: `${asset.latest_revision} · ${fmtBytes(asset.latest_size)}` }),
-                                jsx('span', { children: asset.latest_modified ? formatRelative(asset.latest_modified * 1000) : '' }),
+                                jsx('span', { children: asset.latest_modified != null ? formatRelative(asset.latest_modified * 1000) : '' }),
                               ],
                             }),
                           ],

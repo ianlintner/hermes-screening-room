@@ -24,6 +24,7 @@ jobs:
         run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Check JS syntax & Desktop/Dashboard surface tests
         run: |
+          npm ci
           node --check desktop/plugin.js
           node --check dashboard/dist/index.js
           node --test tests/test_desktop_plugin.mjs
