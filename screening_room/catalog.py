@@ -250,7 +250,8 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
                 "note": ameta["note"],
                 "pinned": pinned,
                 "size": s.st_size,
-                "modified": int(s.st_mtime),
+                "modified_ns": s.st_mtime_ns,
+                "modified": s.st_mtime,
                 "version": f"{s.st_mtime_ns:x}-{s.st_size:x}",
                 "asset_id": ameta["asset_id"],
                 "asset_title": ameta["asset_title"],
@@ -406,7 +407,7 @@ def build_hierarchy(
     if cat is None:
         cat = scan_catalog(cfg)
     latest_asset_map = reviews.latest_asset_decisions(cfg.reviews_db)
-    feedback_times = reviews.open_feedback_times(cfg.reviews_db)
+    asset_reviews = reviews.latest_asset_reviews(cfg.reviews_db)
     latest_ep_map = reviews.latest_episode_decisions(cfg.reviews_db)
     all_ep_reviews = reviews.list_episode_reviews(cfg.reviews_db, limit=1000)
 
@@ -482,7 +483,7 @@ def build_hierarchy(
                 a,
                 release=release,
                 gate=gate_latest,
-                feedback_utc=feedback_times.get((a["latest_id"], a["latest_version"])),
+                feedback=asset_reviews.get((a["latest_id"], a["latest_version"])),
             )
         states = Counter(a["review_state"] for a in ep_assets)
         rev_total = sum(a["revision_count"] for a in ep_assets)

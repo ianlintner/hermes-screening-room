@@ -352,21 +352,26 @@ def enrich_episode_packaging(project: dict[str, Any], episode_id: str) -> dict[s
     if not meta_dir_str or not valid_slug(episode_id):
         return {}
     meta_dir = Path(meta_dir_str).expanduser()
-    for candidate in (f"{episode_id}_meta.json", f"{episode_id}_youtube_meta.json"):
-        data = read_safe_json(meta_dir / candidate, meta_dir)
-        if data:
-            out: dict[str, Any] = {}
-            if isinstance(data.get("title"), str) and data["title"].strip():
-                out["title"] = data["title"].strip()
-            if isinstance(data.get("episode_question"), str) and data["episode_question"].strip():
-                out["episode_question"] = data["episode_question"].strip()
-            if isinstance(data.get("primary_keyword"), str) and data["primary_keyword"].strip():
-                out["primary_keyword"] = data["primary_keyword"].strip()
-            if isinstance(data.get("status"), str) and data["status"].strip():
-                out["packaging_status"] = data["status"].strip()
-            out["release"] = closure.release_info(data)
-            return out
-    return {}
+    # The YouTube sidecar is the source of release truth; an editorial meta
+    # file with the same title must never mask it. Read both, preferring the
+    # release fields from the documented YouTube file.
+    editorial = read_safe_json(meta_dir / f"{episode_id}_meta.json", meta_dir)
+    youtube = read_safe_json(meta_dir / f"{episode_id}_youtube_meta.json", meta_dir)
+    data = editorial or youtube
+    if not data:
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(data.get("title"), str) and data["title"].strip():
+        out["title"] = data["title"].strip()
+    if isinstance(data.get("episode_question"), str) and data["episode_question"].strip():
+        out["episode_question"] = data["episode_question"].strip()
+    if isinstance(data.get("primary_keyword"), str) and data["primary_keyword"].strip():
+        out["primary_keyword"] = data["primary_keyword"].strip()
+    status = data.get("status")
+    if isinstance(status, str) and status.strip():
+        out["packaging_status"] = status.strip()
+    out["release"] = closure.release_info(youtube) or closure.release_info(editorial)
+    return out
 
 
 def sync_kanban_events(

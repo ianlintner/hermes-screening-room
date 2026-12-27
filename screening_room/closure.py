@@ -23,7 +23,9 @@ _DATED = re.compile(
 
 
 def _parse(value: Any) -> datetime | None:
-    text = str(value)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
     try:
         if text[:1].isalpha():
             parsed = datetime.strptime(text, "%b %d, %Y")
@@ -34,45 +36,79 @@ def _parse(value: Any) -> datetime | None:
         return None
 
 
+def _video_id(value: Any) -> str:
+    """A usable YouTube id, or empty. Truthy non-strings are not ids."""
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
 def release_info(packaging: dict[str, Any]) -> dict[str, Any] | None:
     """The public release a packaging file records, or None.
 
     ``privacy`` alone is only the plan; the video id shows the upload happened.
-    A video replaced by a newer one was still released. Without a readable date
-    the release covers nothing: guessing one could close work nobody has seen.
+    A video replaced by a newer one was still released, even if the original
+    id is no longer recorded. Without a readable date the release covers
+    nothing: guessing one could close work nobody has seen.
     """
-    video_id = packaging.get("video_id")
-    if not isinstance(video_id, str) or not video_id.strip():
+    if not isinstance(packaging, dict):
         return None
-    if packaging.get("privacy") != "public" and not packaging.get("replaced_by_video_id"):
+    video_id = _video_id(packaging.get("video_id"))
+    replacement = _video_id(packaging.get("replaced_by_video_id"))
+    if not video_id and not replacement:
+        return None
+    if packaging.get("privacy") != "public" and not replacement:
         return None
     nested = packaging.get("publish")
     when = _parse(packaging.get("published_at")) or (
         _parse(nested.get("published_at")) if isinstance(nested, dict) else None
     )
     if when is None:
-        found = _DATED.search(str(packaging.get("status") or ""))
+        status = packaging.get("status")
+        found = _DATED.search(status) if isinstance(status, str) else None
         when = _parse(found.group()) if found else None
-    covers_until = 0
+    covers_until = 0.0
     if when is not None:
         # Most records carry only a date, so a release covers that whole local day.
         next_day = when.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        covers_until = int(next_day.timestamp())
+        covers_until = next_day.timestamp()
     url = packaging.get("url")
+    shown_id = video_id or replacement
     return {
-        "video_id": video_id.strip(),
-        "url": url if isinstance(url, str) and url.startswith("https://") else f"https://youtu.be/{video_id.strip()}",
+        "video_id": shown_id,
+        "url": url if isinstance(url, str) and url.startswith("https://") else f"https://youtu.be/{shown_id}",
         "date": when.date().isoformat() if when else None,
         "covers_until": covers_until,
     }
 
 
+def _feedback_at(
+    decision: Any,
+    note: Any,
+    created_utc: Any,
+) -> tuple[bool, float | None]:
+    """Whether real feedback stands, and when it was given if readable.
+
+    Verdict, note and timestamp are one record: a note made of whitespace asks
+    for nothing. An unreadable time still asks for a review, but cannot be
+    compared against a release or approval cutoff.
+    """
+    if isinstance(decision, str) and decision == "feedback":
+        text = note.strip() if isinstance(note, str) else ""
+        if text:
+            parsed = _parse(created_utc)
+            return True, parsed.timestamp() if parsed else None
+    return False, None
+
+
 def gate_feedback_open(gate: dict[str, Any] | None, release: dict[str, Any] | None) -> bool:
     """Whether the episode's latest verdict still asks for changes."""
-    if not gate or gate["decision"] != "feedback":
+    if not isinstance(gate, dict) or gate.get("decision") != "feedback":
         return False
-    asked = _parse(gate["created_utc"])
-    return not release or asked is None or asked.timestamp() >= release["covers_until"]
+    if not isinstance(gate.get("note"), str) or not gate["note"].strip():
+        return False
+    asked = _parse(gate.get("created_utc"))
+    if asked is None:
+        return True
+    return not release or asked.timestamp() >= release["covers_until"]
 
 
 def review_state(
@@ -80,17 +116,38 @@ def review_state(
     *,
     release: dict[str, Any] | None,
     gate: dict[str, Any] | None,
-    feedback_utc: str | None,
+    feedback: dict[str, Any] | None = None,
+    feedback_utc: str | None = None,
 ) -> str:
-    """approved | feedback | open | published | episode_approved, for the latest revision."""
-    decision = asset["latest_review"]
+    """approved | feedback | open | published | episode_approved, for the latest revision.
+
+    ``feedback_utc`` is accepted for older callers; new callers pass the whole
+    latest review record so the verdict and its timestamp cannot disagree.
+    """
+    decision = asset.get("latest_review")
     if decision == "approved":
         return "approved"
-    asked = _parse(feedback_utc) if feedback_utc else None
-    newest = max(float(asset["latest_modified"] or 0), asked.timestamp() if asked else 0.0)
+    if feedback is None:
+        feedback = {
+            "decision": "feedback" if feedback_utc else None,
+            "note": "legacy feedback" if feedback_utc else "",
+            "created_utc": feedback_utc,
+        }
+    has_feedback, asked = _feedback_at(
+        feedback.get("decision"), feedback.get("note"), feedback.get("created_utc")
+    )
+    newest = max(float(asset.get("latest_modified") or 0), asked or 0.0)
+    # Undated feedback cannot be placed against a cutoff; leave it in the queue.
+    if has_feedback and asked is None:
+        return "feedback"
     if release and newest < release["covers_until"]:
         return "published"
-    approved_at = _parse(gate["created_utc"]) if gate and gate["decision"] == "approved" else None
-    if approved_at and newest <= approved_at.timestamp():
+    approved_at = None
+    if isinstance(gate, dict) and gate.get("decision") == "approved":
+        parsed = _parse(gate.get("created_utc"))
+        approved_at = parsed.timestamp() if parsed else None
+    if approved_at is not None and newest < approved_at:
         return "episode_approved"
-    return decision or "open"
+    if asked is not None:
+        return "feedback"
+    return decision if isinstance(decision, str) and decision else "open"

@@ -5,15 +5,17 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from screening_room import catalog, closure, config, publisher, reviews  # noqa: E402
+from screening_room import catalog, closure, config, kanban_sync, publisher, reviews  # noqa: E402
 
 
 def local(stamp: str) -> float:
@@ -61,6 +63,200 @@ class ReleaseInfoTests(unittest.TestCase):
             {"privacy": "unlisted", "video_id": "old", "replaced_by_video_id": "new", "status": "x"}
         )
         self.assertEqual(info["url"], "https://youtu.be/old")
+
+
+class ReleaseDetectionTests(unittest.TestCase):
+    def test_youtube_sidecar_is_not_masked_by_editorial_meta(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        meta = root / "packaging"
+        meta.mkdir()
+        project = root / "lib/projects/show"
+        assets = project / "episodes/ep01/assets"
+        assets.mkdir(parents=True)
+        (project / "project.json").write_text(
+            json.dumps({"project_id": "show", "title": "Show", "meta_dir": str(meta)})
+        )
+        (meta / "ep01_meta.json").write_text(
+            json.dumps({"title": "Editorial title", "status": "IN PROGRESS", "privacy": "private"})
+        )
+        (meta / "ep01_youtube_meta.json").write_text(
+            json.dumps(
+                {
+                    "privacy": "public",
+                    "video_id": "abc",
+                    "published_at": "2026-01-05T10:00:00Z",
+                }
+            )
+        )
+        cfg = config.load_screening_config(
+            {
+                "library_root": str(root / "lib"),
+                "reviews_db": str(root / "reviews.sqlite3"),
+                "kanban_boards_dir": str(root / "boards"),
+                "scan_legacy_globs": False,
+            }
+        )
+        pkg = kanban_sync.enrich_episode_packaging(
+            {"project_id": "show", "meta_dir": str(meta)}, "ep01"
+        )
+        self.assertEqual(pkg["title"], "Editorial title")
+        self.assertEqual(pkg["release"]["date"], "2026-01-05")
+        path = assets / "cut.mp4"
+        path.write_bytes(b"x")
+        os.utime(path, (local("2026-01-05T09:00:00"),) * 2)
+        snap = catalog.build_hierarchy(cfg)
+        self.assertEqual(snap["assets"][0]["review_state"], "published")
+
+    def test_replacement_only_release_and_malformed_fields(self) -> None:
+        info = closure.release_info(
+            {"privacy": "private", "replaced_by_video_id": "new", "published_at": "2026-01-05"}
+        )
+        self.assertEqual(info["video_id"], "new")
+        self.assertEqual(info["date"], "2026-01-05")
+        self.assertEqual(
+            closure.release_info(
+                {"privacy": "private", "video_id": "old", "replaced_by_video_id": 7}
+            ),
+            None,
+        )
+        self.assertIsNone(
+            closure.release_info(
+                {"privacy": "public", "video_id": "old", "status": {"published": "2026-01-05"}}
+            )["date"]
+        )
+
+
+class CutoffPrecisionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.asset = {"latest_review": None, "latest_modified": 1000.0}
+        self.release = {"covers_until": 1000.0}
+        self.gate = {"decision": "approved", "created_utc": "2026-01-05T10:00:00.123456Z"}
+
+    def test_approval_instant_is_not_covered_but_earlier_is(self) -> None:
+        exact = closure._parse("2026-01-05T10:00:00.123456Z").timestamp()
+        self.assertEqual(
+            closure.review_state(
+                {**self.asset, "latest_modified": exact - 0.05},
+                release=None,
+                gate=self.gate,
+            ),
+            "episode_approved",
+        )
+        self.assertEqual(
+            closure.review_state(
+                {**self.asset, "latest_modified": exact},
+                release=None,
+                gate=self.gate,
+            ),
+            "open",
+        )
+
+    def test_feedback_in_the_approval_second_stays_visible(self) -> None:
+        stamp = "2026-01-05T10:00:00.123506Z"
+        self.assertEqual(
+            closure.review_state(
+                self.asset,
+                release=None,
+                gate=self.gate,
+                feedback={"decision": "feedback", "note": "late note", "created_utc": stamp},
+            ),
+            "feedback",
+        )
+
+    def test_release_boundary_and_unreadable_feedback_time(self) -> None:
+        self.assertEqual(
+            closure.review_state(
+                {**self.asset, "latest_modified": local("2026-01-06T00:00:00")},
+                release=self.release,
+                gate=None,
+            ),
+            "open",
+        )
+        self.assertEqual(
+            closure.review_state(
+                self.asset,
+                release=None,
+                gate=None,
+                feedback={"decision": "feedback", "note": "n", "created_utc": "not a date"},
+            ),
+            "feedback",
+        )
+
+    def test_blank_notes_do_not_count_as_feedback(self) -> None:
+        for note in ("", "  \t\n "):
+            self.assertEqual(
+                closure.review_state(
+                    self.asset,
+                    release=None,
+                    gate=None,
+                    feedback={"decision": "feedback", "note": note, "created_utc": "2026-01-05T10:00:00Z"},
+                ),
+                "open",
+                note,
+            )
+        self.assertFalse(
+            closure.gate_feedback_open(
+                {"decision": "feedback", "note": "  \n", "created_utc": "2026-01-05T10:00:00Z"}, None
+            )
+        )
+        self.assertTrue(
+            closure.gate_feedback_open(
+                {"decision": "feedback", "note": "n", "created_utc": "bad"}, None
+            )
+        )
+
+    def test_utc_now_has_sub_second_precision(self) -> None:
+        stamps = {reviews.utc_now() for _ in range(4)}
+        self.assertGreater(len(stamps), 1)
+        self.assertTrue(all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z", s) for s in stamps))
+
+    def test_publisher_stamps_arrival_not_render_time(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        project = root / "lib/projects/show"
+        assets = project / "episodes/ep01/assets"
+        assets.mkdir(parents=True)
+        (project / "project.json").write_text(
+            json.dumps({"project_id": "show", "title": "Show"})
+        )
+        source = root / "render.mp4"
+        source.write_bytes(b"late")
+        old = local("2026-01-05T09:00:00")
+        os.utime(source, (old, old))
+        cfg = config.load_screening_config(
+            {
+                "library_root": str(root / "lib"),
+                "reviews_db": str(root / "reviews.sqlite3"),
+                "kanban_boards_dir": str(root / "boards"),
+                "scan_legacy_globs": False,
+            }
+        )
+        before = time.time()
+        publisher.publish_asset_file(
+            cfg, source_path=str(source), project_id="show", episode_id="ep01", asset_slug="late"
+        )
+        arrived = next(assets.glob("*.mp4")).stat().st_mtime
+        self.assertGreaterEqual(arrived, before - 0.01)
+        self.assertGreater(arrived, old + 3600)
+
+
+class AtomicReviewReadTests(unittest.TestCase):
+    def test_verdict_and_time_are_read_from_one_record(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "reviews.sqlite3"
+        reviews.init_db(db)
+        reviews.add_review(db, video_id="v", version="v1", decision="feedback", note="please", time_s=0)
+        with mock.patch.object(reviews, "latest_asset_decisions", side_effect=RuntimeError("split read")):
+            rows = reviews.latest_asset_reviews(db)
+        self.assertEqual(rows[("v", "v1")]["decision"], "feedback")
+        self.assertEqual(rows[("v", "v1")]["note"], "please")
+        self.assertIsNotNone(closure._parse(rows[("v", "v1")]["created_utc"]))
+        reviews.add_review(db, video_id="v", version="v1", decision="approved", note="")
+        self.assertEqual(reviews.open_feedback_times(db), {})
 
 
 class HierarchyTests(unittest.TestCase):

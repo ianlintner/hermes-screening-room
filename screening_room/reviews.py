@@ -50,7 +50,12 @@ CREATE INDEX IF NOT EXISTS episode_reviews_latest ON episode_reviews (project_id
 
 
 def utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    # Sub-second precision keeps a decision made just before a file arrived
+    # distinguishable from one made in the same second, while still being an
+    # ISO timestamp that older readers can parse.
+    now = time.time()
+    seconds = int(now)
+    return f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(seconds))}.{int((now - seconds) * 1_000_000):06d}Z"
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -94,8 +99,15 @@ def latest_asset_decisions(db_path: Path) -> dict[tuple[str, str], str]:
     return {(r["video_id"], r["version"]): r["decision"] for r in rows}
 
 
-def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
-    """When each revision's standing feedback was given. Blank feedback asks for nothing, so it is left out."""
+def latest_asset_reviews(
+    db_path: Path,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Each revision's latest verdict, note and time read as one record.
+
+    Reading the verdict and the feedback time in separate queries can observe
+    an approval committed in between and hide feedback that was standing when
+    the snapshot began.
+    """
     if not db_path.is_file():
         return {}
     with closing(_connect(db_path)) as conn:
@@ -103,13 +115,28 @@ def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
             return {}
         rows = conn.execute(
             """
-            SELECT video_id, version, created_utc
+            SELECT video_id, version, decision, note, created_utc
             FROM reviews
             WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY video_id, version)
-              AND decision = 'feedback' AND TRIM(note) != ''
             """
         ).fetchall()
-    return {(r["video_id"], r["version"]): r["created_utc"] for r in rows}
+    return {
+        (r["video_id"], r["version"]): {
+            "decision": r["decision"],
+            "note": r["note"] or "",
+            "created_utc": r["created_utc"],
+        }
+        for r in rows
+    }
+
+
+def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
+    """Compatibility wrapper: when each revision's standing feedback was given."""
+    return {
+        key: row["created_utc"]
+        for key, row in latest_asset_reviews(db_path).items()
+        if row["decision"] == "feedback" and row["note"].strip()
+    }
 
 
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:

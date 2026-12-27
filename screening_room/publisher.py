@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 from typing import Any
 
 from . import catalog, kanban_sync
@@ -90,6 +91,11 @@ def publish_asset_file(
         shutil.copyfile(src, tmp_name)
         os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, dest_path)
+        # The staged copy's mtime is when the render was made. What matters
+        # for review closure is when the final name became visible, so stamp
+        # it after the atomic rename.
+        now = time.time()
+        os.utime(dest_path, (now, now))
     except Exception:
         try:
             os.unlink(tmp_name)
