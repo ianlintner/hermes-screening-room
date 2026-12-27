@@ -388,15 +388,17 @@ class AtomicReviewReadTests(unittest.TestCase):
             self.assertIsNone(
                 reviews.resolve_asset_review(asset, {("v1", label): feedback}), label
             )
-        # Missing/None size: the size-only fallback is skipped.
+        # Unknown/missing current size: size equality cannot be established,
+        # but a real fingerprint in the ledger still surfaces the standing
+        # decision through the last-resort fallback.
         for missing in (None, "", True, "many"):
-            self.assertIsNone(
+            self.assertEqual(
                 reviews.resolve_asset_review({**asset, "latest_size": missing},
-                                             {("v1", "abc-200"): feedback}), missing
+                                             {("v1", "abc-200"): feedback}), feedback, missing
             )
-        # A genuine re-cut with a new size at a fresh path has no label match.
-        fresh = {"latest_id": "v2", "latest_version": "x", "latest_revision": "v1", "latest_size": 200}
-        self.assertIsNone(reviews.resolve_asset_review(fresh, {("v2", "abc-64"): feedback}))
+        # A different video is never considered, even with a fingerprint row.
+        other = {"latest_id": "v2", "latest_version": "x", "latest_revision": "v1", "latest_size": 200}
+        self.assertIsNone(reviews.resolve_asset_review(other, {("v1", "abc-64"): feedback}))
 
     def test_malformed_asset_keys_and_rows_degrade_to_no_match(self) -> None:
         feedback = {"decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"}
@@ -411,36 +413,39 @@ class AtomicReviewReadTests(unittest.TestCase):
         )
         self.assertIsNone(reviews.resolve_asset_review({"latest_id": "v1"}, ["not-a-dict"]))
 
-    def test_new_cut_at_the_same_path_does_not_inherit_old_feedback(self) -> None:
-        # A rewritten file has a new size fingerprint. Its old feedback was
-        # for the previous cut and must not leave the new cut out of Open.
+    def test_recut_keeps_standing_feedback_until_a_new_decision_settles_it(self) -> None:
+        # A rewritten file gets a new size fingerprint. A reviewer's standing
+        # feedback must not silently vanish when neither version, label nor
+        # size still matches: surface the newest fingerprint decision.
         old = {"id": 1, "decision": "feedback", "note": "cut this", "created_utc": "2026-01-05T10:00:00Z"}
         asset = {
-            "latest_id": "v1", "latest_version": "newfingerprint", "latest_size": 200,
-            "latest_revision": "v2", "revision": "v2",
+            "latest_id": "v1", "latest_version": "newfingerprint", "latest_size": 4096,
+            "latest_revision": "v1", "revision": "v1",
         }
-        reviews_map = {("v1", "abc-64"): old}
-        self.assertIsNone(reviews.resolve_asset_review(asset, reviews_map))
+        reviews_map = {("v1", "18f5413f-800"): old}
+        found = reviews.resolve_asset_review(asset, reviews_map)
+        self.assertEqual(found, old)
         self.assertEqual(
             closure.review_state(
                 {"latest_review": None, "latest_modified": 1.0},
-                release=None, gate=None,
-                feedback=reviews.resolve_asset_review(asset, reviews_map),
+                release=None, gate=None, feedback=found,
             ),
-            "open",
+            "feedback",
         )
         # A plain copy keeps the byte count; standing feedback still applies.
-        copied = {**asset, "latest_size": 100}
+        copied = {**asset, "latest_size": 800}
         self.assertEqual(reviews.resolve_asset_review(copied, reviews_map), old)
         # A later approval settles even a same-size older feedback row.
-        self.assertEqual(
-            reviews.resolve_asset_review(
-                copied,
-                {**reviews_map, ("v1", "abd-64"): {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"}},
-            )["decision"],
-            "approved",
-        )
-
+        settled = {
+            **reviews_map,
+            ("v1", "18f5413f2-800"): {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"},
+        }
+        self.assertEqual(reviews.resolve_asset_review(copied, settled)["decision"], "approved")
+        # The newest of several later decisions owns the state.
+        settled[("v1", "18f5413f3-800")] = {
+            "id": 3, "decision": "feedback", "note": "again", "created_utc": "2026-01-07T10:00:00Z",
+        }
+        self.assertEqual(reviews.resolve_asset_review(copied, settled)["note"], "again")
 
     def test_stale_version_key_falls_back_to_stable_revision_identity(self) -> None:
         # A plain cp/rsync changes mtime and therefore the version fingerprint,
@@ -450,9 +455,8 @@ class AtomicReviewReadTests(unittest.TestCase):
             "latest_revision": "v1", "revision": "v1",
         }
         reviews_map = {
-            # The ledger records the stable revision label, so a plain copy
-            # that changes only the mtime fingerprint still finds the verdict.
-            ("v1", "v1"): {
+            # The ledger stores the real on-disk fingerprint, not the label.
+            ("v1", "18f5413f-64"): {
                 "decision": "feedback", "note": "cut this", "created_utc": "2026-01-05T10:00:00Z",
             },
         }
@@ -464,6 +468,16 @@ class AtomicReviewReadTests(unittest.TestCase):
                 release=None, gate=None, feedback=found,
             ),
             "feedback",
+        )
+        # A fingerprint mismatch where the newest ledger decision is an
+        # approval must settle the older feedback (reviewer probe).
+        mixed = {
+            ("v1", "a-64"): {"id": 1, "decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"},
+            ("v1", "b-64"): {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"},
+        }
+        self.assertEqual(
+            reviews.resolve_asset_review({**asset, "latest_version": "c-64", "latest_size": 64}, mixed),
+            mixed[("v1", "b-64")],
         )
 
     def test_gate_feedback_uses_the_same_rule_as_asset_feedback(self) -> None:

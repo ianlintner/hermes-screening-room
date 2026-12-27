@@ -107,8 +107,17 @@ test('dashboard Projects view filters episodes by Closed status', () => {
 })
 
 test('desktop Projects Open filter mirrors the dashboard late-cut rule', () => {
-  // Extract the real predicate from the checked-in plugin source so the
-  // parity claim is enforced, not merely asserted in a comment.
+  // Extract the real predicates from both checked-in bundles and compare them
+  // on the same episodes, so parity is verified rather than asserted.
+  const dashStart = DASHBOARD_SRC.indexOf('function episodeMatchesFilter(')
+  const dashEnd = DASHBOARD_SRC.indexOf('\n  function ', dashStart + 10)
+  assert.ok(dashStart > 0 && dashEnd > dashStart, 'episodeMatchesFilter not found')
+  const dashScript = new vm.Script(
+    DASHBOARD_SRC.slice(dashStart, dashEnd) + '\n;__dashFilter = episodeMatchesFilter'
+  )
+  const dashSandbox = { gateFeedbackOpen: () => false }
+  dashScript.runInNewContext(dashSandbox)
+
   const start = DESKTOP_SRC.indexOf('const filteredProjects = useMemo(')
   assert.ok(start > 0, 'filteredProjects not found')
   const openLine = DESKTOP_SRC.slice(start, DESKTOP_SRC.indexOf('}, [projects, filter, q])', start))
@@ -116,21 +125,28 @@ test('desktop Projects Open filter mirrors the dashboard late-cut rule', () => {
   assert.ok(openLine, 'Desktop open filter line not found')
   assert.match(openLine, /e\.unreviewed_assets === 0/, 'Open must depend only on unreviewed assets')
   assert.doesNotMatch(openLine, /gate_decision|release/, 'A late cut stays Open despite gate/release')
-  // Source is our own checked-in file, not user input; compile as a script
-  // with a sandboxed predicate rather than building a function from strings.
-  const sandbox = { filter: 'open', e: undefined, result: undefined }
   // The source line uses `return false`; wrap it in a function declaration
-  // inside the sandbox so the real statement can be exercised unchanged.
-  const script = new vm.Script(`function check() { ${openLine.trim()}\n return true }\n    result = check()`)
+  // inside the sandbox so the real statement is exercised unchanged.
+  const desktopScript = new vm.Script(`function check() { ${openLine.trim()}\n return true }\n    result = check()`)
+  const desktopSandbox = { filter: 'open', e: undefined, result: undefined }
   const open = (ep) => {
-    sandbox.e = ep
-    script.runInNewContext(sandbox)
-    return sandbox.result
+    desktopSandbox.e = ep
+    desktopScript.runInNewContext(desktopSandbox)
+    return desktopSandbox.result
   }
-  assert.equal(open({ unreviewed_assets: 2, gate_decision: 'approved', release: { date: '2026-01-06' } }), true)
-  assert.equal(open({ unreviewed_assets: 2, gate_decision: null, release: null }), true)
-  assert.equal(open({ unreviewed_assets: 0, gate_decision: 'approved' }), false)
-  assert.equal(open({ unreviewed_assets: 0, release: { date: '2026-01-06' } }), false)
+  const episodes = [
+    { unreviewed_assets: 2, gate_decision: 'approved', release: { date: '2026-01-06' } },
+    { unreviewed_assets: 2, gate_decision: null, release: null },
+    { unreviewed_assets: 0, gate_decision: 'approved' },
+    { unreviewed_assets: 0, release: { date: '2026-01-06' } },
+  ]
+  for (const ep of episodes) {
+    assert.equal(open(ep), dashSandbox.__dashFilter(ep, 'open'), JSON.stringify(ep))
+  }
+  assert.equal(open(episodes[0]), true)
+  assert.equal(open(episodes[1]), true)
+  assert.equal(open(episodes[2]), false)
+  assert.equal(open(episodes[3]), false)
 })
 
 test('desktop Kanban badge never reports OUT or OK while review is outstanding', () => {

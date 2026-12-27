@@ -172,6 +172,26 @@ def _row_decision(row: Any) -> str:
     return row.get("decision") if isinstance(row, dict) else row if isinstance(row, str) else ""
 
 
+def _fingerprint_size(version: Any) -> int | None:
+    """Byte count encoded in a documented ``<mtime_ns:x>-<size:x>`` label.
+
+    Returns None for revision labels and legacy keys: neither carries a size
+    that could be compared with the live asset.
+    """
+    if not isinstance(version, str):
+        return None
+    head, sep, tail = version.rpartition("-")
+    if not sep or not head or not tail:
+        return None
+    try:
+        mtime, size = int(head, 16), int(tail, 16)
+    except ValueError:
+        return None
+    if mtime < 0 or size < 0:
+        return None
+    return size
+
+
 def _same_size(version: Any, expected: int | None) -> bool:
     """Whether a ledger fingerprint was stamped from a file of this size.
 
@@ -179,17 +199,10 @@ def _same_size(version: Any, expected: int | None) -> bool:
     revision label or a legacy key does not, so it cannot settle the question
     and is left out of the size-only fallback rather than guessed at.
     """
-    if expected is None or not isinstance(version, str):
+    if expected is None:
         return False
-    head, sep, tail = version.rpartition("-")
-    if not sep or not head or not tail:
-        return False
-    try:
-        if int(head, 16) < 0 or int(tail, 16) != expected:
-            return False
-    except ValueError:
-        return False
-    return True
+    size = _fingerprint_size(version)
+    return size is not None and size == expected
 
 
 def resolve_asset_review(
@@ -242,6 +255,16 @@ def resolve_asset_review(
             if _same_size(key[1], expected_size):
                 candidates.append((2, index, row))
 
+    # Last resort: a real re-cut can change both fingerprint and byte count,
+    # leaving no exact, label or size match. A reviewer's standing feedback
+    # must not silently vanish. Surface the newest decision recorded against
+    # a real on-disk fingerprint for this video (not a revision label or a
+    # legacy key), so a re-cut still shows the last reviewer verdict.
+    if not candidates:
+        for index, (key, row) in enumerate(mine):
+            if _fingerprint_size(key[1]) is not None:
+                candidates.append((3, index, row))
+
     if not candidates:
         return None
     candidates.sort(key=lambda item: (item[0], item[1]))
@@ -251,19 +274,22 @@ def resolve_asset_review(
     # order is authoritative; created_utc separates rows restored from older
     # ledgers that do not carry ids. Ties keep the earlier match: a decision
     # recorded in the same instant is not proof that it superseded this one.
+    # Use the *newest* later decision, not the first one encountered.
     order = [_review_id(row) for _, row in mine]
     stamp = [_review_time(row) for _, row in mine]
-    for index, (_, row) in enumerate(mine):
-        if index == chosen_index:
-            continue
-        if order[index] > order[chosen_index]:
-            later = True
-        elif order[index] < order[chosen_index]:
-            later = False
-        else:
-            later = stamp[index] > stamp[chosen_index]
-        if later and _row_decision(row) in DECISIONS:
-            return row
+
+    def newer(left: int, right: int) -> bool:
+        if order[left] != order[right]:
+            return order[left] > order[right]
+        return stamp[left] > stamp[right]
+
+    later_rows = [
+        index for index in range(len(mine))
+        if index != chosen_index and newer(index, chosen_index)
+        and _row_decision(mine[index][1]) in DECISIONS
+    ]
+    if later_rows:
+        return mine[max(later_rows, key=lambda index: (order[index], stamp[index]))][1]
     return chosen
 
 
