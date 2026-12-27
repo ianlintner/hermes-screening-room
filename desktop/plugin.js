@@ -2723,7 +2723,10 @@ function ScreeningRoomPage() {
     return projects
       .map((p) => {
         const eps = (p.episodes || []).filter((e) => {
-          if (filter === 'open' && e.unreviewed_assets === 0 && (e.gate_decision || e.release)) return false
+          // A late cut is new work: keep the episode in Open even when an
+          // earlier gate approval or release covered the rest (mirrors the
+          // Dashboard's episodeMatchesFilter).
+          if (filter === 'open' && e.unreviewed_assets === 0) return false
           if (filter === 'closed' && !e.closed_assets) return false
           if (filter === 'feedback' && e.feedback_assets === 0 && !gateFeedbackOpen(e)) return false
           if (filter === 'approved' && e.gate_decision !== 'approved' && e.approved_assets === 0) return false

@@ -8,6 +8,7 @@ databases (WAL mode).
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime
 import math
 import os
 from pathlib import Path
@@ -115,13 +116,14 @@ def latest_asset_reviews(
             return {}
         rows = conn.execute(
             """
-            SELECT video_id, version, decision, note, created_utc
+            SELECT id, video_id, version, decision, note, created_utc
             FROM reviews
             WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY video_id, version)
             """
         ).fetchall()
     return {
         (r["video_id"], r["version"]): {
+            "id": r["id"],
             "decision": r["decision"],
             "note": r["note"] or "",
             "created_utc": r["created_utc"],
@@ -139,69 +141,130 @@ def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
     }
 
 
+def _review_time(row: Any) -> float:
+    """Epoch seconds of a ledger row, or 0 when it cannot be read."""
+    if not isinstance(row, dict):
+        return 0.0
+    created = row.get("created_utc")
+    if not isinstance(created, str):
+        return 0.0
+    try:
+        parsed = datetime.fromisoformat(created.strip().replace("Z", "+00:00"))
+        if not 2000 <= parsed.year < 2100:
+            return 0.0
+        return parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0.0
+
+
+def _review_id(row: Any) -> int:
+    """Ledger insert order, used as the tie-breaker for sub-second stamps."""
+    if not isinstance(row, dict):
+        return 0
+    value = row.get("id")
+    try:
+        return int(value) if not isinstance(value, bool) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _row_decision(row: Any) -> str:
+    return row.get("decision") if isinstance(row, dict) else row if isinstance(row, str) else ""
+
+
+def _same_size(version: Any, expected: int | None) -> bool:
+    """Whether a ledger fingerprint was stamped from a file of this size.
+
+    Only the documented ``<mtime_ns:x>-<size:x>`` format carries a size. A
+    revision label or a legacy key does not, so it cannot settle the question
+    and is left out of the size-only fallback rather than guessed at.
+    """
+    if expected is None or not isinstance(version, str):
+        return False
+    head, sep, tail = version.rpartition("-")
+    if not sep or not head or not tail:
+        return False
+    try:
+        if int(head, 16) < 0 or int(tail, 16) != expected:
+            return False
+    except ValueError:
+        return False
+    return True
+
+
 def resolve_asset_review(
     asset: dict[str, Any],
     reviews: dict[tuple[str, str], Any],
 ) -> Any:
-    """Find a revision's review even when its on-disk version changed.
+    """Find the current revision's review, even after a plain copy changed its fingerprint.
 
     ``version`` is a fingerprint of mtime and size. A plain copy, rsync, tar
     extraction or editor save can change that fingerprint while leaving the
-    cut itself identical. Reviews are stored under the version the reviewer
-    saw, so an exact lookup can miss standing feedback and close work that
-    still needs attention. Prefer the exact revision, then the stable revision
-    label, then the newest feedback recorded for this video.
+    cut itself identical, so an exact lookup can miss standing feedback and
+    close work that still needs attention. Match in priority order: exact
+    version, stable revision label, then a same-size fingerprint. Every match
+    is then checked against the video's full ledger: a decision recorded later
+    settles the earlier one, whether it is an approval or new feedback.
+
+    Chronology comes from ledger insert order and ``created_utc`` -- never
+    from the version label, whose hex digits have no fixed width. Malformed
+    keys and unknown sizes degrade to no match rather than raising.
     """
+    if not isinstance(asset, dict) or not isinstance(reviews, dict):
+        return None
     video_id = asset.get("latest_id") or asset.get("id")
-    exact = reviews.get((video_id, asset.get("latest_version")))
-    if exact is not None:
-        return exact
+    if not isinstance(video_id, str):
+        return None
+    mine = [(key, row) for key, row in reviews.items()
+            if isinstance(key, tuple) and len(key) == 2 and key[0] == video_id]
+    if not mine:
+        return None
+
+    latest_version = asset.get("latest_version")
+    candidates: list[tuple[int, int, Any]] = []  # (priority, ledger index, row)
+    if isinstance(latest_version, str) and latest_version:
+        for index, (key, row) in enumerate(mine):
+            if key[1] == latest_version:
+                candidates.append((0, index, row))
     for key in (asset.get("latest_revision"), asset.get("revision")):
         if isinstance(key, str) and key:
-            found = reviews.get((video_id, key))
-            if found is not None:
-                return found
-    # Only fall back for a video with no exact match: an orphaned feedback
-    # record is better than silently losing a request for changes. A plain
-    # copy keeps the byte count and only changes mtime, so keep that narrow
-    # case. A genuinely new cut at the same path has a different size and is
-    # new work: it must not inherit the previous cut's feedback. Never reach
-    # past a newer decision either: a later approval settled the older note.
+            for index, (ledger_key, row) in enumerate(mine):
+                if ledger_key[1] == key:
+                    candidates.append((1, index, row))
+
     expected_size = asset.get("latest_size")
+    if isinstance(expected_size, bool) or not isinstance(expected_size, (int, float)):
+        expected_size = None
+    else:
+        expected_size = int(expected_size)
     if expected_size is not None:
-        try:
-            expected_size = int(expected_size)
-        except (TypeError, ValueError):
-            expected_size = None
-    candidates = []
-    for (vid, version), row in reviews.items():
-        if vid != video_id:
-            continue
-        decision = row.get("decision") if isinstance(row, dict) else row
-        if decision != "feedback":
-            continue
-        if expected_size is not None:
-            size_part = str(version).rsplit("-", 1)[-1]
-            try:
-                if int(size_part, 16) != expected_size:
-                    continue
-            except (TypeError, ValueError):
-                continue
-        candidates.append((str(version), row))
+        for index, (key, row) in enumerate(mine):
+            if _same_size(key[1], expected_size):
+                candidates.append((2, index, row))
+
     if not candidates:
         return None
-    # Ledger versions are hex mtime fingerprints, so their sort order is the
-    # order the files were stamped. Prefer the most recent matching feedback
-    # and drop it if any approved decision for this video came later.
-    candidates.sort(key=lambda pair: pair[0])
-    version, newest = candidates[-1]
-    for (vid, other_version), row in reviews.items():
-        if vid != video_id or str(other_version) <= version:
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _, chosen_index, chosen = candidates[0]
+
+    # A decision made after the one we matched owns the current state. Insert
+    # order is authoritative; created_utc separates rows restored from older
+    # ledgers that do not carry ids. Ties keep the earlier match: a decision
+    # recorded in the same instant is not proof that it superseded this one.
+    order = [_review_id(row) for _, row in mine]
+    stamp = [_review_time(row) for _, row in mine]
+    for index, (_, row) in enumerate(mine):
+        if index == chosen_index:
             continue
-        decision = row.get("decision") if isinstance(row, dict) else row
-        if decision == "approved":
-            return None
-    return newest
+        if order[index] > order[chosen_index]:
+            later = True
+        elif order[index] < order[chosen_index]:
+            later = False
+        else:
+            later = stamp[index] > stamp[chosen_index]
+        if later and _row_decision(row) in DECISIONS:
+            return row
+    return chosen
 
 
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:

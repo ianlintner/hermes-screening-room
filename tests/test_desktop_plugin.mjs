@@ -106,6 +106,33 @@ test('dashboard Projects view filters episodes by Closed status', () => {
   assert.equal(fn({ ...rich, feedback_assets: 0 }, 'feedback'), true)
 })
 
+test('desktop Projects Open filter mirrors the dashboard late-cut rule', () => {
+  // Extract the real predicate from the checked-in plugin source so the
+  // parity claim is enforced, not merely asserted in a comment.
+  const start = DESKTOP_SRC.indexOf('const filteredProjects = useMemo(')
+  assert.ok(start > 0, 'filteredProjects not found')
+  const openLine = DESKTOP_SRC.slice(start, DESKTOP_SRC.indexOf('}, [projects, filter, q])', start))
+    .split('\n').find((line) => line.includes("filter === 'open'"))
+  assert.ok(openLine, 'Desktop open filter line not found')
+  assert.match(openLine, /e\.unreviewed_assets === 0/, 'Open must depend only on unreviewed assets')
+  assert.doesNotMatch(openLine, /gate_decision|release/, 'A late cut stays Open despite gate/release')
+  // Source is our own checked-in file, not user input; compile as a script
+  // with a sandboxed predicate rather than building a function from strings.
+  const sandbox = { filter: 'open', e: undefined, result: undefined }
+  // The source line uses `return false`; wrap it in a function declaration
+  // inside the sandbox so the real statement can be exercised unchanged.
+  const script = new vm.Script(`function check() { ${openLine.trim()}\n return true }\n    result = check()`)
+  const open = (ep) => {
+    sandbox.e = ep
+    script.runInNewContext(sandbox)
+    return sandbox.result
+  }
+  assert.equal(open({ unreviewed_assets: 2, gate_decision: 'approved', release: { date: '2026-01-06' } }), true)
+  assert.equal(open({ unreviewed_assets: 2, gate_decision: null, release: null }), true)
+  assert.equal(open({ unreviewed_assets: 0, gate_decision: 'approved' }), false)
+  assert.equal(open({ unreviewed_assets: 0, release: { date: '2026-01-06' } }), false)
+})
+
 test('desktop Kanban badge never reports OUT or OK while review is outstanding', () => {
   // The function body is a literal slice of our own checked-in plugin source;
   // no untrusted input is interpolated.
