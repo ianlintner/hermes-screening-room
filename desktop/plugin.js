@@ -25,7 +25,6 @@ import {
   queryClient,
   relativeTime,
   ROUTES_AREA,
-  ScrollArea,
   SearchField,
   SegmentedControl,
   Separator,
@@ -300,11 +299,11 @@ function ImageAssetStage({ rev }) {
     })
   }
   return jsx('div', {
-    className: 'flex max-h-[62vh] items-center justify-center overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary) p-2',
+    className: 'sr-image overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)',
     children: jsx('img', {
       src: data.data_url,
       alt: rev.title || rev.filename,
-      className: 'max-h-[58vh] max-w-full rounded object-contain',
+      className: 'rounded',
     }),
   })
 }
@@ -458,6 +457,94 @@ function NewEpisodeDialog({ open, onOpenChange, projects, defaultProject, onCrea
   })
 }
 
+// The host compiles only the utility classes its own source uses, so the ones
+// this plugin needs beyond that are defined here, along with its responsive layout.
+// Container queries: the page lives in a pane that is often narrower than the window.
+const SR_STYLE_ID = 'screening-room-styles'
+const SR_CSS = `
+.-top-9{top:-2.25rem}.accent-white{accent-color:#fff}.backdrop-blur-xs{backdrop-filter:blur(4px)}
+.bg-\[\#ff0033\]{background-color:#ff0033}.hover\:bg-\[\#ff0033\]:hover{background-color:#ff0033}
+.bg-black\/90{background-color:rgb(0 0 0/.9)}.bg-white\/20{background-color:rgb(255 255 255/.2)}
+.bg-white\/25{background-color:rgb(255 255 255/.25)}.bg-zinc-950\/95{background-color:rgb(9 9 11/.95)}
+.border-white\/15{border-color:rgb(255 255 255/.15)}.border-white\/25{border-color:rgb(255 255 255/.25)}
+.border-t-white{border-top-color:#fff}.bottom-10{bottom:2.5rem}.h-16{height:4rem}.pt-10{padding-top:2.5rem}
+.from-black\/90.via-black\/55{background-image:linear-gradient(to top,rgb(0 0 0/.9),rgb(0 0 0/.55),transparent)}
+.hover\:bg-white\/15:hover{background-color:rgb(255 255 255/.15)}.hover\:bg-white\/25:hover{background-color:rgb(255 255 255/.25)}
+.hover\:border-\(--ui-accent\):hover{border-color:var(--ui-accent)}
+.hover\:scale-125:hover{scale:1.25}.hover\:text-amber-300:hover{color:#fcd34d}
+.min-w-\[2\.5rem\]{min-width:2.5rem}.ring-white\/15{--tw-ring-color:rgb(255 255 255/.15)}
+.ring-white\/20{--tw-ring-color:rgb(255 255 255/.2)}.ring-black\/80{--tw-ring-color:rgb(0 0 0/.8)}
+.scale-0{scale:0}.group\/bar:hover .group-hover\/bar\:scale-100{scale:1}.group\/bar:hover .group-hover\/bar\:h-1\.5{height:.375rem}
+.shadow-xl{box-shadow:0 20px 25px -5px rgb(0 0 0/.3)}.space-y-2\.5>:not(:last-child){margin-bottom:.625rem}
+.text-\[\#ff4d6d\]{color:#ff4d6d}.text-white\/50{color:rgb(255 255 255/.5)}
+.text-white\/80{color:rgb(255 255 255/.8)}.text-white\/95{color:rgb(255 255 255/.95)}
+
+.sr-page{container:sr / inline-size;height:100%;min-height:0;min-width:0}
+.sr-scroll{container-type:size;flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
+.sr-body{width:100%;max-width:110rem;margin:0 auto;padding:1rem;box-sizing:border-box}
+.sr-cards{display:grid;gap:.75rem;grid-template-columns:repeat(auto-fill,minmax(min(100%,17rem),1fr))}
+.sr-two{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr))}
+.sr-viewer{display:grid;gap:1rem;grid-template-columns:minmax(0,1fr);align-items:start}
+.sr-viewer>*{min-width:0}
+@container sr (min-width:900px){.sr-viewer{grid-template-columns:minmax(0,1fr) 340px}
+.sr-viewer:has([data-sr-portrait=true]){grid-template-columns:22rem minmax(20rem,32rem);justify-content:center}
+.sr-viewer:has([data-sr-theater=true]){grid-template-columns:minmax(0,1fr)}}
+
+.sr-frame{--sr-cap:clamp(14rem,calc(100cqh - 9rem),38rem);container-type:inline-size;margin-inline:auto;width:min(100%,max(22rem,calc(var(--sr-cap) * var(--sr-ratio,1.7778))))}
+.sr-frame:has([data-sr-theater=true]){--sr-cap:max(14rem,calc(100cqh - 4rem))}
+.sr-stage{aspect-ratio:var(--sr-ratio,1.7778);width:100%;max-height:var(--sr-cap);min-height:11rem;container-type:inline-size}
+.sr-stage>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.sr-stage:fullscreen,.sr-stage.sr-pseudo-fs{aspect-ratio:auto;width:100vw;height:100vh;height:100dvh;max-height:none}
+.sr-stage.sr-pseudo-fs{position:fixed;inset:0;z-index:9999}
+.sr-page:has(.sr-pseudo-fs),.sr-page:has(.sr-pseudo-fs) :is(.sr-scroll,.sr-frame){container-type:normal}
+.sr-chrome{padding-left:max(.75rem,env(safe-area-inset-left));padding-right:max(.75rem,env(safe-area-inset-right));padding-bottom:max(.5rem,env(safe-area-inset-bottom))}
+.sr-chrome{pointer-events:none}.sr-chrome>*{pointer-events:auto}.sr-chrome.pointer-events-none>*{pointer-events:none}
+.sr-center{z-index:15}
+@container (max-width:520px){.sr-chrome{padding-top:1.5rem}}
+.sr-ctrl{flex-shrink:0;touch-action:manipulation}
+.sr-speed{max-height:min(15rem,45dvh);overflow-y:auto}
+@container (max-width:520px){.sr-wide-only{display:none!important}.sr-speed{max-height:9rem}}
+
+.sr-image{display:flex;justify-content:center;padding:.5rem}
+.sr-image>img{max-width:100%;max-height:clamp(14rem,calc(100cqh - 9rem),38rem);height:auto;object-fit:contain}
+
+.sr-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}
+.sr-head>*{min-width:0;max-width:100%}
+.sr-actions{display:flex;align-items:center;gap:.375rem;overflow-x:auto;scrollbar-width:none}
+.sr-actions>*{flex-shrink:0}
+.sr-filters{display:flex;flex-wrap:wrap;align-items:center;gap:.5rem}
+.sr-search{width:13rem}
+.sr-segments{max-width:100%;overflow-x:auto;scrollbar-width:none}
+
+@container sr (max-width:640px){
+.sr-body{padding:.5rem}
+.sr-search,.sr-filters,.sr-segments{width:100%}
+.sr-compact-label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.sr-head>.sr-actions{width:100%}}
+
+@media (pointer:coarse){
+.sr-fine-only{display:none!important}
+.sr-page button{min-height:2.5rem}
+.sr-page .sr-ctrl{min-width:2.5rem;height:2.75rem}
+.sr-page .sr-marker{min-height:0}
+.sr-page input:not([type=range]),.sr-page textarea{font-size:16px}
+.sr-rail{height:1.5rem}}
+`
+
+function installStyles() {
+  if (typeof document === 'undefined') return () => {}
+  document.getElementById(SR_STYLE_ID)?.remove()
+  const style = document.createElement('style')
+  style.id = SR_STYLE_ID
+  style.textContent = SR_CSS
+  document.head.appendChild(style)
+  return () => style.remove()
+}
+
+const isTouch = () => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(pointer: coarse)').matches)
+// A phone, in either orientation. Tablets keep the inline player.
+const isPhone = () => isTouch() && Math.min(window.screen?.width || 0, window.screen?.height || 0) <= 600
+
 const PLAYER_RATES = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2]
 // Browsers do not expose a source frame rate. The player measures the frame
 // duration with requestVideoFrameCallback and uses this only until it has.
@@ -526,6 +613,8 @@ function ScreeningVideoPlayer({
   const progressRef = useRef(null)
   const hideTimerRef = useRef(null)
   const pulseTimerRef = useRef(null)
+  const lastTapRef = useRef(null)
+  const chromeAtTapRef = useRef(true)
   const pendingResumeRef = useRef(null)
   const speedButtonRef = useRef(null)
   const draggingRef = useRef(false)
@@ -544,7 +633,11 @@ function ScreeningVideoPlayer({
   const [muted, setMuted] = useState(false)
   const [loop, setLoop] = useState(false)
   const [theater, setTheater] = useState(false)
-  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [nativeFullscreen, setNativeFullscreen] = useState(false)
+  // Stand-in where the browser offers no fullscreen for this element.
+  const [pseudoFullscreen, setPseudoFullscreen] = useState(false)
+  const [ratio, setRatio] = useState(null)
+  const isFullscreen = nativeFullscreen || pseudoFullscreen
   const [controlsVisible, setControlsVisible] = useState(true)
   const [speedOpen, setSpeedOpen] = useState(false)
   const [dragging, setDragging] = useState(false)
@@ -588,7 +681,9 @@ function ScreeningVideoPlayer({
 
   useEffect(() => {
     const onFsChange = () => {
-      setIsFullscreen(document.fullscreenElement === containerRef.current)
+      const on = document.fullscreenElement === containerRef.current
+      setNativeFullscreen(on)
+      if (!on) window.screen?.orientation?.unlock?.()
     }
     document.addEventListener('fullscreenchange', onFsChange)
     return () => document.removeEventListener('fullscreenchange', onFsChange)
@@ -615,6 +710,7 @@ function ScreeningVideoPlayer({
     setDuration(0)
     setBuffered([])
     setResolution(null)
+    setRatio(null)
     setWaiting(false)
     setMediaError(false)
     setHoverTime(null)
@@ -687,12 +783,49 @@ function ScreeningVideoPlayer({
     containerRef.current?.focus?.({ preventScroll: true })
   }, [])
 
+  const enterFullscreen = useCallback(() => {
+    const hostEl = containerRef.current
+    const el = mediaRef.current
+    if (!hostEl) return
+    if (hostEl.requestFullscreen) {
+      Promise.resolve(hostEl.requestFullscreen())
+        .then(() => {
+          // Landscape footage fills a phone only when the screen turns with it.
+          if (isPhone() && el && el.videoWidth > el.videoHeight) {
+            return window.screen?.orientation?.lock?.('landscape')
+          }
+          return undefined
+        })
+        .catch(() => {
+          if (document.fullscreenElement !== hostEl) setPseudoFullscreen(true)
+        })
+    } else if (el?.webkitEnterFullscreen) {
+      // iPhone Safari: only the video element itself can go fullscreen.
+      try {
+        el.webkitEnterFullscreen()
+      } catch {
+        // metadata not loaded yet; without playsInline, play() goes fullscreen itself
+      }
+    } else {
+      setPseudoFullscreen(true)
+    }
+  }, [mediaRef])
+
+  const toggleFullscreen = useCallback(() => {
+    if (pseudoFullscreen) setPseudoFullscreen(false)
+    else if (document.fullscreenElement && document.fullscreenElement === containerRef.current) {
+      document.exitFullscreen?.().catch?.(() => {})
+    } else enterFullscreen()
+  }, [enterFullscreen, pseudoFullscreen])
+
   const togglePlay = useCallback(() => {
     const el = mediaRef.current
     if (!el) return
     setSpeedOpen(false)
     if (el.paused || el.ended) {
       el.play?.().catch?.(() => {})
+      // Phones play fullscreen. Must run inside the tap that started playback.
+      if (isPhone() && !isFullscreen) enterFullscreen()
       triggerPulse('play')
       scheduleHide()
     } else {
@@ -701,7 +834,7 @@ function ScreeningVideoPlayer({
       clearHideTimer()
       setControlsVisible(true)
     }
-  }, [clearHideTimer, mediaRef, scheduleHide, triggerPulse])
+  }, [clearHideTimer, enterFullscreen, isFullscreen, mediaRef, scheduleHide, triggerPulse])
 
   const seekBy = useCallback((delta) => {
     const el = mediaRef.current
@@ -773,16 +906,6 @@ function ScreeningVideoPlayer({
     setMuted(v === 0)
     scheduleHide()
   }, [mediaRef, scheduleHide])
-
-  const toggleFullscreen = useCallback(() => {
-    const hostEl = containerRef.current
-    if (!hostEl) return
-    if (document.fullscreenElement === hostEl) {
-      document.exitFullscreen?.().catch?.(() => {})
-    } else {
-      hostEl.requestFullscreen?.().catch?.(() => {})
-    }
-  }, [])
 
   const togglePip = useCallback(() => {
     const el = mediaRef.current
@@ -860,6 +983,12 @@ function ScreeningVideoPlayer({
     if (ev.metaKey || ev.ctrlKey || ev.altKey) return
 
     const k = ev.key
+    if (k === 'Escape' && pseudoFullscreen && !speedOpen) {
+      ev.preventDefault()
+      ev.stopPropagation()
+      setPseudoFullscreen(false)
+      return
+    }
     if (k === 'Escape' && speedOpen) {
       ev.preventDefault()
       ev.stopPropagation()
@@ -962,12 +1091,18 @@ function ScreeningVideoPlayer({
   }
 
   return jsxs('div', {
-    className: 'overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-black',
+    className: 'sr-frame overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-black',
+    'data-sr-portrait': ratio !== null && ratio < 0.7,
+    style: ratio ? { '--sr-ratio': String(ratio) } : undefined,
     children: [
       jsxs('div', {
         ref: containerRef,
         tabIndex: 0,
         'data-sr-player': 'true',
+        'data-sr-theater': theater,
+        onPointerDownCapture: () => {
+          chromeAtTapRef.current = showChrome
+        },
         onKeyDown: handleKeyDown,
         onFocus: onPlayerFocus,
         onBlur: (ev) => {
@@ -984,27 +1119,37 @@ function ScreeningVideoPlayer({
           }
         },
         className: cn(
-          'group relative flex w-full items-center justify-center bg-black outline-none select-none',
-          isFullscreen ? 'h-screen w-screen' : theater ? 'max-h-[82vh]' : 'max-h-[64vh]'
+          'sr-stage group relative flex w-full items-center justify-center overflow-hidden bg-black outline-none select-none',
+          pseudoFullscreen && 'sr-pseudo-fs'
         ),
         children: [
           jsx('video', {
             ref: mediaRef,
             src,
-            playsInline: true,
+            // iPhone has no element fullscreen: inline playback off lets it take over.
+            playsInline: !(isPhone() && !document.documentElement.requestFullscreen),
             loop,
             preload: 'auto',
-            className: cn(
-              'w-full bg-black object-contain',
-              isFullscreen ? 'h-full' : theater ? 'max-h-[82vh]' : 'max-h-[64vh]'
-            ),
-            onClick: () => {
+            className: 'bg-black',
+            onClick: (ev) => {
               focusPlayer()
-              togglePlay()
+              const el = ev.currentTarget
+              if (!isTouch() || el.paused) return togglePlay()
+              // Touch: double tap a side to skip 10s, single tap shows or hides controls.
+              const rect = el.getBoundingClientRect()
+              const side = ev.clientX < rect.left + rect.width / 3 ? -1 : ev.clientX > rect.right - rect.width / 3 ? 1 : 0
+              const now = Date.now()
+              const last = lastTapRef.current
+              lastTapRef.current = { side, now }
+              if (side && last?.side === side && now - last.now < 300) return seekBy(side * 10)
+              if (chromeAtTapRef.current) {
+                clearHideTimer()
+                setControlsVisible(false)
+              } else scheduleHide()
             },
             onDoubleClick: (ev) => {
               ev.preventDefault()
-              toggleFullscreen()
+              if (!isTouch()) toggleFullscreen()
             },
             onLoadedMetadata: (ev) => {
               const el = ev.currentTarget
@@ -1015,6 +1160,7 @@ function ScreeningVideoPlayer({
               if (Number.isFinite(el.duration)) setDuration(el.duration)
               if (el.videoWidth && el.videoHeight) {
                 setResolution(`${el.videoWidth}×${el.videoHeight}`)
+                setRatio(el.videoWidth / el.videoHeight)
               }
               const resume = pendingResumeRef.current
               pendingResumeRef.current = null
@@ -1129,7 +1275,7 @@ function ScreeningVideoPlayer({
                     togglePlay()
                   },
                   'aria-label': 'Play',
-                  className: 'absolute flex h-16 w-16 items-center justify-center rounded-full bg-black/60 text-white shadow-lg ring-1 ring-white/20 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#ff0033]',
+                  className: 'sr-center absolute flex h-16 w-16 items-center justify-center rounded-full bg-black/60 text-white shadow-lg ring-1 ring-white/20 backdrop-blur-xs transition-transform hover:scale-105 hover:bg-[#ff0033]',
                   children: jsx(PlayerIcon, { path: PLAYER_ICONS.play, size: 30 }),
                 })
               : null,
@@ -1137,7 +1283,7 @@ function ScreeningVideoPlayer({
           // YouTube-style bottom chrome overlay
           jsxs('div', {
             className: cn(
-              'absolute inset-x-0 bottom-0 z-10 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-3 pb-2 pt-10 transition-opacity duration-200',
+              'sr-chrome absolute inset-x-0 bottom-0 z-10 flex flex-col gap-1 bg-gradient-to-t from-black/90 via-black/55 to-transparent pt-10 transition-opacity duration-200',
               showChrome ? 'opacity-100' : 'pointer-events-none opacity-0'
             ),
             onClick: (ev) => ev.stopPropagation(),
@@ -1156,7 +1302,7 @@ function ScreeningVideoPlayer({
                     setHoverMarker(null)
                   }
                 },
-                className: 'group/bar relative flex h-5 cursor-pointer items-center touch-none',
+                className: 'sr-rail group/bar relative flex h-5 cursor-pointer items-center touch-none',
                 children: [
                   // Keyboard/AT slider; a sibling of the markers so they stay reachable.
                   jsx('div', {
@@ -1225,7 +1371,7 @@ function ScreeningVideoPlayer({
                                 },
                                 style: { left: `${pct}%` },
                                 className: cn(
-                                  'absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-black/80 transition-transform hover:scale-125',
+                                  'sr-marker absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-black/80 transition-transform hover:scale-125',
                                   m.decision === 'approved' ? 'bg-emerald-400' : 'bg-amber-400'
                                 ),
                               },
@@ -1259,7 +1405,7 @@ function ScreeningVideoPlayer({
                         onClick: togglePlay,
                         title: playing ? 'Pause (K / Space)' : 'Play (K / Space)',
                         'aria-label': playing ? 'Pause' : 'Play',
-                        className: 'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                        className: 'sr-ctrl flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                         children: jsx(PlayerIcon, {
                           path: playing ? PLAYER_ICONS.pause : PLAYER_ICONS.play,
                           size: 20,
@@ -1270,7 +1416,7 @@ function ScreeningVideoPlayer({
                         onClick: () => stepFrame(-1),
                         title: frameMeasured ? 'Previous frame (,)' : 'Step back ≈1/30 s (,) · play briefly to measure frames',
                         'aria-label': 'Step back',
-                        className: 'hidden h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100 sm:flex',
+                        className: 'sr-wide-only sr-fine-only sr-ctrl flex h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100',
                         children: jsx(PlayerIcon, { path: PLAYER_ICONS.stepBack, size: 15 }),
                       }),
                       jsx('button', {
@@ -1278,7 +1424,7 @@ function ScreeningVideoPlayer({
                         onClick: () => stepFrame(1),
                         title: frameMeasured ? 'Next frame (.)' : 'Step forward ≈1/30 s (.) · play briefly to measure frames',
                         'aria-label': 'Step forward',
-                        className: 'hidden h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100 sm:flex',
+                        className: 'sr-wide-only sr-fine-only sr-ctrl flex h-7 w-7 items-center justify-center rounded opacity-80 hover:bg-white/15 hover:opacity-100',
                         children: jsx(PlayerIcon, { path: PLAYER_ICONS.stepForward, size: 15 }),
                       }),
 
@@ -1297,12 +1443,12 @@ function ScreeningVideoPlayer({
                             onClick: toggleMute,
                             title: muted ? 'Unmute (M)' : 'Mute (M)',
                             'aria-label': muted ? 'Unmute' : 'Mute',
-                            className: 'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                            className: 'sr-ctrl flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                             children: jsx(PlayerIcon, { path: volIcon, size: 18 }),
                           }),
                           jsx('div', {
                             className: cn(
-                              'flex items-center overflow-hidden transition-all duration-150',
+                              'sr-fine-only flex items-center overflow-hidden transition-all duration-150',
                               showVolume ? 'ml-1 w-16 opacity-100' : 'w-0 opacity-0'
                             ),
                             children: jsx('input', {
@@ -1321,7 +1467,7 @@ function ScreeningVideoPlayer({
 
                       // Time readout
                       jsxs('span', {
-                        className: 'ml-1 text-[0.75rem] tabular-nums text-white/95',
+                        className: 'ml-1 whitespace-nowrap text-[0.75rem] tabular-nums text-white/95',
                         children: [
                           fmtPlayerTime(currentTime),
                           jsx('span', { className: 'mx-1 text-white/50', children: '/' }),
@@ -1341,7 +1487,7 @@ function ScreeningVideoPlayer({
                             onClick: onStampTime,
                             title: 'Stamp current time for feedback (S)',
                             'aria-label': 'Stamp current time',
-                            className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-amber-300',
+                            className: 'sr-ctrl flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-amber-300',
                             children: jsx(PlayerIcon, { path: PLAYER_ICONS.stamp, size: 16 }),
                           })
                         : null,
@@ -1352,7 +1498,7 @@ function ScreeningVideoPlayer({
                         'aria-label': 'Loop',
                         'aria-pressed': loop,
                         className: cn(
-                          'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                          'sr-wide-only sr-ctrl flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                           loop ? 'text-[#ff4d6d]' : 'text-white/80'
                         ),
                         children: jsx(PlayerIcon, { path: PLAYER_ICONS.loop, size: 17 }),
@@ -1369,12 +1515,12 @@ function ScreeningVideoPlayer({
                             title: 'Playback speed (< / >)',
                             'aria-label': 'Playback speed',
                             'aria-expanded': speedOpen,
-                            className: 'flex h-8 min-w-[2.5rem] items-center justify-center rounded px-1.5 text-[0.72rem] font-semibold tabular-nums hover:bg-white/15',
+                            className: 'sr-ctrl flex h-8 min-w-[2.5rem] items-center justify-center rounded px-1.5 text-[0.72rem] font-semibold tabular-nums hover:bg-white/15',
                             children: `${playbackRate}x`,
                           }),
                           speedOpen
                             ? jsx('div', {
-                                className: 'absolute bottom-10 right-0 z-20 flex flex-col rounded-md border border-white/15 bg-zinc-950/95 p-1 shadow-xl backdrop-blur',
+                                className: 'sr-speed absolute bottom-10 right-0 z-20 flex flex-col rounded-md border border-white/15 bg-zinc-950/95 p-1 shadow-xl backdrop-blur',
                                 children: PLAYER_RATES.map((r) =>
                                   jsx(
                                     'button',
@@ -1405,7 +1551,7 @@ function ScreeningVideoPlayer({
                             onClick: togglePip,
                             title: 'Picture-in-picture',
                             'aria-label': 'Picture-in-picture',
-                            className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
+                            className: 'sr-wide-only sr-fine-only sr-ctrl flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
                             children: jsx(PlayerIcon, { path: PLAYER_ICONS.pip, size: 18 }),
                           })
                         : null,
@@ -1416,7 +1562,7 @@ function ScreeningVideoPlayer({
                         'aria-label': 'Theater mode',
                         'aria-pressed': theater,
                         className: cn(
-                          'flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
+                          'sr-wide-only sr-fine-only sr-ctrl flex h-8 w-8 items-center justify-center rounded hover:bg-white/15',
                           theater ? 'text-[#ff4d6d]' : 'text-white/85 hover:text-white'
                         ),
                         children: jsx(PlayerIcon, { path: PLAYER_ICONS.theater, size: 18 }),
@@ -1426,7 +1572,7 @@ function ScreeningVideoPlayer({
                         onClick: toggleFullscreen,
                         title: isFullscreen ? 'Exit fullscreen (F)' : 'Fullscreen (F)',
                         'aria-label': isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
-                        className: 'flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
+                        className: 'sr-ctrl flex h-8 w-8 items-center justify-center rounded text-white/85 hover:bg-white/15 hover:text-white',
                         children: jsx(PlayerIcon, {
                           path: isFullscreen ? PLAYER_ICONS.fullscreenExit : PLAYER_ICONS.fullscreen,
                           size: 20,
@@ -1446,7 +1592,7 @@ function ScreeningVideoPlayer({
         className: 'flex flex-wrap items-center justify-between gap-2 border-t border-(--ui-stroke-secondary) bg-(--ui-bg-card) px-3 py-1.5 text-[0.7rem] text-(--ui-text-secondary)',
         children: [
           jsxs('span', {
-            className: 'truncate tabular-nums',
+            className: 'min-w-0 truncate tabular-nums',
             children: [
               rev.filename,
               ` · ${fmtBytes(rev.size)}`,
@@ -1455,7 +1601,7 @@ function ScreeningVideoPlayer({
             ],
           }),
           jsx('span', {
-            className: 'hidden text-[0.65rem] text-(--ui-text-tertiary) md:inline',
+            className: 'sr-wide-only sr-fine-only text-[0.65rem] text-(--ui-text-tertiary)',
             children: 'Space/K play · ←/→ 5s · J/L 10s · ,/. frame · M mute · F full · T theater',
           }),
         ],
@@ -1490,6 +1636,14 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   const [stampedTime, setStampedTime] = useState(null)
   const [formError, setFormError] = useState('')
   const mediaRef = useRef(null)
+  const swipeRef = useRef(null)
+  const [savedFor, setSavedFor] = useState(null)
+
+  // A note typed against one asset must never be filed against another.
+  useEffect(() => {
+    setNote('')
+    setSavedFor(null)
+  }, [asset.asset_id])
 
   useEffect(() => {
     setFallbackKey(null)
@@ -1502,6 +1656,24 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   const currentIdx = siblings.findIndex((a) => a.asset_id === asset.asset_id)
   const prevAsset = currentIdx > 0 ? siblings[currentIdx - 1] : null
   const nextAsset = currentIdx >= 0 && currentIdx < siblings.length - 1 ? siblings[currentIdx + 1] : null
+
+  const nextUnreviewed = siblings.find((a) => a.asset_id !== asset.asset_id && !a.latest_review) || null
+
+  // Swipe left/right between assets. Controls that use horizontal drags opt out.
+  const onTouchStart = (ev) => {
+    const busy = ev.touches.length > 1 || ev.target.closest?.('input, textarea, button, .sr-rail, .sr-pseudo-fs')
+    swipeRef.current = busy ? null : { x: ev.touches[0].clientX, y: ev.touches[0].clientY }
+  }
+  const onTouchEnd = (ev) => {
+    const from = swipeRef.current
+    swipeRef.current = null
+    if (!from || document.fullscreenElement) return
+    const dx = ev.changedTouches[0].clientX - from.x
+    const dy = ev.changedTouches[0].clientY - from.y
+    if (Math.abs(dx) < 70 || Math.abs(dx) < 2 * Math.abs(dy)) return
+    const target = dx < 0 ? nextAsset : prevAsset
+    if (target) onSelectAsset(target)
+  }
 
   // Keyboard navigation inside viewer (Left/Right for prev/next asset when not typing or inside video player)
   useEffect(() => {
@@ -1536,18 +1708,24 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   }, [revisions])
 
   const submitReview = useMutation({
-    mutationFn: (payload) => api('/reviews', { method: 'POST', body: payload }),
-    onSuccess: () => {
+    mutationFn: ({ body }) => api('/reviews', { method: 'POST', body }),
+    // The reviewer may have moved on before the save returns: `asset` is then
+    // the new one, and its form must be left alone.
+    onSuccess: (_data, { assetId }) => {
       haptic('success')
-      setNote('')
-      setStampedTime(null)
-      setFormError('')
+      if (assetId === asset.asset_id) {
+        setNote('')
+        setStampedTime(null)
+        setFormError('')
+        setSavedFor(assetId)
+      }
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')
-      queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(asset.asset_id) })
+      queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(assetId) })
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
       onMutated?.()
     },
-    onError: (e) => {
+    onError: (e, { assetId }) => {
+      if (assetId !== asset.asset_id) return host.notify?.({ kind: 'error', message: 'A review failed to save.' })
       setFormError(String(e?.message || e || 'Failed to save review'))
     },
   })
@@ -1559,7 +1737,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
       return
     }
     setFormError('')
-    submitReview.mutate({
+    submitReview.mutate({ assetId: asset.asset_id, body: {
       video_id: activeRev.id,
       version: activeRev.version,
       decision,
@@ -1567,7 +1745,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
       time_s: stampedTime,
       reviewer: reviewer.trim() || defaultReviewer || 'owner',
       source: 'hermes-desktop',
-    })
+    } })
   }
 
   const stampCurrentTime = () => {
@@ -1610,11 +1788,11 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     : ''
 
   return jsxs('div', {
-    className: 'flex h-full flex-col overflow-hidden',
+    className: 'sr-page flex flex-col overflow-hidden',
     children: [
       // Sub-header breadcrumb & prev/next controls
       jsxs('div', {
-        className: 'flex flex-wrap items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) px-4 py-2',
+        className: 'sr-head border-b border-(--ui-stroke-secondary) px-3 py-2',
         children: [
           jsxs('div', {
             className: 'flex min-w-0 items-center gap-2',
@@ -1639,7 +1817,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
             ],
           }),
           jsxs('div', {
-            className: 'flex items-center gap-1.5',
+            className: 'sr-actions',
             children: [
               siblings.length > 1
                 ? jsxs('div', {
@@ -1681,6 +1859,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                 ? jsxs(Button, {
                     variant: 'secondary',
                     size: 'sm',
+                    className: 'sr-fine-only',
                     onClick: () => _ctx?.os?.revealPath(activeRev.file_path),
                     children: [jsxs(Codicon, { name: 'folder-opened', size: '0.75rem' }), jsx('span', { children: t('revealFile') })],
                   })
@@ -1698,10 +1877,12 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
         ],
       }),
       // Body: Stage + Review rail
-      jsx(ScrollArea, {
-        className: 'flex-1',
+      jsx('div', {
+        className: 'sr-scroll',
+        onTouchStart,
+        onTouchEnd,
         children: jsxs('div', {
-          className: 'mx-auto grid max-w-6xl grid-cols-1 gap-4 p-4 lg:grid-cols-[minmax(0,1fr)_340px]',
+          className: 'sr-body sr-viewer',
           children: [
             // Left: Player + Revision strip + Notes
             jsxs('div', {
@@ -1878,6 +2059,24 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                         })
                       : null,
                     formError ? jsx('div', { className: 'text-xs text-destructive', children: formError }) : null,
+                    savedFor === asset.asset_id
+                      ? jsxs('div', {
+                          role: 'status',
+                          className: 'flex flex-wrap items-center justify-between gap-2 text-xs text-(--ui-text-secondary)',
+                          children: [
+                            jsx('span', { children: 'Review saved.' }),
+                            nextUnreviewed
+                              ? jsx(Button, {
+                                  type: 'button',
+                                  variant: 'outline',
+                                  size: 'sm',
+                                  onClick: () => onSelectAsset(nextUnreviewed),
+                                  children: 'Next to review →',
+                                })
+                              : null,
+                          ],
+                        })
+                      : null,
                     jsxs('div', {
                       className: 'grid grid-cols-2 gap-2 pt-0.5',
                       children: [
@@ -2031,10 +2230,10 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
   const kb = episode.kanban
 
   return jsxs('div', {
-    className: 'flex h-full flex-col overflow-hidden',
+    className: 'sr-page flex flex-col overflow-hidden',
     children: [
       jsxs('div', {
-        className: 'flex flex-wrap items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) px-4 py-2',
+        className: 'sr-head border-b border-(--ui-stroke-secondary) px-3 py-2',
         children: [
           jsxs('div', {
             className: 'flex min-w-0 items-center gap-2',
@@ -2077,14 +2276,14 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
           }),
         ],
       }),
-      jsx(ScrollArea, {
-        className: 'flex-1',
+      jsx('div', {
+        className: 'sr-scroll',
         children: jsxs('div', {
-          className: 'mx-auto max-w-6xl space-y-4 p-4',
+          className: 'sr-body space-y-4',
           children: [
             // Top summary + Gate + Kanban cards
             jsxs('div', {
-              className: 'grid grid-cols-1 gap-4 lg:grid-cols-2',
+              className: 'sr-two',
               children: [
                 // Episode Gate Approval card
                 jsxs('div', {
@@ -2311,7 +2510,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                       : 'Try clearing the status filter.',
                 })
               : jsx('div', {
-                  className: 'grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3',
+                  className: 'sr-cards',
                   children: assets.map((asset) =>
                     jsxs(
                       'button',
@@ -2450,6 +2649,11 @@ function ScreeningRoomPage() {
 
   const q = query.trim().toLowerCase()
 
+  // Newest asset still waiting on a decision.
+  const reviewQueue = allAssets
+    .filter((a) => !a.latest_review)
+    .sort((a, b) => (b.latest_modified || 0) - (a.latest_modified || 0))
+
   const filteredAssets = useMemo(() => {
     return allAssets.filter((a) => {
       if (statusFilter === 'open' && a.latest_review) return false
@@ -2549,14 +2753,14 @@ function ScreeningRoomPage() {
   const summary = snap?.summary || { project_count: 0, episode_count: 0, asset_count: 0, unreviewed_assets: 0, feedback_assets: 0, approved_assets: 0 }
 
   return jsxs('div', {
-    className: 'flex h-full flex-col overflow-hidden',
+    className: 'sr-page flex flex-col overflow-hidden',
     children: [
       // Header bar
       jsxs('div', {
-        className: 'flex flex-wrap items-center justify-between gap-2 border-b border-(--ui-stroke-secondary) px-4 py-2.5',
+        className: 'sr-head border-b border-(--ui-stroke-secondary) px-3 py-2.5',
         children: [
           jsxs('div', {
-            className: 'flex items-center gap-3',
+            className: 'flex flex-wrap items-center gap-3',
             children: [
               jsxs('div', {
                 className: 'flex items-center gap-1.5',
@@ -2581,37 +2785,40 @@ function ScreeningRoomPage() {
             ],
           }),
           jsxs('div', {
-            className: 'flex flex-wrap items-center gap-2',
+            className: 'sr-filters',
             children: [
               jsx(SearchField, {
                 value: query,
                 onChange: setQuery,
                 placeholder: 'Search projects, episodes, assets…',
-                containerClassName: 'w-52',
+                containerClassName: 'sr-search',
               }),
-              jsx(SegmentedControl, {
-                sizing: 'content',
-                value: statusFilter,
-                onChange: setStatusFilter,
-                options: [
-                  { id: 'all', label: t('all') },
-                  { id: 'open', label: `${t('needsReview')} (${summary.unreviewed_assets})` },
-                  { id: 'feedback', label: `${t('feedback')} (${summary.feedback_assets})` },
-                  { id: 'approved', label: `${t('approved')} (${summary.approved_assets})` },
-                ],
+              jsx('div', {
+                className: 'sr-segments',
+                children: jsx(SegmentedControl, {
+                  sizing: 'content',
+                  value: statusFilter,
+                  onChange: setStatusFilter,
+                  options: [
+                    { id: 'all', label: t('all') },
+                    { id: 'open', label: `${t('needsReview')} (${summary.unreviewed_assets})` },
+                    { id: 'feedback', label: `${t('feedback')} (${summary.feedback_assets})` },
+                    { id: 'approved', label: `${t('approved')} (${summary.approved_assets})` },
+                  ],
+                }),
               }),
               jsxs(Button, {
                 variant: 'outline',
                 size: 'sm',
                 disabled: syncMut.isPending,
                 onClick: () => syncMut.mutate(),
-                children: [jsxs(Codicon, { name: 'sync', size: '0.75rem' }), jsx('span', { children: t('syncKanban') })],
+                children: [jsxs(Codicon, { name: 'sync', size: '0.75rem' }), jsx('span', { className: 'sr-compact-label', children: t('syncKanban') })],
               }),
               jsxs(Button, {
                 variant: 'default',
                 size: 'sm',
                 onClick: () => $newEpisodeOpen.set(true),
-                children: [jsxs(Codicon, { name: 'add', size: '0.75rem' }), jsx('span', { children: t('newEpisode') })],
+                children: [jsxs(Codicon, { name: 'add', size: '0.75rem' }), jsx('span', { className: 'sr-compact-label', children: t('newEpisode') })],
               }),
               jsx(Tip, {
                 label: t('refresh'),
@@ -2628,11 +2835,31 @@ function ScreeningRoomPage() {
       }),
 
       // Main scrollable content
-      jsx(ScrollArea, {
-        className: 'flex-1',
-        children: jsx('div', {
-          className: 'mx-auto max-w-6xl space-y-6 p-4',
-          children:
+      jsx('div', {
+        className: 'sr-scroll',
+        children: jsxs('div', {
+          className: 'sr-body space-y-6',
+          children: [
+            reviewQueue.length > 0 && !q && statusFilter === 'all'
+              ? jsxs('button', {
+                  type: 'button',
+                  onClick: () => openAsset(reviewQueue[0]),
+                  className: 'flex w-full items-center justify-between gap-3 rounded-lg border border-(--ui-accent) bg-(--ui-bg-card) p-3 text-left',
+                  children: [
+                    jsxs('span', {
+                      className: 'min-w-0',
+                      children: [
+                        jsx('span', {
+                          className: 'block text-[0.6875rem] uppercase tracking-wide text-(--ui-text-tertiary)',
+                          children: `${reviewQueue.length} awaiting review · newest`,
+                        }),
+                        jsx('span', { className: 'block truncate text-sm font-medium text-(--ui-text-primary)', children: reviewQueue[0].title }),
+                      ],
+                    }),
+                    jsx('span', { className: 'shrink-0 text-sm font-semibold text-(--ui-accent)', children: 'Review →' }),
+                  ],
+                })
+              : null,
             view === 'projects'
               ? filteredProjects.length === 0
                 ? jsx(EmptyState, {
@@ -2678,7 +2905,7 @@ function ScreeningRoomPage() {
                             ],
                           }),
                           jsx('div', {
-                            className: 'grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3',
+                            className: 'sr-cards',
                             children: (proj.episodes || []).map((ep) =>
                               jsxs(
                                 'button',
@@ -2771,7 +2998,7 @@ function ScreeningRoomPage() {
                     description: 'Try adjusting the search text or status filter.',
                   })
                 : jsx('div', {
-                    className: 'grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3',
+                    className: 'sr-cards',
                     children: filteredAssets.map((asset) =>
                       jsxs(
                         'button',
@@ -2812,6 +3039,7 @@ function ScreeningRoomPage() {
                       )
                     ),
                   }),
+          ],
         }),
       }),
 
@@ -2993,6 +3221,7 @@ const plugin = {
   register(ctx) {
     ctx.i18n.register(LOCALES)
     ctx.onDispose(bindRuntime(ctx))
+    ctx.onDispose(installStyles())
 
     const invalidateAll = () => {
       try {

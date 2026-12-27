@@ -87,7 +87,10 @@ const sdkShim = `
   export const queryClient = { invalidateQueries: () => {} };
   export const useQueryClient = () => queryClient;
   export const useQuery = () => ({ data: globalThis.__sr.reviews, isLoading: false, isError: false, refetch: () => {} });
-  export const useMutation = () => ({ mutate: () => {}, isPending: false });
+  export const useMutation = (options) => {
+    globalThis.__sr.mutationOptions = options;
+    return globalThis.__sr.mutation?.(options) ?? { mutate: () => {}, isPending: false };
+  };
   export const KANBAN_CARD_AREAS = { badges: 'b' }, KEYBINDS_AREA = 'k', PALETTE_AREA = 'p', ROUTES_AREA = 'r',
     SIDEBAR_NAV_AREA = 'n', STATUSBAR_AREAS = { right: 's' }, TRANSCRIPT_DIRECTIVE_AREA = 't';
 `
@@ -431,4 +434,33 @@ test('disposing clears runtime state and relabelling drops old registrations', a
   assert.equal($selectedVideoId.get(), null)
   assert.equal(internals.$view.get(), 'projects')
   assert.deepEqual(internals.$kanbanBadges.get(), {})
+})
+
+for (const phone of [true, false]) {
+  test(`pressing play ${phone ? 'goes' : 'does not go'} fullscreen on a ${phone ? 'phone' : 'desktop'}`, async (t) => {
+    window.matchMedia = () => ({ matches: phone })
+    Object.defineProperty(window, 'screen', { configurable: true, value: { width: 390, height: 844 } })
+    let requests = 0
+    window.HTMLElement.prototype.requestFullscreen = async () => void (requests += 1)
+    t.after(() => {
+      delete window.matchMedia
+      delete window.HTMLElement.prototype.requestFullscreen
+    })
+    const ui = await mount([rev('r1')])
+    await ui.load()
+    await ui.click(ui.button('Play'))
+    assert.equal(ui.video().paused, false)
+    assert.equal(requests, phone ? 1 : 0)
+  })
+}
+
+test('a save that returns after moving on leaves the next asset alone', async (t) => {
+  let done
+  sdk.mutation = (options) => ({ mutate: (vars) => (done = () => sdk.mutationOptions.onSuccess(null, vars)), isPending: false })
+  t.after(() => delete sdk.mutation)
+  const ui = await mount([rev('r1')])
+  await ui.click(ui.byText('Approve'))
+  await ui.render({ ...ui.asset, asset_id: 'b' })
+  await act(async () => done())
+  assert.doesNotMatch(ui.container.textContent, /Review saved/)
 })

@@ -470,6 +470,7 @@
                         key: revision + ":" + active.id,
                         ref: mediaRef,
                         className: "hsr-tl-video",
+                        onPlay: playFullscreen,
                         src: mediaUrl,
                         controls: true,
                         playsInline: true,
@@ -608,6 +609,31 @@
     );
   }
 
+  const isPhone = () =>
+    Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches) &&
+    Math.min(window.screen.width, window.screen.height) <= 600;
+
+  // Phones play video fullscreen; iPhone Safari only offers the webkit video call.
+  function playFullscreen(ev) {
+    const video = ev.currentTarget;
+    if (!isPhone() || document.fullscreenElement) return;
+    try {
+      if (video.requestFullscreen) {
+        Promise.resolve(video.requestFullscreen())
+          .then(() => {
+            if (video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
+              return window.screen.orientation.lock("landscape");
+            }
+          })
+          .catch(() => {});
+      } else if (video.webkitEnterFullscreen) {
+        video.webkitEnterFullscreen();
+      }
+    } catch {
+      // refused (no user gesture or no metadata yet): keep playing inline
+    }
+  }
+
   function ScreeningRoomDashboardPage() {
     const [snap, setSnap] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -696,6 +722,13 @@
     useEffect(() => {
       if (activeAsset) loadReviews(activeAsset);
     }, [activeAsset, loadReviews]);
+
+    // A note typed against one asset or episode must never be filed against another.
+    useEffect(() => {
+      setNote("");
+      setStampedTime(null);
+      setFormErr("");
+    }, [selectedAssetId, selectedEpisode]);
 
     async function submitAssetReview(decision) {
       if (!activeRev) return;
@@ -830,7 +863,7 @@
               "div",
               { className: "hsr-media-stage" },
               activeRev.media_type === "video"
-                ? e("video", { key: activeRev.id + ":" + activeRev.version, ref: mediaRef, src: mediaUrl, controls: true, playsInline: true, preload: "metadata" })
+                ? e("video", { key: activeRev.id + ":" + activeRev.version, ref: mediaRef, src: mediaUrl, controls: true, playsInline: !(isPhone() && !document.documentElement.requestFullscreen), preload: "metadata", onPlay: playFullscreen })
                 : activeRev.media_type === "audio"
                   ? e("div", { style: { padding: 16, background: "transparent" } }, e("audio", { key: activeRev.id, ref: mediaRef, src: mediaUrl, controls: true, style: { width: "100%" } }))
                   : e("img", { src: mediaUrl, alt: activeRev.title || activeRev.filename })
