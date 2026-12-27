@@ -432,3 +432,21 @@ test('disposing clears runtime state and relabelling drops old registrations', a
   assert.equal(internals.$view.get(), 'projects')
   assert.deepEqual(internals.$kanbanBadges.get(), {})
 })
+
+for (const phone of [true, false]) {
+  test(`pressing play ${phone ? 'goes' : 'does not go'} fullscreen on a ${phone ? 'phone' : 'desktop'}`, async (t) => {
+    window.matchMedia = () => ({ matches: phone })
+    Object.defineProperty(window, 'screen', { configurable: true, value: { width: 390, height: 844 } })
+    let requests = 0
+    window.HTMLElement.prototype.requestFullscreen = async () => void (requests += 1)
+    t.after(() => {
+      delete window.matchMedia
+      delete window.HTMLElement.prototype.requestFullscreen
+    })
+    const ui = await mount([rev('r1')])
+    await ui.load()
+    await ui.click(ui.button('Play'))
+    assert.equal(ui.video().paused, false)
+    assert.equal(requests, phone ? 1 : 0)
+  })
+}

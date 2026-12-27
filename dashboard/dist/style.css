@@ -24,7 +24,7 @@
 
 .hsr-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
   gap: 12px;
 }
 
@@ -80,7 +80,7 @@
 
 @media (max-width: 960px) {
   .hsr-viewer-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -94,14 +94,17 @@
 .hsr-media-stage video {
   display: block;
   width: 100%;
-  max-height: 62vh;
+  height: auto;
+  max-height: 72vh;
+  max-height: 72dvh;
+  object-fit: contain;
   background: #000;
 }
 
 .hsr-media-stage img {
   display: block;
   max-width: 100%;
-  max-height: 62vh;
+  max-height: 72dvh;
   margin: 0 auto;
   object-fit: contain;
 }
@@ -141,7 +144,7 @@
 
 .hsr-two-col {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 14px;
 }
 /* --- Read-only assembly timeline (assembly/v1) --------------------------- */
@@ -345,4 +348,37 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* --- Small screens and touch ------------------------------------------- */
+.hsr-root,
+.hsr-viewer-grid > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hsr-media-stage video:fullscreen {
+  max-height: none;
+  height: 100%;
+}
+
+@media (pointer: coarse) {
+  .hsr-root button {
+    min-height: 40px;
+  }
+  .hsr-root input,
+  .hsr-root textarea {
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 640px) {
+  .hsr-root {
+    gap: 12px;
+  }
+  .hsr-toolbar-group input {
+    width: 100% !important;
+  }
+  .hsr-meta-row {
+    flex-wrap: wrap;
+  }
 }
