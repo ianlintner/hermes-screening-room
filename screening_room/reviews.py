@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS reviews (
     time_s REAL,
     reviewer TEXT NOT NULL DEFAULT 'owner',
     peer_ip TEXT NOT NULL DEFAULT 'desktop',
+    admitted_by_host INTEGER NOT NULL DEFAULT 0,
     client_key TEXT NOT NULL DEFAULT '',
     created_utc TEXT NOT NULL
 );
@@ -44,6 +45,7 @@ CREATE TABLE IF NOT EXISTS episode_reviews (
     note TEXT NOT NULL DEFAULT '',
     reviewer TEXT NOT NULL DEFAULT 'owner',
     peer_ip TEXT NOT NULL DEFAULT 'desktop',
+    admitted_by_host INTEGER NOT NULL DEFAULT 0,
     client_key TEXT NOT NULL DEFAULT '',
     created_utc TEXT NOT NULL
 );
@@ -75,6 +77,10 @@ def init_db(db_path: Path) -> Path:
         for table in ("reviews", "episode_reviews"):
             if "client_key" not in _table_columns(conn, table):
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN client_key TEXT NOT NULL DEFAULT ''")
+            if "admitted_by_host" not in _table_columns(conn, table):
+                # Existing rows predate host verification; never grandfather
+                # them into being able to resume work.
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN admitted_by_host INTEGER NOT NULL DEFAULT 0")
         conn.commit()
     try:
         os.chmod(db_path, 0o600)
@@ -94,7 +100,7 @@ def max_id(db_path: Path, table: str) -> int:
 
 def _verdict(row: sqlite3.Row) -> dict[str, Any]:
     # Older ledgers lack some columns.
-    return {"title": "", "reviewer": "owner", "note": "", "time_s": None, "client_key": "", **dict(row)}
+    return {"title": "", "reviewer": "owner", "note": "", "time_s": None, "client_key": "", "admitted_by_host": 0, **dict(row)}
 
 
 def rows_after(db_path: Path, table: str, after: int) -> list[dict[str, Any]]:
@@ -184,9 +190,12 @@ def list_reviews(
             return []
         rev_expr = "reviewer" if "reviewer" in cols else "'owner' AS reviewer"
         title_expr = "title" if "title" in cols else "'' AS title"
+        admitted_expr = "admitted_by_host" if "admitted_by_host" in cols else "0 AS admitted_by_host"
+        client_expr = "client_key" if "client_key" in cols else "'' AS client_key"
         rows = conn.execute(
             f"""
-            SELECT id, video_id, version, {title_expr}, decision, note, time_s, {rev_expr}, created_utc
+            SELECT id, video_id, version, {title_expr}, decision, note, time_s, {rev_expr}, created_utc,
+                   {admitted_expr}, {client_expr}
             FROM reviews
             {where}
             ORDER BY id DESC
@@ -223,9 +232,12 @@ def list_episode_reviews(
             return []
         rev_expr = "reviewer" if "reviewer" in cols else "'owner' AS reviewer"
         title_expr = "title" if "title" in cols else "'' AS title"
+        admitted_expr = "admitted_by_host" if "admitted_by_host" in cols else "0 AS admitted_by_host"
+        client_expr = "client_key" if "client_key" in cols else "'' AS client_key"
         rows = conn.execute(
             f"""
-            SELECT id, project_id, episode_id, {title_expr}, decision, note, {rev_expr}, created_utc
+            SELECT id, project_id, episode_id, {title_expr}, decision, note, {rev_expr}, created_utc,
+                   {admitted_expr}, {client_expr}
             FROM episode_reviews
             {where}
             ORDER BY id DESC
@@ -284,6 +296,7 @@ def add_review(
     source: str = "desktop",
     title: str = "",
     client_key: str = "",
+    host_admitted: bool = False,
 ) -> dict[str, Any]:
     init_db(db_path)
     dec, note_str, parsed_time, rev_str = validate_review_payload(
@@ -308,6 +321,8 @@ def add_review(
             values["peer_ip"] = source[:64]
         if "client_key" in cols:
             values["client_key"] = client_key[:200]
+        if "admitted_by_host" in cols:
+            values["admitted_by_host"] = 1 if host_admitted else 0
         col_names = list(values.keys())
         placeholders = ", ".join("?" for _ in col_names)
         cur = conn.execute(
@@ -326,6 +341,7 @@ def add_review(
         "time_s": parsed_time,
         "reviewer": rev_str,
         "client_key": client_key[:200],
+        "admitted_by_host": bool(host_admitted),
         "created_utc": created,
     }
 
@@ -342,6 +358,7 @@ def add_episode_review(
     title: str = "",
     gate_card_id: str | None = None,
     client_key: str = "",
+    host_admitted: bool = False,
 ) -> dict[str, Any]:
     init_db(db_path)
     dec, note_str, _, rev_str = validate_review_payload(
@@ -367,6 +384,8 @@ def add_episode_review(
             values["peer_ip"] = source[:64]
         if "client_key" in cols:
             values["client_key"] = client_key[:200]
+        if "admitted_by_host" in cols:
+            values["admitted_by_host"] = 1 if host_admitted else 0
         col_names = list(values.keys())
         placeholders = ", ".join("?" for _ in col_names)
         cur = conn.execute(
@@ -384,5 +403,6 @@ def add_episode_review(
         "note": note_str,
         "reviewer": rev_str,
         "client_key": client_key[:200],
+        "admitted_by_host": bool(host_admitted),
         "created_utc": created,
     }

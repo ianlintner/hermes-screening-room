@@ -339,6 +339,34 @@ class ScreeningRoomTests(unittest.TestCase):
         request.state.native_http_principal = {"capabilities": ["http:owner"]}
         self.assertTrue(plugin_api._owner_admitted(request))
 
+    def test_http_review_without_host_state_is_not_owner_admitted(self) -> None:
+        """The HTTP edge is the only place that can set host admission."""
+        from screening_room import config, publisher, reviews
+
+        cfg = config.load_screening_config()
+        source = self.tmp / "admission-cut.mp4"
+        source.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        published = publisher.publish_asset_file(
+            cfg, source_path=source, project_id="demo", episode_id="ep01",
+            asset_slug="admission-cut", title="Admission Cut", note="First pass.",
+        )
+        _load_router()
+        api = sys.modules["hermes_screening_room_api"]
+        app = FastAPI()
+        app.include_router(api.router, prefix="/api/plugins/screening-room")
+        client = TestClient(app)
+        with mock.patch.object(api, "_cfg", return_value=cfg), mock.patch.object(api, "_owner_admitted", return_value=False):
+            response = client.post(
+                "/api/plugins/screening-room/reviews",
+                json={
+                    "video_id": published["video_id"], "version": published["version"],
+                    "decision": "approved", "reviewer": "random viewer",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        row = reviews.list_reviews(cfg.reviews_db, video_id=published["video_id"])[0]
+        self.assertFalse(row["admitted_by_host"])
+
     def test_review_follow_up_falls_back_to_saved_action(self) -> None:
         """A second lookup (or a slow dispatcher) still reports the Kanban card."""
         _load_router()  # loads dashboard/plugin_api.py as hermes_screening_room_api

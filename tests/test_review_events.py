@@ -15,6 +15,9 @@ import unittest
 from typing import Any
 from unittest import mock
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
 from test_screening_room import _load_plugin_module
 
 
@@ -115,6 +118,7 @@ class ReviewEventTests(unittest.TestCase):
         )
         (self.video_id, (_, meta)), = catalog.scan_catalog(self.cfg).items()
         self.version = meta["version"]
+        self.meta = meta
         self.kb = FakeKanban()
         self.kb._home = str(root)
         package = types.ModuleType("hermes_cli")
@@ -133,11 +137,11 @@ class ReviewEventTests(unittest.TestCase):
         self.addCleanup(gate.stop)
         self.events.ensure_cursor(self.cfg)
 
-    def review(self, decision: str = "approved", note: str = "", reviewer: str = "owner", time_s=None, client_key: str = "", source: str | None = None) -> None:
+    def review(self, decision: str = "approved", note: str = "", reviewer: str = "owner", time_s=None, client_key: str = "", source: str = "hermes-ui", host_admitted: bool = True) -> None:
         self.reviews.add_review(
             self.cfg.reviews_db, video_id=self.video_id, version=self.version, decision=decision, note=note,
             reviewer=reviewer, time_s=time_s, client_key=client_key,
-            source=source if source is not None else self.events.OWNER_ADMITTED,
+            source=source, host_admitted=host_admitted,
         )
 
     def test_approval_creates_one_card(self) -> None:
@@ -224,20 +228,78 @@ class ReviewEventTests(unittest.TestCase):
         self.review(note="Another", reviewer="someone else")
         self.assertEqual(len(self.events.process(self.cfg)), 1)
 
-    def publisher(self, reason: str, title: str = "Cut", status: str = "scheduled") -> None:
+    def publisher(self, reason: str, title: str = "Cut", status: str = "scheduled", cfg=None) -> None:
         self.kb.card("t_pub", status, title=title)
         self.kb.reasons["t_pub"] = reason
-        self.events.record_origin(self.cfg, self.video_id, board="board", task_id="t_pub")
+        self.events.record_origin(cfg or self.cfg, self.video_id, board="board", task_id="t_pub")
 
-    def test_unauthenticated_review_cannot_resume_publisher(self) -> None:
+    def test_forged_source_or_out_of_band_writer_cannot_resume_publisher(self) -> None:
         self.publisher(self.events._review_reason(self.video_id))
-        self.review(source="unauthenticated")
+        # A direct DB writer can set any provenance string; it is not a credential.
+        self.review(source="owner-admitted", host_admitted=False)
         (action,) = self.events.process(self.cfg)
         self.assertEqual(action["action"], "created")
         self.assertEqual(self.kb.tasks["t_pub"].status, "scheduled")
-        self.review(source=self.events.OWNER_ADMITTED)
+        # Only the dedicated host-verified column can resume work.
+        self.review(host_admitted=True)
         (action,) = self.events.process(self.cfg)
         self.assertEqual((action["action"], action["task_id"]), ("resumed", "t_pub"))
+
+    def test_http_post_without_host_state_creates_follow_up_and_no_admission(self) -> None:
+        """End-to-end: the HTTP edge writes the dedicated host-admission flag."""
+        import importlib.util
+        from pathlib import Path as _Path
+
+        api_path = _Path(__file__).resolve().parent.parent / "dashboard" / "plugin_api.py"
+        spec = importlib.util.spec_from_file_location("hermes_screening_room_api_test", api_path)
+        assert spec and spec.loader
+        api = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(api)
+        app = FastAPI()
+        app.include_router(api.router, prefix="/api/plugins/screening-room")
+        client = TestClient(app)
+        modules = (
+            sys.modules["hermes_screening_room_plugin.screening_room.config"],
+            self.reviews,
+            sys.modules["hermes_screening_room_plugin.screening_room.kanban_sync"],
+            sys.modules["hermes_screening_room_plugin.screening_room.catalog"],
+        )
+        with mock.patch.object(api, "_cfg", return_value=self.cfg), mock.patch.object(
+            api, "_load_core", return_value=modules
+        ), mock.patch.object(api, "_owner_admitted", return_value=False):
+            response = client.post(
+                "/api/plugins/screening-room/reviews",
+                json={
+                    "video_id": self.video_id, "version": self.version,
+                    "decision": "approved", "reviewer": "anyone",
+                    "source": "owner-admitted",  # forged provenance, not a credential
+                },
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["followup"]["action"], "created")
+        row = self.reviews.list_reviews(self.cfg.reviews_db, video_id=self.video_id)[0]
+        self.assertFalse(row["admitted_by_host"])
+
+    def test_legacy_rows_are_not_grandfathered_into_owner_admission(self) -> None:
+        legacy = self.cfg.hermes_home / "legacy.sqlite3"
+        with sqlite3.connect(legacy) as conn:
+            conn.execute(
+                """CREATE TABLE reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT NOT NULL, version TEXT NOT NULL,
+                    decision TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', time_s REAL,
+                    reviewer TEXT NOT NULL DEFAULT 'owner', peer_ip TEXT NOT NULL DEFAULT 'desktop',
+                    created_utc TEXT NOT NULL)"""
+            )
+            conn.execute(
+                "INSERT INTO reviews (video_id, version, decision, note, created_utc) VALUES (?, ?, 'approved', '', '2026-01-01T00:00:00Z')",
+                (self.video_id, self.version),
+            )
+        self.reviews.init_db(legacy)
+        legacy_cfg = dataclasses.replace(self.cfg, reviews_db=legacy)
+        self.publisher(self.events._review_reason(self.video_id), cfg=legacy_cfg)
+        (action,) = self.events.process(legacy_cfg)
+        self.assertEqual(action["action"], "created")
+        self.assertEqual(self.kb.tasks["t_pub"].status, "scheduled")
 
     def test_resumes_the_publisher_waiting_on_this_revision(self) -> None:
         self.publisher(self.events._review_reason(self.video_id))
@@ -378,7 +440,7 @@ class ReviewEventTests(unittest.TestCase):
             with mock.patch.object(self.reviews, "utc_now", return_value=at):
                 self.reviews.add_episode_review(
                     self.cfg.reviews_db, project_id="show", episode_id="ep1", decision="approved",
-                    source=self.events.OWNER_ADMITTED, client_key=key,
+                    source="hermes-ui", client_key=key, host_admitted=True,
                 )
 
         approve("2026-01-01T10:00:00Z")

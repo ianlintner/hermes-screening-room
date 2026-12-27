@@ -29,8 +29,6 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024
-# Mirrors review_events.OWNER_ADMITTED; the ledger stores this in peer_ip.
-OWNER_ADMITTED = "owner-admitted"
 log = logging.getLogger(__name__)
 
 
@@ -420,9 +418,10 @@ async def post_review(request: Request, body: dict[str, Any] = Body(...)) -> dic
             note=body.get("note", ""),
             time_s=body.get("time_s"),
             reviewer=_reviewer_from(body, cfg),
-            source=OWNER_ADMITTED if _owner_admitted(request) else "unauthenticated",
+            source=str(body.get("source") or "hermes-ui"),
             title=meta.get("title", ""),
             client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
+            host_admitted=_owner_admitted(request),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -482,10 +481,11 @@ async def post_episode_review(request: Request, body: dict[str, Any] = Body(...)
             decision=body.get("decision"),
             note=body.get("note", ""),
             reviewer=_reviewer_from(body, cfg),
-            source=OWNER_ADMITTED if _owner_admitted(request) else "unauthenticated",
+            source=str(body.get("source") or "hermes-ui"),
             title=ep_match.get("title", ""),
             gate_card_id=((ep_match.get("kanban") or {}).get("gate_card") or {}).get("id"),
             client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
+            host_admitted=_owner_admitted(request),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

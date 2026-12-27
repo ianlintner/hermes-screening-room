@@ -49,9 +49,9 @@ LIMITS = (
     "It covers only the named version. Leave OWNER HOLD cards alone."
 )
 
-# The API stores an owner-admission marker in peer_ip from host-computed
-# request state; a reviewer name is display data and never a credential.
-OWNER_ADMITTED = "owner-admitted"
+# Host verification is a dedicated ledger column (admitted_by_host), written
+# only by the authenticated request path; provenance strings like peer_ip and
+# reviewer are untrusted display data and never gate work.
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 MARKDOWN_CHARS = re.compile(r"([\\`*_\[\]<>#|])")
 
@@ -514,7 +514,10 @@ def _handle(
     if kb is None:
         raise RuntimeError("host Kanban library is unavailable")
     origin = _read(_origins_path(cfg)).get(video_id) or {}
-    admitted = str(row.get("peer_ip") or "").strip() == OWNER_ADMITTED
+    try:
+        admitted = int(row.get("admitted_by_host") or 0) == 1
+    except (TypeError, ValueError):
+        admitted = False
     source_id = str(origin.get("task_id") or "") if origin.get("board") == board else ""
     verdict = "Approved" if row["decision"] == "approved" else "Changes requested"
     label = (row.get("title") or episode_id).strip()
