@@ -1,13 +1,16 @@
 """End-to-end test suite for Hermes Screening Room plugin."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -37,6 +40,7 @@ def _load_router():
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod.router
 
@@ -301,6 +305,38 @@ class ScreeningRoomTests(unittest.TestCase):
         self.assertEqual(ok_ep.status_code, 200)
         ep_data = client.get("/api/plugins/screening-room/episodes?project=demo&episode=ep01").json()
         self.assertEqual(ep_data["gate_decision"], "approved")
+
+    def test_review_requires_an_explicit_revision_version(self) -> None:
+        from screening_room import config, publisher
+
+        cfg = config.load_screening_config()
+        src = self.tmp / "clip.mp4"
+        src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        pub = publisher.publish_asset_file(
+            cfg, source_path=src, project_id="demo", episode_id="ep01", asset_slug="clip"
+        )
+        app = FastAPI()
+        app.include_router(_load_router(), prefix="/api/plugins/screening-room")
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/plugins/screening-room/reviews",
+                json={"video_id": pub["video_id"], "decision": "approved"},
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("version is required", response.json()["detail"])
+
+    def test_review_follow_up_falls_back_to_saved_action(self) -> None:
+        """A second lookup (or a slow dispatcher) still reports the Kanban card."""
+        _load_router()  # loads dashboard/plugin_api.py as hermes_screening_room_api
+        plugin_api = sys.modules["hermes_screening_room_api"]
+
+        action = {"action": "created", "task_id": "t_1", "board": "b", "table": "reviews", "review_id": 7}
+        events = mock.MagicMock()
+        events.process.return_value = []
+        events.action_for.return_value = action
+        found = asyncio.run(plugin_api._follow_up(events, object(), "reviews", 7))
+        self.assertEqual(found, action)
+        events.action_for.assert_called_once_with(mock.ANY, "reviews", 7)
 
     def test_plugin_register_surface(self) -> None:
         plugin_mod = _load_plugin_module()

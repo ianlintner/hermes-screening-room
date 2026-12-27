@@ -30,7 +30,7 @@ Publish rendered video, audio, or image cuts into the Screening Room DAM, inspec
    - `asset_slug`: stable slug shared across revisions (e.g. `main-cut`, `intro-audio`, `hero-thumb`).
    - `title`: clear human title.
    - `note`: brief summary of what changed in this revision.
-   - A Kanban worker that cannot go on without the verdict follows the returned `to_wait_for_verdict`: check for a verdict, then `kanban_schedule` (not `kanban_block`, which goes to triage the second time) with no `until`. Only a park whose reason names that `video_id` is resumed by the verdict; any other parked card is left alone and a follow-up card is created instead.
+   - A Kanban worker that cannot go on without the verdict follows the returned `to_wait_for_verdict` (only emitted when review events are enabled and this episode is linked to the worker's board): check for a verdict, then `kanban_schedule` (not `kanban_block`, which goes to triage the second time) **with the returned `until` deadline**. On each wake-up, check the ledger again; if there is still no verdict, park again with a fresh short deadline so a verdict processed between checks is never stranded. Only a park whose reason is the returned `SCREENING_ROOM_REVIEW:<video_id>` marker is resumed by that verdict; cards parked for any other reason — including `OWNER HOLD` — are left alone and a follow-up card is created instead. A verdict is work, never a publish order.
 3. Paste the returned `directive` (`::screening{project="..." episode="..." asset="..." video="..."}`) into your reply to the reviewer.
 
 ### Check Gate Readiness Before Shipping

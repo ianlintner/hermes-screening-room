@@ -79,10 +79,16 @@ async def _follow_up(events: Any, cfg: Any, table: str, review_id: int) -> dict[
     """Hand the saved verdict to Kanban now. The review stands even if this fails."""
     try:
         actions = await asyncio.to_thread(events.process, cfg)
+        found = next((a for a in actions if a["table"] == table and a["review_id"] == review_id), None)
+        return found or events.action_for(cfg, table, review_id)
     except Exception:
         log.warning("screening-room: review follow-up failed", exc_info=True)
         return None
-    return next((a for a in actions if a["table"] == table and a["review_id"] == review_id), None)
+
+
+def _reviewer_from(body: dict[str, Any], cfg: Any) -> str:
+    """A display name is data, not proof of release authority."""
+    return str(body.get("reviewer") or cfg.default_reviewer).strip()[:120] or cfg.default_reviewer
 
 
 class _EventHub:
@@ -369,6 +375,10 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     version = str(body.get("version") or "").strip()
     if not video_id:
         raise HTTPException(status_code=400, detail="video_id is required")
+    if not version:
+        # The verdict must name the bytes the reviewer actually saw; stamping
+        # the current version here would let an old approval act on new bytes.
+        raise HTTPException(status_code=400, detail="version is required for a media review")
 
     cat = await asyncio.to_thread(catalog_mod.scan_catalog, cfg)
     item = cat.get(video_id)
@@ -391,7 +401,7 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             decision=body.get("decision"),
             note=body.get("note", ""),
             time_s=body.get("time_s"),
-            reviewer=body.get("reviewer") or cfg.default_reviewer,
+            reviewer=_reviewer_from(body, cfg),
             source=str(body.get("source") or "hermes-ui"),
             title=meta.get("title", ""),
         )
@@ -452,7 +462,7 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
             episode_id=episode_id,
             decision=body.get("decision"),
             note=body.get("note", ""),
-            reviewer=body.get("reviewer") or cfg.default_reviewer,
+            reviewer=_reviewer_from(body, cfg),
             source=str(body.get("source") or "hermes-ui"),
             title=ep_match.get("title", ""),
             gate_card_id=((ep_match.get("kanban") or {}).get("gate_card") or {}).get("id"),

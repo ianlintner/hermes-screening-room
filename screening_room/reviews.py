@@ -89,7 +89,7 @@ def max_id(db_path: Path, table: str) -> int:
 
 def _verdict(row: sqlite3.Row) -> dict[str, Any]:
     # Older ledgers lack some columns.
-    return {"title": "", "reviewer": "owner", "note": "", **dict(row)}
+    return {"title": "", "reviewer": "owner", "note": "", "time_s": None, **dict(row)}
 
 
 def rows_after(db_path: Path, table: str, after: int) -> list[dict[str, Any]]:

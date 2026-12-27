@@ -18,6 +18,7 @@ Human-owner creative gate invariant:
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -196,13 +197,26 @@ def register(ctx: Any) -> None:
             )
             if res.get("video_id"):
                 _record_origin(cfg, res["video_id"])
-                if os.environ.get("HERMES_KANBAN_TASK"):
-                    # schedule, not block: a second block on one card is routed to triage,
-                    # which would break publish, feedback, republish.
-                    res["to_wait_for_verdict"] = (
-                        f"First screening_list_reviews(video_id='{res['video_id']}'); if it has no verdict yet: "
-                        f"kanban_schedule(reason='Screening Room review of {res['video_id']}') with no `until`."
-                    )
+                board_target = os.environ.get("HERMES_KANBAN_BOARD") or ""
+                if cfg.review_events and board_target and os.environ.get("HERMES_KANBAN_TASK"):
+                    projects = kanban_sync.load_projects(cfg.library_root)
+                    manifests = kanban_sync.load_episode_manifests(cfg.library_root, projects)
+                    episode_meta = manifests.get((project_id, episode_id), {})
+                    project_meta = next((p for p in projects if p["project_id"] == project_id), {})
+                    linked = episode_meta.get("kanban_board") or project_meta.get("kanban_board")
+                    if linked == board_target:
+                        # A deadline guarantees the dispatcher revisits the card,
+                        # even when a verdict is processed between the ledger
+                        # check and the park. Schedule, not block: a second block
+                        # routes to triage and would break publish/feedback.
+                        until = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+                        reason = f"{review_events.REVIEW_MARK}{res['video_id']}"
+                        res["to_wait_for_verdict"] = (
+                            f"Call screening_list_reviews(video_id='{res['video_id']}') first. If there is no verdict, "
+                            f"kanban_schedule(reason='{reason}', until='{until}'); when the deadline wakes the card, "
+                            "check the ledger again and re-park with a fresh deadline while you wait. "
+                            "Only a park that names this video_id is resumed by its verdict."
+                        )
             _emit_desktop_update(
                 "updated",
                 {"reason": "asset_published", "project_id": project_id, "episode_id": episode_id},
