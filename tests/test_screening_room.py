@@ -337,7 +337,8 @@ class ScreeningRoomTests(unittest.TestCase):
                 "screening_sync_kanban",
             },
         )
-        self.assertEqual(len(hooks), 5)
+        self.assertEqual(len(hooks), 6)
+        self.assertEqual(hooks.count("on_kanban_dispatch_tick"), 2)
         self.assertEqual(len(skills), 1)
         self.assertEqual(len(clis), 1)
 

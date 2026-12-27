@@ -1610,6 +1610,13 @@ function ScreeningVideoPlayer({
   })
 }
 
+function notifyFollowUp(review) {
+  const followup = review?.followup
+  if (!followup) return
+  const verb = followup.action === 'resumed' ? 'resumed' : 'created'
+  host.notify?.({ kind: 'success', message: `Sent to Kanban: ${verb} card ${followup.task_id} on ${followup.board}.` })
+}
+
 function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack, onSelectAsset, onMutated }) {
   const connectionId = useValue(host.state.connectionId)
   const profile = useValue(host.state.profile)
@@ -1711,8 +1718,9 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     mutationFn: ({ body }) => api('/reviews', { method: 'POST', body }),
     // The reviewer may have moved on before the save returns: `asset` is then
     // the new one, and its form must be left alone.
-    onSuccess: (_data, { assetId }) => {
+    onSuccess: (data, { assetId }) => {
       haptic('success')
+      notifyFollowUp(data)
       if (assetId === asset.asset_id) {
         setNote('')
         setStampedTime(null)
@@ -2192,8 +2200,9 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
 
   const gateMut = useMutation({
     mutationFn: (payload) => api('/episode-reviews', { method: 'POST', body: payload }),
-    onSuccess: () => {
+    onSuccess: (data) => {
       haptic('success')
+      notifyFollowUp(data)
       setGateNote('')
       setGateErr('')
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')

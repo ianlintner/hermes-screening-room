@@ -78,6 +78,42 @@ def init_db(db_path: Path) -> Path:
     return db_path
 
 
+def max_id(db_path: Path, table: str) -> int:
+    if not db_path.is_file():
+        return 0
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, table):
+            return 0
+        return int(conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}").fetchone()[0])
+
+
+def _verdict(row: sqlite3.Row) -> dict[str, Any]:
+    # Older ledgers lack some columns.
+    return {"title": "", "reviewer": "owner", "note": "", **dict(row)}
+
+
+def rows_after(db_path: Path, table: str, after: int) -> list[dict[str, Any]]:
+    """Verdicts newer than *after*, oldest first. *table* is a fixed internal name."""
+    if not db_path.is_file():
+        return []
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, table):
+            return []
+        rows = conn.execute(f"SELECT * FROM {table} WHERE id > ? ORDER BY id LIMIT 100", (after,)).fetchall()
+    return [_verdict(r) for r in rows]
+
+
+def previous_verdict(db_path: Path, table: str, row: dict[str, Any]) -> dict[str, Any] | None:
+    keys = ("video_id", "version") if table == "reviews" else ("project_id", "episode_id")
+    where = " AND ".join(f"{k} = ?" for k in keys)
+    with closing(_connect(db_path)) as conn:
+        found = conn.execute(
+            f"SELECT * FROM {table} WHERE {where} AND id < ? ORDER BY id DESC LIMIT 1",
+            (*(row[k] for k in keys), row["id"]),
+        ).fetchone()
+    return _verdict(found) if found else None
+
+
 def latest_asset_decisions(db_path: Path) -> dict[tuple[str, str], str]:
     if not db_path.is_file():
         return {}

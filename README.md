@@ -4,6 +4,15 @@ A private media review and approval room plugin for **Hermes Desktop**, **Hermes
 
 Organize rendered **video**, **audio**, and **image** deliverables into **Projects → Episodes / Gates → Assets → Revisions**, review cuts with timestamped feedback in an append-only SQLite ledger, surface inline review cards in chat (`::screening{...}`), and enrich episodes with strictly read-only **Hermes Kanban** pipeline state.
 
+## Verdicts become work
+
+When you approve or send feedback on an episode whose project has a `kanban_board`, Screening Room hands it to Kanban at once:
+
+- If the card that published the revision is blocked with that revision's `video_id` in its block reason, it gets the verdict as a comment and is unblocked. Cards parked for any other reason are left alone.
+- Otherwise a follow-up card is created for `review_assignee` (default `default`), and the episode's gate card gets a comment. The chat or card that published the revision is notified when it finishes.
+
+`OWNER HOLD` cards are never unblocked, and a follow-up card is not a publish order. Verdicts saved while the backend could not act are picked up on the next dispatcher tick. Set `review_events: false` to turn this off.
+
 ## Highlights
 
 - **Native Hermes Desktop surface (`desktop/plugin.js`)**: Single-file uncompiled ESM built purely on `@hermes/plugin-sdk` primitives and `--ui-*` design tokens — adapts automatically to Classic and Portal Redesign shells as well as Light, Dark, and custom themes.

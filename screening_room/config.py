@@ -100,6 +100,8 @@ class ScreeningConfig:
     default_reviewer: str
     auto_sync_kanban: bool
     scan_legacy_globs: bool
+    review_events: bool = True
+    review_assignee: str = "default"
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +112,8 @@ class ScreeningConfig:
             "default_reviewer": self.default_reviewer,
             "auto_sync_kanban": self.auto_sync_kanban,
             "scan_legacy_globs": self.scan_legacy_globs,
+            "review_events": self.review_events,
+            "review_assignee": self.review_assignee,
         }
 
 
@@ -131,6 +135,8 @@ def load_screening_config(overrides: Mapping[str, Any] | None = None) -> Screeni
         "default_reviewer": os.environ.get("HERMES_SCREENING_DEFAULT_REVIEWER"),
         "auto_sync_kanban": os.environ.get("HERMES_SCREENING_AUTO_SYNC_KANBAN"),
         "scan_legacy_globs": os.environ.get("HERMES_SCREENING_SCAN_LEGACY_GLOBS"),
+        "review_events": os.environ.get("HERMES_SCREENING_REVIEW_EVENTS"),
+        "review_assignee": os.environ.get("HERMES_SCREENING_REVIEW_ASSIGNEE"),
     }
     for k, v in env_map.items():
         if v is not None and v.strip() != "":
@@ -156,4 +162,6 @@ def load_screening_config(overrides: Mapping[str, Any] | None = None) -> Screeni
         default_reviewer=default_reviewer,
         auto_sync_kanban=auto_sync_kanban,
         scan_legacy_globs=scan_legacy_globs,
+        review_events=_as_bool(merged.get("review_events"), True),
+        review_assignee=str(merged.get("review_assignee") or "default").strip() or "default",
     )

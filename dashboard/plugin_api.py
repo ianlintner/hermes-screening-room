@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import importlib.util
+import logging
 from pathlib import Path
 import re
 import sys
@@ -27,6 +29,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024
+log = logging.getLogger(__name__)
 
 
 def _load_core():
@@ -57,6 +60,29 @@ def _load_core():
         return sys.modules[full]
 
     return _sub("config"), _sub("reviews"), _sub("kanban_sync"), _sub("catalog")
+
+
+def _review_events(cfg: Any) -> Any:
+    _load_core()
+    name = "hermes_screening_room_core.review_events"
+    if name not in sys.modules:
+        importlib.import_module(name)
+    mod = sys.modules[name]
+    try:
+        mod.ensure_cursor(cfg)  # before the write, so the new verdict counts as new
+    except Exception:
+        log.warning("screening-room: review event cursor setup failed", exc_info=True)
+    return mod
+
+
+async def _follow_up(events: Any, cfg: Any, table: str, review_id: int) -> dict[str, Any] | None:
+    """Hand the saved verdict to Kanban now. The review stands even if this fails."""
+    try:
+        actions = await asyncio.to_thread(events.process, cfg)
+    except Exception:
+        log.warning("screening-room: review follow-up failed", exc_info=True)
+        return None
+    return next((a for a in actions if a["table"] == table and a["review_id"] == review_id), None)
 
 
 class _EventHub:
@@ -355,6 +381,7 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             detail="Media file changed on disk; reload before submitting review.",
         )
 
+    events = _review_events(cfg)
     try:
         row = await asyncio.to_thread(
             reviews_mod.add_review,
@@ -381,7 +408,8 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             "decision": row["decision"],
         },
     )
-    return row
+    followup = await _follow_up(events, cfg, "reviews", row["id"])
+    return {**row, "followup": followup}
 
 
 @router.get("/episode-reviews")
@@ -415,6 +443,7 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
     if not ep_match:
         raise HTTPException(status_code=404, detail="Episode not found")
 
+    events = _review_events(cfg)
     try:
         row = await asyncio.to_thread(
             reviews_mod.add_episode_review,
@@ -435,7 +464,8 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
         "episode_review.created",
         {"project_id": project_id, "episode_id": episode_id, "decision": row["decision"]},
     )
-    return row
+    followup = await _follow_up(events, cfg, "episode_reviews", row["id"])
+    return {**row, "followup": followup}
 
 
 @router.post("/sync-kanban")
