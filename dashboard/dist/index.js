@@ -262,12 +262,13 @@
     return Badge ? e(Badge, { variant: "default" }, text) : e("span", { style: { fontSize: 11, fontWeight: 600 } }, text);
   }
 
-  // Status filter for the Projects grid: an episode counts as closed only
-  // when it has closed assets, and feedback still wins over a gate approval.
+  // Status filter for the Projects grid: a late cut is new work, so it stays
+  // in Open even when an earlier gate approval or release covered the rest.
+  // This mirrors the Desktop filter so both surfaces agree.
   function episodeMatchesFilter(ep, filter) {
     if (filter === "all") return true;
     if (filter === "closed") return !!ep.closed_assets;
-    if (filter === "open") return ep.unreviewed_assets > 0 && !(ep.gate_decision || ep.release);
+    if (filter === "open") return ep.unreviewed_assets > 0;
     if (filter === "feedback") return ep.feedback_assets > 0 || gateFeedbackOpen(ep);
     if (filter === "approved") return ep.gate_decision === "approved" || ep.approved_assets > 0;
     return true;

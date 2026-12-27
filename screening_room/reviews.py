@@ -162,15 +162,46 @@ def resolve_asset_review(
             if found is not None:
                 return found
     # Only fall back for a video with no exact match: an orphaned feedback
-    # record is better than silently losing a request for changes.
+    # record is better than silently losing a request for changes. A plain
+    # copy keeps the byte count and only changes mtime, so keep that narrow
+    # case. A genuinely new cut at the same path has a different size and is
+    # new work: it must not inherit the previous cut's feedback. Never reach
+    # past a newer decision either: a later approval settled the older note.
+    expected_size = asset.get("latest_size")
+    if expected_size is not None:
+        try:
+            expected_size = int(expected_size)
+        except (TypeError, ValueError):
+            expected_size = None
     candidates = []
-    for (vid, _), row in reviews.items():
+    for (vid, version), row in reviews.items():
         if vid != video_id:
             continue
         decision = row.get("decision") if isinstance(row, dict) else row
-        if decision == "feedback":
-            candidates.append(row)
-    return candidates[-1] if candidates else None
+        if decision != "feedback":
+            continue
+        if expected_size is not None:
+            size_part = str(version).rsplit("-", 1)[-1]
+            try:
+                if int(size_part, 16) != expected_size:
+                    continue
+            except (TypeError, ValueError):
+                continue
+        candidates.append((str(version), row))
+    if not candidates:
+        return None
+    # Ledger versions are hex mtime fingerprints, so their sort order is the
+    # order the files were stamped. Prefer the most recent matching feedback
+    # and drop it if any approved decision for this video came later.
+    candidates.sort(key=lambda pair: pair[0])
+    version, newest = candidates[-1]
+    for (vid, other_version), row in reviews.items():
+        if vid != video_id or str(other_version) <= version:
+            continue
+        decision = row.get("decision") if isinstance(row, dict) else row
+        if decision == "approved":
+            return None
+    return newest
 
 
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:

@@ -413,8 +413,13 @@ def build_hierarchy(
     """Build complete DAM snapshot: flat revisions, grouped assets, projects, and episodes."""
     if cat is None:
         cat = scan_catalog(cfg)
-    latest_asset_map = reviews.latest_asset_decisions(cfg.reviews_db)
+    # One query per table: verdict and note/time of a revision come from the
+    # same row, so an approval committed between two reads cannot pair a new
+    # verdict with an old feedback record (or the other way round).
     asset_reviews = reviews.latest_asset_reviews(cfg.reviews_db)
+    latest_asset_map = {
+        key: row["decision"] for key, row in asset_reviews.items()
+    }
     latest_ep_map = reviews.latest_episode_decisions(cfg.reviews_db)
     all_ep_reviews = reviews.list_episode_reviews(cfg.reviews_db, limit=1000)
 

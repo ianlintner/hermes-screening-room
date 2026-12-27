@@ -291,6 +291,77 @@ class AtomicReviewReadTests(unittest.TestCase):
         self.assertEqual(reviews.open_feedback_times(db), {})
 
 
+    def test_build_hierarchy_never_uses_a_second_decision_query(self) -> None:
+        # A split read can observe an approval committed after the verdict
+        # query but before the feedback query. The hierarchy must derive both
+        # from the single row set or it reports "published" with feedback.
+        from screening_room import catalog
+
+        cfg = mock.Mock()
+        cfg.reviews_db = mock.Mock()
+        cfg.library_root = Path("/lib")
+        cfg.reviews_db.is_file.return_value = True
+        cat = {
+            ("p", "a"): (
+                mock.Mock(),
+                {
+                    "id": "v", "version": "v1", "asset_id": "a", "modified": 0.0,
+                    "pinned": False, "title": "a", "asset_title": "a", "group": "g",
+                    "kind": "Experiment", "media_type": "video", "mime_type": "video/mp4",
+                    "size": 1, "filename": "a.mp4", "file_path": "/a.mp4", "rel_path": "a.mp4",
+                    "note": "", "project_id": "p", "episode_id": "e1", "revision": "v1",
+                    "revision_num": 1, "asset_note": "",
+                },
+            )
+        }
+        reviews_map = {
+            ("v", "v1"): {"decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"}
+        }
+        with mock.patch.object(reviews, "latest_asset_decisions", side_effect=AssertionError("split read")), \
+             mock.patch.object(reviews, "latest_asset_reviews", return_value=reviews_map), \
+             mock.patch.object(reviews, "latest_episode_decisions", return_value={}), \
+             mock.patch.object(reviews, "list_episode_reviews", return_value=[]), \
+             mock.patch.object(catalog, "scan_catalog", return_value=cat), \
+             mock.patch.object(catalog.kanban_sync, "load_projects", return_value=[]), \
+             mock.patch.object(catalog.kanban_sync, "load_episode_manifests", return_value={}), \
+             mock.patch.object(catalog.kanban_sync, "enrich_episode_packaging", return_value={}), \
+             mock.patch.object(catalog.kanban_sync, "enrich_episode_kanban", return_value={}):
+            snap = catalog.build_hierarchy(cfg)
+        asset = snap["assets"][0]
+        self.assertEqual(asset["latest_review"], "feedback")
+        self.assertEqual(asset["review_state"], "feedback")
+        self.assertEqual(snap["episodes"][0]["feedback_assets"], 1)
+
+    def test_new_cut_at_the_same_path_does_not_inherit_old_feedback(self) -> None:
+        # A rewritten file has a new size fingerprint. Its old feedback was
+        # for the previous cut and must not leave the new cut out of Open.
+        old = {"decision": "feedback", "note": "cut this", "created_utc": "2026-01-05T10:00:00Z"}
+        asset = {
+            "latest_id": "v1", "latest_version": "newfingerprint", "latest_size": 200,
+            "latest_revision": "v1", "revision": "v1",
+        }
+        reviews_map = {("v1", "abc-64"): old}
+        self.assertIsNone(reviews.resolve_asset_review(asset, reviews_map))
+        self.assertEqual(
+            closure.review_state(
+                {"latest_review": None, "latest_modified": 1.0},
+                release=None, gate=None,
+                feedback=reviews.resolve_asset_review(asset, reviews_map),
+            ),
+            "open",
+        )
+        # A plain copy keeps the byte count; standing feedback still applies.
+        copied = {**asset, "latest_size": 100}
+        self.assertEqual(reviews.resolve_asset_review(copied, reviews_map), old)
+        # A later approval settles even a same-size older feedback row.
+        self.assertIsNone(
+            reviews.resolve_asset_review(
+                copied,
+                {**reviews_map, ("v1", "abd-64"): {"decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"}},
+            )
+        )
+
+
     def test_stale_version_key_falls_back_to_stable_revision_identity(self) -> None:
         # A plain cp/rsync changes mtime and therefore the version fingerprint,
         # orphaning the ledger record. The revision label must still find it.

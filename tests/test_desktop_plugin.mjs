@@ -94,8 +94,10 @@ test('dashboard Projects view filters episodes by Closed status', () => {
   assert.equal(fn({ closed_assets: 0, unreviewed_assets: 3 }, 'open'), true)
   const rich = { closed_assets: 1, unreviewed_assets: 2, feedback_assets: 3, approved_assets: 4, gate_decision: 'approved' }
   assert.equal(fn(rich, 'all'), true)
-  assert.equal(fn(rich, 'open'), false)
+  assert.equal(fn(rich, 'open'), true) // late cut stays in Open despite gate approval
   assert.equal(fn({ ...rich, gate_decision: null, release: null }, 'open'), true)
+  assert.equal(fn({ ...rich, unreviewed_assets: 0, gate_decision: 'approved' }, 'open'), false)
+  assert.equal(fn({ ...rich, unreviewed_assets: 0, release: { date: '2026-01-06' } }, 'open'), false)
   assert.equal(fn(rich, 'feedback'), true)
   assert.equal(fn({ ...rich, feedback_assets: 0 }, 'feedback'), false)
   assert.equal(fn(rich, 'approved'), true)
