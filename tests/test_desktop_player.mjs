@@ -104,7 +104,7 @@ for (const [name, url] of [
   source = source.replaceAll(`from '${name}'`, `from '${url}'`)
 }
 source += `
-export const internals = { AssetReviewViewer, ScreeningRoomPage, $selectedProject, $selectedEpisode, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges }
+export const internals = { AssetReviewViewer, ScreeningRoomPage, ScreeningDirectiveCard, $selectedProject, $selectedEpisode, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges }
 `
 const { default: plugin, internals } = await import(toDataUrl(source))
 const { AssetReviewViewer, $selectedVideoId } = internals
@@ -505,4 +505,64 @@ test('assets of a published episode read as published, never as approved or wait
   sdk.reviews = []
   await act(async () => root.render(React.createElement(AssetReviewViewer, { asset: assets[1], episode, allAssets: assets })))
   assert.match(container.textContent, /published on 2026-01-05, so no review is needed. The last verdict here was feedback/)
+})
+
+test('a selected older revision does not inherit the latest revision closure', async (t) => {
+  const asset = {
+    asset_id: 'a', project_id: 'p', episode_id: 'e', title: 'Two cuts', latest_id: 'v2', latest_revision: 'v2',
+    review_state: 'published',
+    revisions: [
+      { ...rev('v2'), revision: 'v2', is_latest: true, review: null, review_state: 'open' },
+      { ...rev('v1'), revision: 'v1', is_latest: false, review: 'feedback', review_state: 'feedback' },
+    ],
+  }
+  const episode = {
+    project_id: 'p', project_title: 'P', episode_id: 'e', title: 'Ep', asset_count: 1, closed_assets: 1,
+    unreviewed_assets: 0, feedback_assets: 1, revision_count: 2, approved_assets: 0,
+    gate_reviews: [], release: { date: '2026-01-05', url: 'https://youtu.be/x' },
+  }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  const show = (videoId) =>
+    act(async () => {
+      internals.$selectedVideoId.set(videoId)
+      root.render(React.createElement(AssetReviewViewer, { asset, episode, allAssets: [asset] }))
+    })
+  await show('v1')
+  assert.match(container.textContent, /Feedback/)
+  assert.doesNotMatch(container.textContent, /no review is needed/)
+  await show('v2')
+  assert.match(container.textContent, /Published/)
+  t.after(() => {
+    internals.$selectedVideoId.set(null)
+    sdk.reviews = []
+  })
+})
+
+test('directive for an explicit older video shows that revision verdict', async (t) => {
+  const asset = {
+    asset_id: 'a', project_id: 'p', episode_id: 'e', title: 'Two cuts', latest_id: 'v2', latest_revision: 'v2',
+    review_state: 'published',
+    revisions: [
+      { ...rev('v2'), revision: 'v2', is_latest: true, review: null, review_state: 'open' },
+      { ...rev('v1'), revision: 'v1', is_latest: false, review: 'feedback', review_state: 'feedback' },
+    ],
+  }
+  sdk.reviews = { assets: [asset], episodes: [], projects: [], summary: {} }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  t.after(() => { sdk.reviews = [] })
+  const render = (video) =>
+    act(async () => {
+      root.render(React.createElement(internals.ScreeningDirectiveCard, {
+        attrs: { project: 'p', episode: 'e', asset: 'a', video },
+      }))
+    })
+  await render('v1')
+  assert.match(container.textContent, /Feedback/)
+  assert.match(container.textContent, /v1/)
+  await render('v2')
+  assert.match(container.textContent, /Published/)
 })

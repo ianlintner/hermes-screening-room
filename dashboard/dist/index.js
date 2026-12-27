@@ -242,6 +242,16 @@
     return ["published", "episode_approved"].includes(reviewState(asset));
   }
 
+  // Closure belongs to the asset's latest revision only. An older revision
+  // keeps its own verdict, and an unreviewed alternate is still open.
+  function revisionState(asset, rev) {
+    if (!rev) return "open";
+    if (rev.is_latest !== false && asset && isClosed(asset) && rev.id === asset.latest_id) return reviewState(asset);
+    const own = rev.review_state || rev.review;
+    if (own === "approved" || own === "feedback") return own;
+    return "open";
+  }
+
   function gateFeedbackOpen(ep) {
     return ep.gate_feedback_open ?? ep.gate_decision === "feedback";
   }
@@ -250,6 +260,16 @@
     if (!ep.release) return null;
     const text = ep.release.date ? "Published " + ep.release.date : "Published";
     return Badge ? e(Badge, { variant: "default" }, text) : e("span", { style: { fontSize: 11, fontWeight: 600 } }, text);
+  }
+
+  // The same status filter applies to both the All Assets and Projects views.
+  function episodeMatchesFilter(ep, filter) {
+    if (filter === "all") return true;
+    if (filter === "closed") return !!ep.closed_assets;
+    if (filter === "open") return ep.unreviewed_assets > 0 && !(ep.gate_decision || ep.release);
+    if (filter === "feedback") return ep.feedback_assets > 0 || gateFeedbackOpen(ep);
+    if (filter === "approved") return ep.gate_decision === "approved" || ep.approved_assets > 0;
+    return true;
   }
 
   function ProgressBar(props) {
@@ -862,7 +882,7 @@
             { className: "hsr-toolbar-group" },
             Btn("← Back", () => { setSelectedAssetId(null); setSelectedVideoId(null); setFormErr(""); }, "ghost"),
             e("strong", null, activeAsset.title),
-            decisionBadge(activeRev.review || (isClosed(activeAsset) ? reviewState(activeAsset) : null))
+            decisionBadge(revisionState(activeAsset, activeRev))
           ),
           e(
             "div",
@@ -1145,6 +1165,7 @@
                   "div",
                   { className: "hsr-grid" },
                   (proj.episodes || [])
+                    .filter((ep) => episodeMatchesFilter(ep, statusFilter))
                     .filter((ep) => !q || (ep.title + " " + ep.episode_id + " " + (ep.description || "")).toLowerCase().includes(q))
                     .map((ep) =>
                       e(

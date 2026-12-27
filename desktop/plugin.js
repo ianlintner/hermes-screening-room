@@ -217,6 +217,16 @@ function isClosed(asset) {
   return ['published', 'episode_approved'].includes(reviewState(asset))
 }
 
+// Closure belongs to the asset's latest revision only. An older revision
+// keeps its own verdict, and an unreviewed alternate is still open.
+function revisionState(asset, rev) {
+  if (!rev) return 'open'
+  if (rev.is_latest !== false && asset && isClosed(asset) && rev.id === asset.latest_id) return reviewState(asset)
+  const own = rev.review_state || rev.review
+  if (own === 'approved' || own === 'feedback') return own
+  return 'open'
+}
+
 function closedNote(asset, rev, release) {
   const why =
     reviewState(asset) === 'published'
@@ -233,6 +243,11 @@ function gateFeedbackOpen(ep) {
 
 function publishedLabel(release) {
   return release.date ? `Published ${release.date}` : 'Published'
+}
+
+// A filter whose option disappeared (count reached zero) falls back to All.
+function effectiveFilter(filter, hasClosed) {
+  return filter === 'closed' && !hasClosed ? 'all' : filter
 }
 
 function kanbanStatusTone(status) {
@@ -1843,8 +1858,8 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
               }),
               activeRev
                 ? jsx(Badge, {
-                    variant: decisionVariant(activeRev.review),
-                    children: decisionLabel(activeRev.review || (isClosed(asset) ? reviewState(asset) : null)),
+                    variant: decisionVariant(revisionState(asset, activeRev)),
+                    children: decisionLabel(revisionState(asset, activeRev)),
                   })
                 : null,
             ],
@@ -2092,7 +2107,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                         })
                       : null,
                     formError ? jsx('div', { className: 'text-xs text-destructive', children: formError }) : null,
-                    isClosed(asset) && activeRev && activeRev.review !== 'approved'
+                    revisionState(asset, activeRev) === 'published' || revisionState(asset, activeRev) === 'episode_approved'
                       ? jsx('p', { className: 'text-xs text-(--ui-text-secondary)', children: closedNote(asset, activeRev, episode?.release) })
                       : null,
                     savedFor === asset.asset_id
@@ -2257,10 +2272,11 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
 
   const assets = useMemo(() => {
     const list = episode.assets || []
-    if (assetFilter === 'all') return list
-    if (assetFilter === 'closed') return list.filter(isClosed)
-    return list.filter((a) => reviewState(a) === assetFilter)
-  }, [episode.assets, assetFilter])
+    const filter = effectiveFilter(assetFilter, !!episode.closed_assets)
+    if (filter === 'all') return list
+    if (filter === 'closed') return list.filter(isClosed)
+    return list.filter((a) => reviewState(a) === filter)
+  }, [episode.assets, episode.closed_assets, assetFilter])
 
   const kb = episode.kanban
 
@@ -2529,7 +2545,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                 }),
                 jsx(SegmentedControl, {
                   sizing: 'content',
-                  value: assetFilter,
+                  value: effectiveFilter(assetFilter, !!episode.closed_assets),
                   onChange: setAssetFilter,
                   options: [
                     { id: 'all', label: `All (${episode.asset_count})` },
@@ -2690,6 +2706,8 @@ function ScreeningRoomPage() {
   }, [])
 
   const q = query.trim().toLowerCase()
+  const hasClosed = !!snap?.summary?.closed_assets
+  const filter = effectiveFilter(statusFilter, hasClosed)
 
   // Newest asset still waiting on a decision.
   const reviewQueue = allAssets
@@ -2698,23 +2716,23 @@ function ScreeningRoomPage() {
 
   const filteredAssets = useMemo(() => {
     return allAssets.filter((a) => {
-      if (statusFilter === 'closed' && !isClosed(a)) return false
-      if (!['all', 'closed'].includes(statusFilter) && reviewState(a) !== statusFilter) return false
+      if (filter === 'closed' && !isClosed(a)) return false
+      if (!['all', 'closed'].includes(filter) && reviewState(a) !== filter) return false
       if (!q) return true
       return `${a.title} ${a.project_id} ${a.episode_id} ${a.episode_title || ''} ${a.note || ''} ${a.group || ''}`
         .toLowerCase()
         .includes(q)
     })
-  }, [allAssets, statusFilter, q])
+  }, [allAssets, filter, q])
 
   const filteredProjects = useMemo(() => {
     return projects
       .map((p) => {
         const eps = (p.episodes || []).filter((e) => {
-          if (statusFilter === 'open' && e.unreviewed_assets === 0 && (e.gate_decision || e.release)) return false
-          if (statusFilter === 'closed' && !e.closed_assets) return false
-          if (statusFilter === 'feedback' && e.feedback_assets === 0 && !gateFeedbackOpen(e)) return false
-          if (statusFilter === 'approved' && e.gate_decision !== 'approved' && e.approved_assets === 0) return false
+          if (filter === 'open' && e.unreviewed_assets === 0 && (e.gate_decision || e.release)) return false
+          if (filter === 'closed' && !e.closed_assets) return false
+          if (filter === 'feedback' && e.feedback_assets === 0 && !gateFeedbackOpen(e)) return false
+          if (filter === 'approved' && e.gate_decision !== 'approved' && e.approved_assets === 0) return false
           if (!q) return true
           return `${p.title} ${p.project_id} ${e.title} ${e.episode_id} ${e.description || ''}`
             .toLowerCase()
@@ -2723,7 +2741,7 @@ function ScreeningRoomPage() {
         return { ...p, episodes: eps }
       })
       .filter((p) => !q || p.episodes.length > 0 || `${p.title} ${p.project_id}`.toLowerCase().includes(q))
-  }, [projects, statusFilter, q])
+  }, [projects, filter, q])
 
   if (isLoading && !snap) {
     return jsxs('div', {
@@ -2839,7 +2857,7 @@ function ScreeningRoomPage() {
                 className: 'sr-segments',
                 children: jsx(SegmentedControl, {
                   sizing: 'content',
-                  value: statusFilter,
+                  value: filter,
                   onChange: setStatusFilter,
                   options: [
                     { id: 'all', label: t('all') },
@@ -3150,7 +3168,10 @@ function ScreeningDirectiveCard({ attrs }) {
   }, [snap, assetId, videoId])
 
   const title = matchedAsset?.title || attrs?.title || `${episode || 'Episode'} media cut`
-  const decision = reviewState(matchedAsset)
+  const matchedRevision = videoId && matchedAsset
+    ? (matchedAsset.revisions || []).find((r) => r.id === videoId) || null
+    : null
+  const decision = matchedRevision ? revisionState(matchedAsset, matchedRevision) : reviewState(matchedAsset)
 
   return jsxs('div', {
     className: 'my-2 flex items-center justify-between gap-3 rounded-lg border border-(--ui-stroke-secondary) bg-(--ui-bg-card) px-3 py-2',
@@ -3168,7 +3189,7 @@ function ScreeningDirectiveCard({ attrs }) {
           }),
           jsxs('div', {
             className: 'truncate text-[0.6875rem] text-(--ui-text-tertiary)',
-            children: [project, episode, matchedAsset?.latest_revision].filter(Boolean).join(' · ') || 'Screening Room review item',
+            children: [project, episode, matchedRevision?.revision || matchedAsset?.latest_revision].filter(Boolean).join(' · ') || 'Screening Room review item',
           }),
         ],
       }),
@@ -3316,14 +3337,19 @@ const plugin = {
             const badges = $kanbanBadges.get()
             const info = badges && card?.id ? badges[card.id] : null
             if (!info) return null
-            if (info.release && !info.feedback_assets && !gateFeedbackOpen(info)) {
+            const gateOpen = gateFeedbackOpen(info)
+            // Work that still needs a decision must never be shown as done.
+            if (info.feedback_assets > 0 || gateOpen) {
+              return { label: `${info.code} FB`, tone: 'yellow', tooltip: `Screening feedback pending (${info.feedback_assets} asset feedback)` }
+            }
+            if (info.unreviewed_assets > 0) {
+              return { label: `${info.approved_assets}/${info.asset_count} rev`, tone: 'blue', tooltip: `${info.unreviewed_assets} asset(s) awaiting screening review` }
+            }
+            if (info.release) {
               return { label: `${info.code} OUT`, tone: 'green', tooltip: `${publishedLabel(info.release)} (${info.approved_assets}/${info.asset_count} assets approved)` }
             }
-            if (info.gate_decision === 'approved' && !(info.release && info.feedback_assets)) {
+            if (info.gate_decision === 'approved') {
               return { label: `${info.code} OK`, tone: 'green', tooltip: `Screening gate approved (${info.approved_assets}/${info.asset_count} assets)` }
-            }
-            if (info.feedback_assets > 0 || gateFeedbackOpen(info)) {
-              return { label: `${info.code} FB`, tone: 'yellow', tooltip: `Screening feedback pending (${info.feedback_assets} asset feedback)` }
             }
             if (info.asset_count > 0) {
               return { label: `${info.approved_assets}/${info.asset_count} rev`, tone: 'blue', tooltip: `${info.unreviewed_assets} asset(s) awaiting screening review` }

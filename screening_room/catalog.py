@@ -337,6 +337,12 @@ def build_views(
         for idx, r in enumerate(revs):
             r["revision_count"] = rev_count
             r["is_latest"] = idx == 0
+            review = r["review"]
+            r["review_state"] = (
+                "approved" if review == "approved"
+                else "feedback" if review == "feedback"
+                else "open"
+            )
 
         asset_note = latest_row.get("asset_note") or ""
         if not asset_note and latest_row.get("note") and latest_row["note"] != DEFAULT_NOTE:
@@ -378,6 +384,7 @@ def build_views(
                         "size": r["size"],
                         "modified": r["modified"],
                         "review": r["review"],
+                        "review_state": r["review_state"],
                         "note": r["note"],
                         "is_latest": r["is_latest"],
                     }

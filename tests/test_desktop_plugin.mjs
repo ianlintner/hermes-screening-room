@@ -80,6 +80,27 @@ test('dashboard/dist/index.js registers screening-room on window.__HERMES_PLUGIN
   assert.equal(typeof registered.get('screening-room'), 'function')
 })
 
+test('dashboard Projects view filters episodes by Closed status', () => {
+  const start = DASHBOARD_SRC.indexOf('function episodeMatchesFilter(')
+  const end = DASHBOARD_SRC.indexOf('\n  function ', start + 10)
+  assert.ok(start > 0 && end > start, 'Expected episodeMatchesFilter helper in dashboard bundle')
+  const body = DASHBOARD_SRC.slice(start, end) + '\n;globalThis.__filter = episodeMatchesFilter'
+  const sandbox = { gateFeedbackOpen: () => false }
+  vm.runInNewContext(body, sandbox)
+  const fn = sandbox.__filter
+  assert.equal(fn({ closed_assets: 2, unreviewed_assets: 0 }, 'closed'), true)
+  assert.equal(fn({ closed_assets: 0, unreviewed_assets: 3 }, 'closed'), false)
+  assert.equal(fn({ closed_assets: 0, unreviewed_assets: 3 }, 'open'), true)
+})
+
+test('desktop Kanban badge never reports OUT or OK while review is outstanding', () => {
+  const src = readFileSync(resolve(REPO, 'desktop/plugin.js'), 'utf8')
+  const start = src.indexOf("decorate(card) {")
+  const block = src.slice(start, src.indexOf("},\n        },", start))
+  assert.match(block, /if \(info\.unreviewed_assets > 0\)[\s\S]*if \(info\.release\)/, 'Unreviewed assets must precede OUT')
+  assert.match(block, /if \(info\.feedback_assets > 0 \|\| gateOpen\)[\s\S]*if \(info\.gate_decision/, 'Feedback must precede OK')
+})
+
 test('desktop/plugin.js guards latest_modified before relativeTime', () => {
   assert.equal(/relativeTime\([^)]*latest_modified\s*\*/.test(DESKTOP_SRC), false, 'Guard latest_modified before relativeTime via formatRelative')
 })
