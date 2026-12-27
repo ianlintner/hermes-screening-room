@@ -243,6 +243,38 @@ class CutoffPrecisionTests(unittest.TestCase):
         self.assertGreater(arrived, old + 3600)
 
 
+    def test_stamp_is_applied_before_the_atomic_rename(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        project = root / "lib/projects/show"
+        assets = project / "episodes/ep01/assets"
+        assets.mkdir(parents=True)
+        (project / "project.json").write_text(json.dumps({"project_id": "show", "title": "Show"}))
+        source = root / "render.mp4"
+        source.write_bytes(b"x")
+        old = local("2026-01-05T09:00:00")
+        os.utime(source, (old, old))
+        cfg = config.load_screening_config({
+            "library_root": str(root / "lib"),
+            "reviews_db": str(root / "reviews.sqlite3"),
+            "kanban_boards_dir": str(root / "boards"),
+            "scan_legacy_globs": False,
+        })
+        seen: list[float] = []
+        real_replace = os.replace
+        def capture(src, dst):
+            if Path(src).name.startswith(".pub-"):
+                seen.append(os.stat(src).st_mtime)
+            return real_replace(src, dst)
+        with mock.patch("screening_room.publisher.os.replace", side_effect=capture):
+            publisher.publish_asset_file(
+                cfg, source_path=str(source), project_id="show", episode_id="ep01", asset_slug="arrival"
+            )
+        self.assertEqual(len(seen), 1)
+        self.assertGreater(seen[0], old + 3600)
+
+
 class AtomicReviewReadTests(unittest.TestCase):
     def test_verdict_and_time_are_read_from_one_record(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -257,6 +289,39 @@ class AtomicReviewReadTests(unittest.TestCase):
         self.assertIsNotNone(closure._parse(rows[("v", "v1")]["created_utc"]))
         reviews.add_review(db, video_id="v", version="v1", decision="approved", note="")
         self.assertEqual(reviews.open_feedback_times(db), {})
+
+
+    def test_stale_version_key_falls_back_to_stable_revision_identity(self) -> None:
+        # A plain cp/rsync changes mtime and therefore the version fingerprint,
+        # orphaning the ledger record. The revision label must still find it.
+        asset = {
+            "latest_id": "v1", "latest_version": "newfingerprint",
+            "latest_revision": "v1", "revision": "v1",
+        }
+        reviews_map = {
+            ("v1", "oldfingerprint"): {
+                "decision": "feedback", "note": "cut this", "created_utc": "2026-01-05T10:00:00Z",
+            },
+        }
+        found = reviews.resolve_asset_review(asset, reviews_map)
+        self.assertEqual(found["note"], "cut this")
+        self.assertEqual(
+            closure.review_state(
+                {"latest_review": None, "latest_modified": 1.0},
+                release=None, gate=None, feedback=found,
+            ),
+            "feedback",
+        )
+
+    def test_gate_feedback_uses_the_same_rule_as_asset_feedback(self) -> None:
+        gate = {"decision": "feedback", "note": "  ", "created_utc": "bad"}
+        self.assertFalse(closure.gate_feedback_open(gate, None))
+        self.assertFalse(closure._feedback_at(gate["decision"], gate["note"], gate["created_utc"])[0])
+        dated = {"decision": "feedback", "note": "fix", "created_utc": "bad"}
+        self.assertTrue(closure.gate_feedback_open(dated, None))
+        has, when = closure._feedback_at(dated["decision"], dated["note"], dated["created_utc"])
+        self.assertTrue(has)
+        self.assertIsNone(when)
 
 
 class HierarchyTests(unittest.TestCase):

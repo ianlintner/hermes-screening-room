@@ -85,20 +85,49 @@ test('dashboard Projects view filters episodes by Closed status', () => {
   const end = DASHBOARD_SRC.indexOf('\n  function ', start + 10)
   assert.ok(start > 0 && end > start, 'Expected episodeMatchesFilter helper in dashboard bundle')
   const body = DASHBOARD_SRC.slice(start, end) + '\n;globalThis.__filter = episodeMatchesFilter'
-  const sandbox = { gateFeedbackOpen: () => false }
+  let gateOpen = false
+  const sandbox = { gateFeedbackOpen: () => gateOpen }
   vm.runInNewContext(body, sandbox)
   const fn = sandbox.__filter
   assert.equal(fn({ closed_assets: 2, unreviewed_assets: 0 }, 'closed'), true)
   assert.equal(fn({ closed_assets: 0, unreviewed_assets: 3 }, 'closed'), false)
   assert.equal(fn({ closed_assets: 0, unreviewed_assets: 3 }, 'open'), true)
+  const rich = { closed_assets: 1, unreviewed_assets: 2, feedback_assets: 3, approved_assets: 4, gate_decision: 'approved' }
+  assert.equal(fn(rich, 'all'), true)
+  assert.equal(fn(rich, 'open'), false)
+  assert.equal(fn({ ...rich, gate_decision: null, release: null }, 'open'), true)
+  assert.equal(fn(rich, 'feedback'), true)
+  assert.equal(fn({ ...rich, feedback_assets: 0 }, 'feedback'), false)
+  assert.equal(fn(rich, 'approved'), true)
+  assert.equal(fn({ ...rich, approved_assets: 0, gate_decision: null }, 'approved'), false)
+  gateOpen = true
+  assert.equal(fn({ ...rich, feedback_assets: 0 }, 'feedback'), true)
 })
 
 test('desktop Kanban badge never reports OUT or OK while review is outstanding', () => {
+  // The function body is a literal slice of our own checked-in plugin source;
+  // no untrusted input is interpolated.
   const src = readFileSync(resolve(REPO, 'desktop/plugin.js'), 'utf8')
-  const start = src.indexOf("decorate(card) {")
-  const block = src.slice(start, src.indexOf("},\n        },", start))
-  assert.match(block, /if \(info\.unreviewed_assets > 0\)[\s\S]*if \(info\.release\)/, 'Unreviewed assets must precede OUT')
-  assert.match(block, /if \(info\.feedback_assets > 0 \|\| gateOpen\)[\s\S]*if \(info\.gate_decision/, 'Feedback must precede OK')
+  const start = src.indexOf('decorate(card) {', src.indexOf("id: 'kanban-badges'"))
+  assert.ok(start > 0, 'kanban-badges decorate() not found')
+  const body = src.slice(start + 'decorate(card) {'.length, src.indexOf('\n          },', start))
+  let info = {}
+  const decorate = new Function('$kanbanBadges', 'gateFeedbackOpen', 'publishedLabel',
+    `return (card) => { ${body} }`)(
+    { get: () => ({ ep1: info }) },
+    (i) => i.gate_decision === 'feedback' && !!i.gate_note,
+    (r) => r,
+  )
+  const badge = (overrides = {}) => {
+    info = { code: 'EP1', asset_count: 2, approved_assets: 2, unreviewed_assets: 0,
+      feedback_assets: 0, gate_decision: 'approved', release: null, ...overrides }
+    return decorate({ id: 'ep1' })
+  }
+  assert.match(badge().label, /OUT|OK/)
+  assert.match(badge({ unreviewed_assets: 1 }).label, /rev/)
+  assert.match(badge({ feedback_assets: 1 }).label, /FB/)
+  assert.match(badge({ gate_decision: 'feedback', gate_note: 'fix' }).label, /FB/)
+  assert.match(badge({ release: '2026-01-06' }).label, /OUT/)
 })
 
 test('desktop/plugin.js guards latest_modified before relativeTime', () => {

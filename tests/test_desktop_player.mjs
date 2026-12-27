@@ -540,6 +540,32 @@ test('a selected older revision does not inherit the latest revision closure', a
   })
 })
 
+test('a revision with only review_state and no is_latest pins the fallback', async (t) => {
+  const asset = {
+    asset_id: 'a', project_id: 'p', episode_id: 'e', title: 'No flag', latest_id: 'v2', latest_revision: 'v2',
+    review_state: 'open',
+    revisions: [
+      { ...rev('v2'), revision: 'v2', review_state: 'open' },
+      { ...rev('v1'), revision: 'v1', review_state: 'feedback' },
+    ],
+  }
+  const episode = {
+    project_id: 'p', project_title: 'P', episode_id: 'e', title: 'Ep', asset_count: 1, closed_assets: 1,
+    unreviewed_assets: 1, feedback_assets: 1, revision_count: 2, approved_assets: 0,
+    gate_reviews: [], release: { date: '2026-01-05', url: 'https://youtu.be/x' },
+  }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  await act(async () => {
+    internals.$selectedVideoId.set('v1')
+    root.render(React.createElement(AssetReviewViewer, { asset, episode, allAssets: [asset] }))
+  })
+  assert.match(container.textContent, /Feedback/)
+  assert.doesNotMatch(container.textContent, /no review is needed/)
+  t.after(() => { internals.$selectedVideoId.set(null) })
+})
+
 test('directive for an explicit older video shows that revision verdict', async (t) => {
   const asset = {
     asset_id: 'a', project_id: 'p', episode_id: 'e', title: 'Two cuts', latest_id: 'v2', latest_revision: 'v2',

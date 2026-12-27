@@ -245,11 +245,6 @@ function publishedLabel(release) {
   return release.date ? `Published ${release.date}` : 'Published'
 }
 
-// A filter whose option disappeared (count reached zero) falls back to All.
-function effectiveFilter(filter, hasClosed) {
-  return filter === 'closed' && !hasClosed ? 'all' : filter
-}
-
 function kanbanStatusTone(status) {
   if (status === 'done') return 'success'
   if (status === 'running' || status === 'ready') return 'default'
@@ -2272,7 +2267,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
 
   const assets = useMemo(() => {
     const list = episode.assets || []
-    const filter = effectiveFilter(assetFilter, !!episode.closed_assets)
+    const filter = assetFilter
     if (filter === 'all') return list
     if (filter === 'closed') return list.filter(isClosed)
     return list.filter((a) => reviewState(a) === filter)
@@ -2545,14 +2540,14 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                 }),
                 jsx(SegmentedControl, {
                   sizing: 'content',
-                  value: effectiveFilter(assetFilter, !!episode.closed_assets),
+                  value: assetFilter,
                   onChange: setAssetFilter,
                   options: [
                     { id: 'all', label: `All (${episode.asset_count})` },
                     { id: 'open', label: `Open (${episode.unreviewed_assets})` },
                     { id: 'feedback', label: `Feedback (${episode.feedback_assets})` },
                     { id: 'approved', label: `Approved (${episode.approved_assets})` },
-                    ...(episode.closed_assets ? [{ id: 'closed', label: `${t('closed')} (${episode.closed_assets})` }] : []),
+                    { id: 'closed', label: `${t('closed')} (${episode.closed_assets || 0})` },
                   ],
                 }),
               ],
@@ -2706,8 +2701,7 @@ function ScreeningRoomPage() {
   }, [])
 
   const q = query.trim().toLowerCase()
-  const hasClosed = !!snap?.summary?.closed_assets
-  const filter = effectiveFilter(statusFilter, hasClosed)
+  const filter = statusFilter
 
   // Newest asset still waiting on a decision.
   const reviewQueue = allAssets
@@ -2864,7 +2858,7 @@ function ScreeningRoomPage() {
                     { id: 'open', label: `${t('needsReview')} (${summary.unreviewed_assets})` },
                     { id: 'feedback', label: `${t('feedback')} (${summary.feedback_assets})` },
                     { id: 'approved', label: `${t('approved')} (${summary.approved_assets})` },
-                    ...(summary.closed_assets ? [{ id: 'closed', label: `${t('closed')} (${summary.closed_assets})` }] : []),
+                    { id: 'closed', label: `${t('closed')} (${summary.closed_assets || 0})` },
                   ],
                 }),
               }),

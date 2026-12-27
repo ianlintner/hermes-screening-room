@@ -139,6 +139,40 @@ def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
     }
 
 
+def resolve_asset_review(
+    asset: dict[str, Any],
+    reviews: dict[tuple[str, str], Any],
+) -> Any:
+    """Find a revision's review even when its on-disk version changed.
+
+    ``version`` is a fingerprint of mtime and size. A plain copy, rsync, tar
+    extraction or editor save can change that fingerprint while leaving the
+    cut itself identical. Reviews are stored under the version the reviewer
+    saw, so an exact lookup can miss standing feedback and close work that
+    still needs attention. Prefer the exact revision, then the stable revision
+    label, then the newest feedback recorded for this video.
+    """
+    video_id = asset.get("latest_id") or asset.get("id")
+    exact = reviews.get((video_id, asset.get("latest_version")))
+    if exact is not None:
+        return exact
+    for key in (asset.get("latest_revision"), asset.get("revision")):
+        if isinstance(key, str) and key:
+            found = reviews.get((video_id, key))
+            if found is not None:
+                return found
+    # Only fall back for a video with no exact match: an orphaned feedback
+    # record is better than silently losing a request for changes.
+    candidates = []
+    for (vid, _), row in reviews.items():
+        if vid != video_id:
+            continue
+        decision = row.get("decision") if isinstance(row, dict) else row
+        if decision == "feedback":
+            candidates.append(row)
+    return candidates[-1] if candidates else None
+
+
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
     if not db_path.is_file():
         return {}

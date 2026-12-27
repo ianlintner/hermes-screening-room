@@ -490,7 +490,7 @@ def build_hierarchy(
                 a,
                 release=release,
                 gate=gate_latest,
-                feedback=asset_reviews.get((a["latest_id"], a["latest_version"])),
+                feedback=reviews.resolve_asset_review(a, asset_reviews),
             )
         states = Counter(a["review_state"] for a in ep_assets)
         rev_total = sum(a["revision_count"] for a in ep_assets)

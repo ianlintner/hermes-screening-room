@@ -90,12 +90,11 @@ def publish_asset_file(
         # or a cut added after an episode closed would look as if it had been covered.
         shutil.copyfile(src, tmp_name)
         os.chmod(tmp_name, 0o644)
-        os.replace(tmp_name, dest_path)
-        # The staged copy's mtime is when the render was made. What matters
-        # for review closure is when the final name became visible, so stamp
-        # it after the atomic rename.
+        # Stamp before the rename so even a scan racing the replace sees the
+        # arrival time, never the staged copy's original render time.
         now = time.time()
-        os.utime(dest_path, (now, now))
+        os.utime(tmp_name, (now, now))
+        os.replace(tmp_name, dest_path)
     except Exception:
         try:
             os.unlink(tmp_name)

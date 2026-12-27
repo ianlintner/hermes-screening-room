@@ -100,15 +100,22 @@ def _feedback_at(
 
 
 def gate_feedback_open(gate: dict[str, Any] | None, release: dict[str, Any] | None) -> bool:
-    """Whether the episode's latest verdict still asks for changes."""
-    if not isinstance(gate, dict) or gate.get("decision") != "feedback":
+    """Whether the episode's latest verdict still asks for changes.
+
+    Uses the same rule as asset feedback: a blank note asks for nothing, while
+    a note with an unreadable date stays open because it cannot be placed
+    against a release cutoff.
+    """
+    if not isinstance(gate, dict):
         return False
-    if not isinstance(gate.get("note"), str) or not gate["note"].strip():
+    has_feedback, asked = _feedback_at(
+        gate.get("decision"), gate.get("note"), gate.get("created_utc")
+    )
+    if not has_feedback:
         return False
-    asked = _parse(gate.get("created_utc"))
     if asked is None:
         return True
-    return not release or asked.timestamp() >= release["covers_until"]
+    return not release or asked >= release["covers_until"]
 
 
 def review_state(

@@ -262,7 +262,8 @@
     return Badge ? e(Badge, { variant: "default" }, text) : e("span", { style: { fontSize: 11, fontWeight: 600 } }, text);
   }
 
-  // The same status filter applies to both the All Assets and Projects views.
+  // Status filter for the Projects grid: an episode counts as closed only
+  // when it has closed assets, and feedback still wins over a gate approval.
   function episodeMatchesFilter(ep, filter) {
     if (filter === "all") return true;
     if (filter === "closed") return !!ep.closed_assets;
