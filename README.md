@@ -4,6 +4,20 @@ A private media review and approval room plugin for **Hermes Desktop**, **Hermes
 
 Organize rendered **video**, **audio**, and **image** deliverables into **Projects → Episodes / Gates → Assets → Revisions**, review cuts with timestamped feedback in an append-only SQLite ledger, surface inline review cards in chat (`::screening{...}`), and enrich episodes with strictly read-only **Hermes Kanban** pipeline state.
 
+## When an episode is out, review closes
+
+Assets nobody approved leave the review queue once their episode no longer needs them. Nothing is written to the ledger, so they are never recorded as approved; each asset has a `review_state` worked out from the episode:
+
+| `review_state` | Meaning |
+| --- | --- |
+| `approved`, `feedback`, `open` | The latest revision's own verdict, or none yet. |
+| `published` | The episode is public; this file was never approved. |
+| `episode_approved` | The whole episode was approved, not this file. |
+
+- An episode counts as published when its packaging file (`<meta_dir>/<episode>_youtube_meta.json`) has a `video_id` and `"privacy": "public"`, or a `replaced_by_video_id`.
+- Only what existed at the time is closed: up to the end of the release day, or the moment of the episode approval. A later cut, or later feedback with a note, stays in the queue.
+- `latest_review` still holds the file's own last verdict. `closed_assets` counts both closed states.
+
 ## Highlights
 
 - **Native Hermes Desktop surface (`desktop/plugin.js`)**: Single-file uncompiled ESM built purely on `@hermes/plugin-sdk` primitives and `--ui-*` design tokens — adapts automatically to Classic and Portal Redesign shells as well as Light, Dark, and custom themes.
@@ -13,7 +27,7 @@ Organize rendered **video**, **audio**, and **image** deliverables into **Projec
   - **Asset Review Viewer**: Seekable `<video>` / `<audio>` streaming (`hermes-media://` on Electron with Range-capable HTTP fallback), inline image preview, playback speed controls (`0.5x`–`1.5x`), revision switcher (`v1`, `v2`, …), keyboard asset navigation (`←` / `→`), **Stamp time** button, and clickable timestamp pills in review history that seek the player directly.
 - **Deep Hermes Integrations**:
   - **Status bar badge**: Shows count of assets awaiting review or with pending feedback; clicks straight into Screening Room.
-  - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OK`, `EP01 FB`, `2/3 rev`).
+  - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OUT`, `EP01 OK`, `EP01 FB`, `2/3 rev`).
   - **Inline Chat Review Cards**: Emit `::screening{project="..." episode="..." asset="..." video="..."}` in chat to render an interactive review card with a one-click jump into the asset viewer.
   - **Command Palette & Hotkey**: `Mod+Alt+S` opens Screening Room; palette actions for creating episodes and syncing Kanban boards.
   - **Settings ▸ Plugins**: Native configuration form backed by `plugin.yaml`'s `config_schema` plus local reviewer name preferences.

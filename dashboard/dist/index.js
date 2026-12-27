@@ -227,10 +227,25 @@
   }
 
   function decisionBadge(decision) {
-    const label = decision === "approved" ? "Approved" : decision === "feedback" ? "Feedback" : "Needs review";
+    const labels = { approved: "Approved", feedback: "Feedback", published: "Published, not approved", episode_approved: "Episode approved" };
+    const label = labels[decision] || "Needs review";
     const variant = decision === "approved" ? "default" : decision === "feedback" ? "destructive" : "secondary";
     if (Badge) return e(Badge, { variant: variant }, label);
     return e("span", { style: { fontSize: 11, fontWeight: 600 } }, label);
+  }
+
+  function reviewState(asset) {
+    return asset.review_state || asset.latest_review || "open";
+  }
+
+  function isClosed(asset) {
+    return ["published", "episode_approved"].includes(reviewState(asset));
+  }
+
+  function releaseBadge(ep) {
+    if (!ep.release) return null;
+    const text = "Published " + ep.release.date;
+    return Badge ? e(Badge, { variant: "default" }, text) : e("span", { style: { fontSize: 11, fontWeight: 600 } }, text);
   }
 
   function ProgressBar(props) {
@@ -251,7 +266,7 @@
         "div",
         { className: "hsr-meta-row" },
         e("span", null, (props.approved || 0) + "/" + total + " approved"),
-        e("span", null, (props.feedback || 0) + " feedback · " + (props.open || 0) + " open")
+        e("span", null, (props.feedback || 0) + " feedback · " + (props.open || 0) + " open" + (props.closed ? " · " + props.closed + " closed" : ""))
       )
     );
   }
@@ -843,7 +858,7 @@
             { className: "hsr-toolbar-group" },
             Btn("← Back", () => { setSelectedAssetId(null); setSelectedVideoId(null); setFormErr(""); }, "ghost"),
             e("strong", null, activeAsset.title),
-            decisionBadge(activeRev.review)
+            decisionBadge(activeRev.review || (isClosed(activeAsset) ? reviewState(activeAsset) : null))
           ),
           e(
             "div",
@@ -983,7 +998,8 @@
             { className: "hsr-toolbar-group" },
             Btn("← Projects", () => { setSelectedEpisode(null); setFormErr(""); }, "ghost"),
             e("strong", null, activeEpisode.title),
-            decisionBadge(activeEpisode.gate_decision)
+            activeEpisode.release && !activeEpisode.gate_decision ? null : decisionBadge(activeEpisode.gate_decision),
+            releaseBadge(activeEpisode)
           ),
           Btn("Refresh", loadSnapshot, "outline")
         ),
@@ -999,6 +1015,7 @@
               approved: activeEpisode.approved_assets,
               feedback: activeEpisode.feedback_assets,
               open: activeEpisode.unreviewed_assets,
+              closed: activeEpisode.closed_assets,
               total: activeEpisode.asset_count,
             }),
             e("textarea", {
@@ -1060,7 +1077,7 @@
                 "div",
                 { className: "hsr-meta-row" },
                 e("strong", { style: { color: "inherit", fontSize: 14 } }, asset.title),
-                decisionBadge(asset.latest_review)
+                decisionBadge(reviewState(asset))
               ),
               asset.note ? e("div", { style: { fontSize: 12, opacity: 0.8 } }, asset.note.slice(0, 140)) : null,
               e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))
@@ -1073,9 +1090,8 @@
     // Home view: Projects & Episodes or All Assets
     const q = query.trim().toLowerCase();
     const filteredAssets = allAssets.filter((a) => {
-      if (statusFilter === "open" && a.latest_review) return false;
-      if (statusFilter === "feedback" && a.latest_review !== "feedback") return false;
-      if (statusFilter === "approved" && a.latest_review !== "approved") return false;
+      if (statusFilter === "closed" && !isClosed(a)) return false;
+      if (!["all", "closed"].includes(statusFilter) && reviewState(a) !== statusFilter) return false;
       if (!q) return true;
       return (a.title + " " + a.project_id + " " + a.episode_id + " " + (a.note || "")).toLowerCase().includes(q);
     });
@@ -1102,6 +1118,7 @@
           Btn("Open", () => setStatusFilter("open"), statusFilter === "open" ? "secondary" : "ghost"),
           Btn("Feedback", () => setStatusFilter("feedback"), statusFilter === "feedback" ? "secondary" : "ghost"),
           Btn("Approved", () => setStatusFilter("approved"), statusFilter === "approved" ? "secondary" : "ghost"),
+          Btn("Closed", () => setStatusFilter("closed"), statusFilter === "closed" ? "secondary" : "ghost"),
           Btn("Sync Kanban", triggerSync, "outline", saving),
           Btn("Refresh", loadSnapshot, "outline")
         )
@@ -1141,13 +1158,14 @@
                           "div",
                           { className: "hsr-meta-row" },
                           e("strong", { style: { color: "inherit" } }, ep.code),
-                          decisionBadge(ep.gate_decision)
+                          releaseBadge(ep) || decisionBadge(ep.gate_decision)
                         ),
                         e("div", { style: { fontWeight: 600, fontSize: 14 } }, ep.title),
                         e(ProgressBar, {
                           approved: ep.approved_assets,
                           feedback: ep.feedback_assets,
                           open: ep.unreviewed_assets,
+                          closed: ep.closed_assets,
                           total: ep.asset_count,
                         })
                       )
@@ -1176,7 +1194,7 @@
                   "div",
                   { className: "hsr-meta-row" },
                   e("span", null, asset.project_id + " / " + asset.episode_id),
-                  decisionBadge(asset.latest_review)
+                  decisionBadge(reviewState(asset))
                 ),
                 e("div", { style: { fontWeight: 600, fontSize: 14 } }, asset.title),
                 e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))

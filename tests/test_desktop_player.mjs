@@ -104,7 +104,7 @@ for (const [name, url] of [
   source = source.replaceAll(`from '${name}'`, `from '${url}'`)
 }
 source += `
-export const internals = { AssetReviewViewer, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges }
+export const internals = { AssetReviewViewer, ScreeningRoomPage, $selectedProject, $selectedEpisode, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges }
 `
 const { default: plugin, internals } = await import(toDataUrl(source))
 const { AssetReviewViewer, $selectedVideoId } = internals
@@ -463,4 +463,46 @@ test('a save that returns after moving on leaves the next asset alone', async (t
   await ui.render({ ...ui.asset, asset_id: 'b' })
   await act(async () => done())
   assert.doesNotMatch(ui.container.textContent, /Review saved/)
+})
+
+test('assets of a published episode read as published, never as approved or waiting', async (t) => {
+  const asset = (id, latest_review, review_state) => ({
+    asset_id: id, project_id: 'p', episode_id: 'e', title: `asset ${id}`, latest_id: id, latest_review, review_state,
+    revisions: [{ ...rev(id), review: latest_review }],
+  })
+  const assets = [asset('a', null, 'published'), asset('b', 'feedback', 'published'), asset('c', 'approved', 'approved')]
+  const episode = {
+    project_id: 'p', project_title: 'P', episode_id: 'e', code: 'E', title: 'Ep', kind: 'Episode', assets, asset_count: 3,
+    revision_count: 3, approved_assets: 1, feedback_assets: 0, unreviewed_assets: 0, closed_assets: 2, gate_decision: null,
+    gate_reviews: [], release: { date: '2026-01-05', url: 'https://youtu.be/x' },
+  }
+  const summary = { unreviewed_assets: 0, feedback_assets: 0, approved_assets: 1, closed_assets: 2 }
+  sdk.reviews = { assets, episodes: [episode], projects: [{ project_id: 'p', title: 'P', episodes: [episode] }], summary }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  t.after(() => {
+    internals.$view.set('projects')
+    internals.$selectedProject.set(null)
+    internals.$selectedEpisode.set(null)
+  })
+  const show = (set) =>
+    act(async () => {
+      set()
+      root.render(React.createElement(internals.ScreeningRoomPage))
+    })
+  await show(() => internals.$view.set('assets'))
+  assert.equal(container.textContent.match(/Published, not approved/g).length, 2)
+  assert.doesNotMatch(container.textContent, /awaiting review|Needs review/)
+  await show(() => {
+    internals.$view.set('projects')
+    internals.$selectedProject.set('p')
+    internals.$selectedEpisode.set('e')
+  })
+  assert.match(container.textContent, /No episode approval/)
+  assert.match(container.textContent, /Published 2026-01-05/)
+  assert.match(container.textContent, /1\/3 approved.*2 closed/)
+  sdk.reviews = []
+  await act(async () => root.render(React.createElement(AssetReviewViewer, { asset: assets[1], episode, allAssets: assets })))
+  assert.match(container.textContent, /published on 2026-01-05, so no review is needed. Its last verdict was feedback/)
 })

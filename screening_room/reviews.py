@@ -94,6 +94,24 @@ def latest_asset_decisions(db_path: Path) -> dict[tuple[str, str], str]:
     return {(r["video_id"], r["version"]): r["decision"] for r in rows}
 
 
+def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
+    """When each revision's standing feedback was given. Blank feedback asks for nothing, so it is left out."""
+    if not db_path.is_file():
+        return {}
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, "reviews"):
+            return {}
+        rows = conn.execute(
+            """
+            SELECT video_id, version, created_utc
+            FROM reviews
+            WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY video_id, version)
+              AND decision = 'feedback' AND TRIM(note) != ''
+            """
+        ).fetchall()
+    return {(r["video_id"], r["version"]): r["created_utc"] for r in rows}
+
+
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
     if not db_path.is_file():
         return {}

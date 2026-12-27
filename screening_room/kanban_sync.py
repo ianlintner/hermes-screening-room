@@ -20,6 +20,8 @@ import tempfile
 import time
 from typing import Any
 
+from . import closure
+
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EP_FROM_TEXT_RE = re.compile(
     r"(?:\[\s*(ep\d{2,3})\b[^\]]*\]|\bEpisode:\s*(ep\d{2,3})\b|\b[a-z0-9_-]+:(ep\d{2,3}):)",
@@ -362,6 +364,7 @@ def enrich_episode_packaging(project: dict[str, Any], episode_id: str) -> dict[s
                 out["primary_keyword"] = data["primary_keyword"].strip()
             if isinstance(data.get("status"), str) and data["status"].strip():
                 out["packaging_status"] = data["status"].strip()
+            out["release"] = closure.release_info(data, (meta_dir / candidate).stat().st_mtime)
             return out
     return {}
 
