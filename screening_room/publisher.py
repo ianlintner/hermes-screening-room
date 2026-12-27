@@ -12,6 +12,7 @@ from . import catalog, kanban_sync
 from .config import ScreeningConfig
 
 SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+PART_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 
 def _safe_stem(raw: str) -> str:
@@ -32,11 +33,16 @@ def publish_asset_file(
     note: str | None = None,
     revision: str | None = None,
     subgroup: str | None = None,
+    part: str | None = None,
 ) -> dict[str, Any]:
     """Copy a local media file atomically into an episode's assets/ folder.
 
     Automatically assigns the next revision (v1, v2, ...) when revision is omitted
-    and updates asset.json sidecar metadata when title/note are provided.
+    and updates asset.json sidecar metadata when title/note/part are provided.
+
+    ``part`` is the timeline part this file is the clip of (``scene_03``). It is
+    recorded in the sidecar so the clip loads into that part of the episode
+    timeline, and it names the asset when ``asset_slug`` is omitted.
     """
     src = Path(source_path).expanduser()
     if src.is_symlink() or not src.is_file():
@@ -45,6 +51,10 @@ def publish_asset_file(
         raise ValueError(f"Unsupported media extension: {src.suffix!r}")
     if not kanban_sync.valid_slug(project_id) or not kanban_sync.valid_slug(episode_id):
         raise ValueError("project_id and episode_id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
+
+    part_id = part.strip() if isinstance(part, str) else ""
+    if part_id and not PART_ID_RE.match(part_id):
+        raise ValueError(f"Invalid part id: {part!r}")
 
     ep_path, _ = kanban_sync.ensure_episode_folder(cfg.library_root, project_id, episode_id)
     dest_dir = ep_path / "assets"
@@ -55,7 +65,12 @@ def publish_asset_file(
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     ext = src.suffix.lower()
-    base_stem = _safe_stem(asset_slug) if asset_slug else _safe_stem(catalog._split_stem_revision(src.stem)[0])
+    if asset_slug:
+        base_stem = _safe_stem(asset_slug)
+    elif part_id:
+        base_stem = _safe_stem(part_id)
+    else:
+        base_stem = _safe_stem(catalog.base_stem(src.name))
 
     # Determine next revision number by inspecting existing files with matching base stem
     existing_nums: list[int] = []
@@ -95,8 +110,8 @@ def publish_asset_file(
             pass
         raise
 
-    # Update asset.json sidecar if title or note supplied
-    if title or note:
+    # Update asset.json sidecar if title, note or part supplied
+    if title or note or part_id:
         sidecar_path = dest_dir / "asset.json"
         sidecar = kanban_sync.read_safe_json(sidecar_path, cfg.library_root) if sidecar_path.exists() else {}
         files_map = dict(sidecar.get("files") or {}) if isinstance(sidecar.get("files"), dict) else {}
@@ -105,6 +120,8 @@ def publish_asset_file(
             entry["asset_title"] = title.strip()
         if note:
             entry["note"] = note.strip()
+        if part_id:
+            entry["part"] = part_id
         entry["label"] = rev_label
         files_map[dest_name] = entry
         sidecar["files"] = files_map
@@ -121,6 +138,7 @@ def publish_asset_file(
                 "episode_id": episode_id,
                 "revision": meta["revision"],
                 "version": meta["version"],
+                "part": meta["part"],
                 "file_path": str(dest_path),
                 "directive": f'::screening{{project="{project_id}" episode="{episode_id}" asset="{meta["asset_id"]}" video="{key}"}}',
             }

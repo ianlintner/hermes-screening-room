@@ -30,7 +30,13 @@ Publish rendered video, audio, or image cuts into the Screening Room DAM, inspec
    - `asset_slug`: stable slug shared across revisions (e.g. `main-cut`, `intro-audio`, `hero-thumb`).
    - `title`: clear human title.
    - `note`: brief summary of what changed in this revision.
+   - `part`: set it when the file is one part of a longer cut (`scene_02`), so it fills that part's clip slot on the episode timeline. Part ids come from `screening_get_timeline`.
 3. Paste the returned `directive` (`::screening{project="..." episode="..." asset="..." video="..."}`) into your reply to the reviewer.
+
+### Work From the Timeline
+1. Call `screening_get_timeline(project_id=..., episode_id=...)` to see which part of the cut each note falls on, exact part times and frames, and which parts still have no clip.
+2. Fix the parts named by open feedback, then publish each with `part=...`, and the new cut under its usual `asset_slug`.
+3. To point the reviewer at a moment, add `t="<seconds>"` to the directive: `::screening{project="..." episode="..." asset="..." video="..." t="190"}` opens the timeline there.
 
 ### Check Gate Readiness Before Shipping
 1. Call `screening_get_episode(project_id=..., episode_id=...)`.

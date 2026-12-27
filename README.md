@@ -10,14 +10,15 @@ Organize rendered **video**, **audio**, and **image** deliverables into **Projec
 - **Projects → Episodes (Gates) → Assets → Revisions**:
   - **Projects & Episodes Home**: Progress bars (`approved / feedback / open`), gate decision badges, and live Kanban pipeline summaries.
   - **Episode Gate View**: Episode-level `Approve Episode` / `Request Changes` approval ledger, canonical drop folder quick-reveal, and read-only Kanban gate & upstream dependency status.
+  - **Episode Timeline**: Opening an episode that has a cut shows it on a time axis: a monitor, an inspector (Part, Notes, Cut) and a dock with ruler, chapters, parts with filmstrip, one clip slot per part, and the notes pinned to the cut. See [Episode timeline](#episode-timeline).
   - **Asset Review Viewer**: Seekable `<video>` / `<audio>` streaming (`hermes-media://` on Electron with Range-capable HTTP fallback), inline image preview, playback speed controls (`0.5x`–`1.5x`), revision switcher (`v1`, `v2`, …), keyboard asset navigation (`←` / `→`), **Stamp time** button, and clickable timestamp pills in review history that seek the player directly.
 - **Deep Hermes Integrations**:
   - **Status bar badge**: Shows count of assets awaiting review or with pending feedback; clicks straight into Screening Room.
   - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OK`, `EP01 FB`, `2/3 rev`).
-  - **Inline Chat Review Cards**: Emit `::screening{project="..." episode="..." asset="..." video="..."}` in chat to render an interactive review card with a one-click jump into the asset viewer.
-  - **Command Palette & Hotkey**: `Mod+Alt+S` opens Screening Room; palette actions for creating episodes and syncing Kanban boards.
+  - **Inline Chat Review Cards**: Emit `::screening{project="..." episode="..." asset="..." video="..."}` in chat to render an interactive review card with a one-click jump into the asset viewer. Add `t="190"` to open the episode timeline at that second.
+  - **Command Palette & Hotkey**: `Mod+Alt+S` opens Screening Room; palette actions for opening the latest timeline, creating episodes and syncing Kanban boards.
   - **Settings ▸ Plugins**: Native configuration form backed by `plugin.yaml`'s `config_schema` plus local reviewer name preferences.
-- **Hermes Web Dashboard tab (`dashboard/dist/index.js`)**: Full browser review experience backed by the same FastAPI router (`/api/plugins/screening-room/`).
+- **Hermes Web Dashboard tab (`dashboard/dist/index.js`)**: Browser review with a compact version of the timeline, backed by the same FastAPI router (`/api/plugins/screening-room/`). It follows the dashboard theme. Reviews show up live; files published by agents show up within a minute. On a loopback dashboard a file over 64 MB loads on request, because a media element cannot send the session header there; behind a sign-in it streams.
 - **Agent Tools & Bundled Skill (`skills/screening-room/SKILL.md`)**: Agents can publish revisions atomically, create episode drop folders, sync Kanban boards, and read human feedback — while human approval authority remains strictly in the UI.
 
 ## Installation
@@ -87,8 +88,9 @@ Supported media formats:
 | --- | --- |
 | `screening_list_projects` | List projects, episodes, asset counts, and approval progress. |
 | `screening_get_episode` | Inspect one episode's assets, revisions, gate history, and Kanban pipeline. |
+| `screening_get_timeline` | Read an episode's cut as parts with exact times, each part's own clip, and the notes that fall on it. |
 | `screening_list_reviews` | Read timestamped asset feedback or episode gate decisions from SQLite. |
-| `screening_publish_asset` | Atomically copy a media file as the next revision (`v1`, `v2`, …) and return a `::screening{...}` chat card directive. |
+| `screening_publish_asset` | Atomically copy a media file as the next revision (`v1`, `v2`, …) and return a `::screening{...}` chat card directive. `part` binds the asset to one part of the cut, as that part's clip. |
 | `screening_create_episode` | Create or update an episode drop folder and `episode.json` manifest. |
 | `screening_sync_kanban` | Trigger an immediate read-only scan of linked Hermes Kanban boards. |
 
@@ -99,6 +101,34 @@ When an agent publishes a new revision with `screening_publish_asset`, it return
 ```
 
 Paste that line in chat and Hermes Desktop renders an interactive review card that jumps directly to the revision in Screening Room.
+
+## Episode timeline
+
+The timeline is a viewer: it never trims, reorders or renders. It is built from what the review
+surface already has, so nothing extra needs to be authored.
+
+- **Parts** come from `timeline` in the episode's `episode.json`, or from the project's packaging
+  metadata (parts, a chapters file, or chapter lines in the description), and are checked against
+  the length of the cut. Without a usable manifest the cut is shown as a single part.
+- **Clips** fill in as they are published. `screening_publish_asset(part="scene_02")` binds an asset
+  to a part explicitly; otherwise a file whose stem is the part id (`scene-02-v3.mp4`,
+  `ep19-scene02-v1.mp4`) is matched. A part without a clip plays as an excerpt of the cut.
+- **Notes** are ordinary review rows. A note made on the timeline is filed against the cut revision on
+  screen, at the playhead.
+- **Kanban cards** that name a part are listed with it, read-only.
+
+| Key | Action |
+| --- | --- |
+| `Space` / `K` | Play or pause |
+| `←` / `→`, `J` / `L` | 5 s, 10 s back or forward (`Shift` + arrow: 1 s) |
+| `,` / `.` | One frame back or forward |
+| `↑` / `↓` | Previous or next part |
+| `N` | Note at the playhead |
+| `P` | Loop the part |
+| `+` / `−`, `\` or `Shift+Z` | Zoom in or out, fit |
+| `Esc` | Back from a clip to the cut, then clear the selection |
+
+The same data is served at `GET /api/plugins/screening-room/timeline?project=…&episode=…`.
 
 ## Assembly contract (frozen)
 

@@ -1,112 +1,8 @@
-// Behavioral tests: the real plugin components mounted with React into jsdom.
-// Only the Hermes SDK and the media element internals are faked.
+// Behavioral tests for the review player: see desktop_harness.mjs for the setup.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test, { afterEach } from 'node:test'
-import { JSDOM } from 'jsdom'
+import { window, React, createRoot, act, sdk, stateOf, plugin, internals } from './desktop_harness.mjs'
 
-const dom = new JSDOM('<!doctype html><body></body>', { url: 'http://localhost/' })
-const { window } = dom
-for (const key of ['window', 'document', 'HTMLElement', 'Node']) globalThis[key] = window[key]
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
-
-// --- controllable media element (jsdom implements no playback) ---
-const media = new WeakMap()
-const stateOf = (el) => {
-  if (!media.has(el)) {
-    media.set(el, { currentTime: 0, duration: NaN, paused: true, readyState: 0, buffered: [], frame: null })
-  }
-  return media.get(el)
-}
-const proto = window.HTMLMediaElement.prototype
-for (const prop of ['currentTime', 'duration', 'paused', 'readyState']) {
-  Object.defineProperty(proto, prop, {
-    configurable: true,
-    get() {
-      return stateOf(this)[prop]
-    },
-    set(value) {
-      stateOf(this)[prop] = value
-    },
-  })
-}
-Object.defineProperty(proto, 'buffered', {
-  configurable: true,
-  get() {
-    const ranges = stateOf(this).buffered
-    return { length: ranges.length, start: (i) => ranges[i][0], end: (i) => ranges[i][1] }
-  },
-})
-proto.play = function () {
-  stateOf(this).paused = false
-  this.dispatchEvent(new window.Event('play'))
-  return Promise.resolve()
-}
-proto.pause = function () {
-  stateOf(this).paused = true
-  this.dispatchEvent(new window.Event('pause'))
-}
-window.HTMLVideoElement.prototype.requestVideoFrameCallback = function (cb) {
-  stateOf(this).frame = cb
-  return 1
-}
-window.HTMLVideoElement.prototype.cancelVideoFrameCallback = function () {}
-
-const React = (await import('react')).default
-const { createRoot } = await import('react-dom/client')
-const { act } = React
-
-// --- Hermes SDK shim ---
-const sdk = (globalThis.__sr = { reviews: [], React })
-const sdkShim = `
-  const React = globalThis.__sr.React;
-  const h = React.createElement;
-  export const atom = (value) => {
-    const listeners = new Set();
-    return {
-      get: () => value,
-      set: (next) => { value = next; listeners.forEach((fn) => fn(value)); },
-      listen: (fn) => { listeners.add(fn); return () => listeners.delete(fn); },
-    };
-  };
-  export const useValue = (a) => React.useSyncExternalStore(a.listen, a.get);
-  const box = (tag) => ({ children }) => h(tag, null, children);
-  export const Button = ({ children, onClick, title, disabled }) => h('button', { type: 'button', onClick, title, disabled }, children);
-  export const Badge = box('span'), ScrollArea = box('div'), Dialog = box('div'), DialogContent = box('div'),
-    DialogDescription = box('p'), DialogFooter = box('div'), DialogHeader = box('div'), DialogTitle = box('h2');
-  const none = () => null;
-  export const Codicon = none, CopyButton = none, EmptyState = none, ErrorState = none, GlyphSpinner = none,
-    Input = none, SearchField = none, SegmentedControl = none, Separator = none, Skeleton = none, StatusDot = none,
-    Textarea = none, Tip = none;
-  export const captureGatewayFileDownload = () => () => {};
-  export const cn = (...a) => a.filter(Boolean).join(' ');
-  export const fmtDateTime = new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' });
-  export const relativeTime = (ms) => 'rel:' + ms;
-  export const haptic = () => {};
-  export const host = { navigate: () => {}, notify: () => {}, state: { connectionId: atom('local'), profile: atom('default') } };
-  export const queryClient = { invalidateQueries: () => {} };
-  export const useQueryClient = () => queryClient;
-  export const useQuery = () => ({ data: globalThis.__sr.reviews, isLoading: false, isError: false, refetch: () => {} });
-  export const useMutation = (options) => {
-    globalThis.__sr.mutationOptions = options;
-    return globalThis.__sr.mutation?.(options) ?? { mutate: () => {}, isPending: false };
-  };
-  export const KANBAN_CARD_AREAS = { badges: 'b' }, KEYBINDS_AREA = 'k', PALETTE_AREA = 'p', ROUTES_AREA = 'r',
-    SIDEBAR_NAV_AREA = 'n', STATUSBAR_AREAS = { right: 's' }, TRANSCRIPT_DIRECTIVE_AREA = 't';
-`
-const toDataUrl = (code) => 'data:text/javascript;base64,' + Buffer.from(code, 'utf8').toString('base64')
-let source = readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
-for (const [name, url] of [
-  ['@hermes/plugin-sdk', toDataUrl(sdkShim)],
-  ['react/jsx-runtime', import.meta.resolve('react/jsx-runtime')],
-  ['react', import.meta.resolve('react')],
-]) {
-  source = source.replaceAll(`from '${name}'`, `from '${url}'`)
-}
-source += `
-export const internals = { AssetReviewViewer, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges }
-`
-const { default: plugin, internals } = await import(toDataUrl(source))
 const { AssetReviewViewer, $selectedVideoId } = internals
 
 // --- helpers ---
@@ -463,4 +359,66 @@ test('a save that returns after moving on leaves the next asset alone', async (t
   await ui.render({ ...ui.asset, asset_id: 'b' })
   await act(async () => done())
   assert.doesNotMatch(ui.container.textContent, /Review saved/)
+})
+
+test('a file overwritten on disk cannot be reviewed until it is looked at again', async (t) => {
+  const posted = []
+  sdk.mutation = () => ({ mutate: ({ body }) => posted.push(body.version), isPending: false })
+  t.after(() => delete sdk.mutation)
+  const ui = await mount([rev('r1', 'first')])
+  await ui.render({ ...ui.asset, revisions: [rev('r1', 'second')] })
+  assert.equal(ui.byText('Approve').disabled, true)
+  assert.match(ui.$('[role="alert"]').textContent, /replaced on disk/)
+  await ui.click(ui.byText('Approve'))
+  assert.deepEqual(posted, [])
+  await ui.click(ui.byText('Review the new file'))
+  await ui.click(ui.byText('Approve'))
+  assert.deepEqual(posted, ['second'])
+})
+
+test('a revision published during a review does not take its place', async (t) => {
+  const posted = []
+  sdk.mutation = () => ({ mutate: ({ body }) => posted.push(body.video_id), isPending: false })
+  t.after(() => delete sdk.mutation)
+  const ui = await mount([rev('r1')])
+  await ui.render({ ...ui.asset, revisions: [rev('r2'), rev('r1')] })
+  await ui.click(ui.byText('Approve'))
+  assert.deepEqual(posted, ['r1'])
+})
+
+test('arrow keys pressed while the page is hidden, or in another pane, do not change the asset', async (t) => {
+  const disposers = []
+  const listeners = []
+  const nothing = () => () => {}
+  plugin.register({
+    i18n: { register: () => {}, t: (k) => k, onLocaleChange: () => {} },
+    onDispose: (fn) => disposers.push(fn),
+    socket: () => {},
+    onEvent: () => {},
+    registerMany: nothing,
+    storage: { get: (key, fallback) => fallback, set: () => {} },
+    setTimeout: nothing,
+    addEventListener: (target, type, fn) => {
+      target.addEventListener(type, fn)
+      listeners.push(() => target.removeEventListener(type, fn))
+      return listeners.at(-1)
+    },
+  })
+  t.after(() => [...listeners, ...disposers].forEach((fn) => fn()))
+  const opened = []
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  const assets = ['a', 'b'].map((id) => ({ asset_id: id, project_id: 'p', episode_id: 'e', title: id, revisions: [rev(`${id}1`)] }))
+  await act(async () => root.render(React.createElement(AssetReviewViewer, { asset: assets[0], allAssets: assets, onSelectAsset: (next) => opened.push(next.asset_id) })))
+  const right = (target) => act(async () => void target.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true })))
+  const elsewhere = window.document.body.appendChild(window.document.createElement('button'))
+  await right(elsewhere)
+  elsewhere.remove()
+  container.style.visibility = 'hidden'
+  await right(window.document.body)
+  assert.deepEqual(opened, [])
+  container.style.visibility = ''
+  await right(window.document.body)
+  assert.deepEqual(opened, ['b'])
 })

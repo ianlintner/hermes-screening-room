@@ -14,7 +14,7 @@ import re
 from typing import Any
 
 from .config import ScreeningConfig
-from . import kanban_sync, reviews
+from . import kanban_sync, mediaprobe, reviews, timing
 
 MEDIA_TYPES: dict[str, tuple[str, str]] = {
     ".mp4": ("video", "video/mp4"),
@@ -41,6 +41,12 @@ STEM_REV_RE = re.compile(
 )
 DEFAULT_NOTE = "Ready for review."
 MAX_SIDECAR_BYTES = 65536
+# A video at least this fraction of the longest one in its episode may be the cut.
+CUT_LENGTH_RATIO = 0.5
+PART_NAME_RE = re.compile(r"(?:^|[^a-z])(?:scene|shot|chapter|card|intro|outro|bumper)[^a-z0-9]?\d*(?:$|[^a-z0-9])")
+CUT_HINTS = frozenset(("main", "master", "final", "full", "episode", "cut"))
+MAX_PART_ID = 96
+MAX_STRIP_PARTS = 240
 
 
 def media_kind_and_mime(path: Path) -> tuple[str, str]:
@@ -139,6 +145,10 @@ def _parse_asset_meta(
     if isinstance(sidecar.get("note"), str) and sidecar["note"].strip():
         asset_note = sidecar["note"].strip()
 
+    # The timeline part this asset is the clip of, when its sidecar says so.
+    part = file_meta.get("part") if isinstance(file_meta.get("part"), str) else sidecar.get("part")
+    part = part.strip()[:MAX_PART_ID] if isinstance(part, str) and part.strip() else None
+
     rev_note = DEFAULT_NOTE
     if isinstance(file_meta.get("note"), str) and file_meta["note"].strip():
         rev_note = file_meta["note"].strip()
@@ -165,9 +175,48 @@ def _parse_asset_meta(
         "revision_num": rev_num,
         "asset_note": asset_note,
         "note": rev_note,
+        "part": part,
         "project_id": project_id,
         "episode_id": episode_id,
     }
+
+
+def base_stem(filename: str) -> str:
+    """A file name without its extension and revision suffix."""
+    return _split_stem_revision(Path(filename).stem)[0]
+
+
+def pick_cut(assets: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The asset that is the episode itself, among one episode's assets.
+
+    Only a long video qualifies (one whose length cannot be read may be long),
+    and never one published as the clip of a part. A pin decides; then a name
+    that says so; a name like ``scene-03`` counts against; then the newest.
+    """
+    videos = [a for a in assets if a.get("media_type") == "video" and not a.get("part")]
+    if not videos:
+        return None
+    longest = max((a.get("latest_duration_s") or 0.0) for a in videos)
+    candidates = [
+        a
+        for a in videos
+        if a.get("latest_duration_s") is None or a["latest_duration_s"] >= longest * CUT_LENGTH_RATIO
+    ]
+
+    def rank(asset: dict[str, Any]) -> tuple[Any, ...]:
+        stem = Path(asset.get("latest_filename") or "").stem.lower()
+        is_part = bool(PART_NAME_RE.search(stem))
+        return (
+            bool(asset.get("pinned")),
+            bool(set(re.split(r"[^a-z0-9]+", stem)) & CUT_HINTS) and not is_part,
+            not is_part,
+            asset.get("latest_duration_s") is not None,
+            asset.get("latest_modified") or 0,
+            asset.get("latest_duration_s") or 0.0,
+            asset.get("latest_size") or 0,
+        )
+
+    return max(candidates, key=rank)
 
 
 def _next_revision_label(revisions: list[dict[str, Any]]) -> str:
@@ -233,6 +282,7 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
             default_project=fallback_proj,
         )
         m_kind, mime = media_kind_and_mime(p)
+        probe = mediaprobe.probe_media(p, s) if m_kind in ("video", "audio") else {}
         sub_label = explicit_group or (p.parents[1].name if len(p.parents) > 1 else p.parent.name)
         display_title = f"{p.stem.replace('-', ' ')} · {sub_label}"
         result[key] = (
@@ -251,12 +301,18 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
                 "size": s.st_size,
                 "modified": int(s.st_mtime),
                 "version": f"{s.st_mtime_ns:x}-{s.st_size:x}",
+                "duration_s": probe.get("duration_s"),
+                "width": probe.get("width"),
+                "height": probe.get("height"),
+                "fps": probe.get("fps"),
+                "frames": probe.get("frames"),
                 "asset_id": ameta["asset_id"],
                 "asset_title": ameta["asset_title"],
                 "group": ameta["group"],
                 "revision": ameta["revision"],
                 "revision_num": ameta["revision_num"],
                 "asset_note": ameta["asset_note"],
+                "part": ameta["part"],
                 "project_id": ameta["project_id"],
                 "episode_id": ameta["episode_id"],
             },
@@ -352,6 +408,9 @@ def build_views(
                 "mime_type": latest_row["mime_type"],
                 "pinned": pinned,
                 "note": asset_note,
+                # Binding a clip binds the asset: a later revision published
+                # without naming the part stays in its slot.
+                "part": next((r["part"] for r in revs if r["part"]), None),
                 "latest_id": latest_row["id"],
                 "latest_version": latest_row["version"],
                 "latest_revision": latest_row["revision"],
@@ -360,6 +419,9 @@ def build_views(
                 "latest_size": latest_row["size"],
                 "latest_file_path": latest_row["file_path"],
                 "latest_filename": latest_row["filename"],
+                "latest_duration_s": latest_row["duration_s"],
+                "latest_width": latest_row["width"],
+                "latest_height": latest_row["height"],
                 "revision_count": rev_count,
                 "next_revision": _next_revision_label(revs),
                 "revisions": [
@@ -375,6 +437,11 @@ def build_views(
                         "version": r["version"],
                         "size": r["size"],
                         "modified": r["modified"],
+                        "duration_s": r["duration_s"],
+                        "width": r["width"],
+                        "height": r["height"],
+                        "fps": r["fps"],
+                        "frames": r["frames"],
                         "review": r["review"],
                         "note": r["note"],
                         "is_latest": r["is_latest"],
@@ -481,6 +548,21 @@ def build_hierarchy(
 
         gate_latest = latest_ep_map.get((pid, eid))
         gate_history = ep_reviews_by_key.get((pid, eid), [])
+        cut_asset = pick_cut(ep_assets)
+        # The cut's parts as a strip, so an episode card can show its shape.
+        strip: list[dict[str, Any]] = []
+        if cut_asset and cut_asset["latest_duration_s"]:
+            strip_parts, _ = timing.resolve_parts(
+                timing.load_timing(cfg.library_root, proj, eid),
+                duration=cut_asset["latest_duration_s"],
+                fps=cut_asset["revisions"][0]["fps"],
+                cut_title=cut_asset["title"],
+                frames=cut_asset["revisions"][0]["frames"],
+            )
+            strip = [
+                {"kind": p["kind"], "start_s": p["start_s"], "end_s": p["end_s"]}
+                for p in strip_parts[:MAX_STRIP_PARTS]
+            ]
 
         episodes_out.append(
             {
@@ -506,6 +588,21 @@ def build_hierarchy(
                 "gate_note": gate_latest["note"] if gate_latest else "",
                 "gate_updated_utc": gate_latest["created_utc"] if gate_latest else None,
                 "gate_reviews": gate_history,
+                "cut": (
+                    {
+                        "asset_id": cut_asset["asset_id"],
+                        "video_id": cut_asset["latest_id"],
+                        "title": cut_asset["title"],
+                        "revision": cut_asset["latest_revision"],
+                        "review": cut_asset["latest_review"],
+                        "duration_s": cut_asset["latest_duration_s"],
+                        "width": cut_asset["latest_width"],
+                        "height": cut_asset["latest_height"],
+                        "strip": strip,
+                    }
+                    if cut_asset
+                    else None
+                ),
                 "kanban": kb,
                 "assets": ep_assets,
             }

@@ -7,10 +7,8 @@
   const React = SDK.React;
   const hooks = SDK.hooks || {};
   const components = SDK.components || {};
-  const Badge = components.Badge;
   const Button = components.Button;
   const Input = components.Input;
-  const Separator = components.Separator;
 
   const useState = hooks.useState || React.useState;
   const useEffect = hooks.useEffect || React.useEffect;
@@ -88,15 +86,19 @@
     return headers;
   }
 
+  // The dashboard's own fetch carries the session credential: a header on a
+  // loopback bind, the cookie behind a sign-in. A bare fetch() is refused (401)
+  // on loopback, so it is only the fallback for hosts without the helper.
+  function hostFetch(url, init) {
+    if (typeof SDK.authedFetch === "function") return SDK.authedFetch(url, init);
+    return fetch(url, Object.assign({ credentials: "same-origin" }, init));
+  }
+
   // Media subresources cannot carry custom headers, so fetch the authorized
   // bytes with the same capability and expose them as a short-lived object URL.
   async function apiFetchBytes(path, capability) {
     const url = withProfile(API_BASE + path);
-    const res = await fetch(url, {
-      method: "GET",
-      headers: assemblyHeaders(capability),
-      credentials: "same-origin",
-    });
+    const res = await hostFetch(url, { method: "GET", headers: assemblyHeaders(capability) });
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.blob();
   }
@@ -116,11 +118,10 @@
       requestOpts.headers || {},
       requestOpts.body ? { "Content-Type": "application/json" } : {}
     );
-    const res = await fetch(url, {
+    const res = await hostFetch(url, {
       method: requestOpts.method || "GET",
       headers: headers,
       body: requestOpts.body ? JSON.stringify(requestOpts.body) : undefined,
-      credentials: "same-origin",
     });
     if (!res.ok) {
       let msg = "HTTP " + res.status;
@@ -226,11 +227,9 @@
     return (pin.video_id || "") + " · " + (pin.role || "") + " · " + (pin.revision || "");
   }
 
-  function decisionBadge(decision) {
-    const label = decision === "approved" ? "Approved" : decision === "feedback" ? "Feedback" : "Needs review";
-    const variant = decision === "approved" ? "default" : decision === "feedback" ? "destructive" : "secondary";
-    if (Badge) return e(Badge, { variant: variant }, label);
-    return e("span", { style: { fontSize: 11, fontWeight: 600 } }, label);
+  function decisionBadge(decision, gate) {
+    const label = decision === "approved" ? "Approved" : decision === "feedback" ? (gate ? "Changes requested" : "Feedback") : gate ? "Gate open" : "Needs review";
+    return e("span", { className: "hsr-badge", "data-decision": decision || "open" }, label);
   }
 
   function ProgressBar(props) {
@@ -253,6 +252,228 @@
         e("span", null, (props.approved || 0) + "/" + total + " approved"),
         e("span", null, (props.feedback || 0) + " feedback · " + (props.open || 0) + " open")
       )
+    );
+  }
+
+  // Proportional strip of the parts a cut is made of.
+  function CutStrip(props) {
+    const strip = props.strip || [];
+    if (strip.length < 2) return null;
+    return e(
+      "div",
+      { className: "hsr-strip", "aria-hidden": true },
+      strip.map((seg, i) =>
+        e("i", { key: i, "data-kind": seg.kind, style: { flexGrow: Math.max(0.001, (seg.end_s || seg.start_s) - seg.start_s) } })
+      )
+    );
+  }
+
+  // Captions carry full checksums; ten characters identify one just as well.
+  function shortHashes(text) {
+    return String(text || "").replace(/\b[0-9a-f]{40,64}\b/gi, (hash) => hash.slice(0, 10) + "…");
+  }
+
+  const needsHeader = () => typeof SDK.authedFetch === "function" && !window.__HERMES_AUTH_REQUIRED__;
+
+  // Behind a sign-in the cookie authorizes a media element, which then streams.
+  // On loopback the credential is a header no media element can send, so the
+  // bytes are fetched and held as a blob; a large file waits for a click first.
+  const AUTO_LOAD_BYTES = 64 * 1024 * 1024;
+  const POLL_MS = 60000;
+  function useMediaUrl(rev) {
+    const [state, setState] = useState({ key: null, url: null, error: "" });
+    const [allowed, setAllowed] = useState([]); // the large files that were asked for
+    const key = rev ? rev.id + ":" + (rev.version || "") : null;
+    const waiting = Boolean(rev) && needsHeader() && !allowed.includes(key) && (rev.size || 0) > AUTO_LOAD_BYTES;
+    useEffect(() => {
+      if (!rev || waiting) return undefined;
+      const base = window.__HERMES_BASE_PATH__ || "";
+      const path = withProfile(API_BASE + "/media/" + encodeURIComponent(rev.id) + "?rev=" + encodeURIComponent(rev.version || ""));
+      if (!needsHeader()) {
+        setState({ key: key, url: base + path, error: "" });
+        return undefined;
+      }
+      let live = true;
+      let blobUrl = null;
+      const abort = typeof AbortController === "undefined" ? null : new AbortController();
+      (async () => {
+        try {
+          const res = await hostFetch(path, abort ? { signal: abort.signal } : undefined);
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          const blob = await res.blob();
+          if (!live) return;
+          blobUrl = URL.createObjectURL(blob);
+          setState({ key: key, url: blobUrl, error: "" });
+        } catch (err) {
+          if (live) setState({ key: key, url: null, error: String((err && err.message) || err) });
+        }
+      })();
+      return () => {
+        live = false;
+        if (abort) abort.abort();
+        if (blobUrl) URL.revokeObjectURL(blobUrl);
+      };
+    }, [key, waiting]);
+    const own = state.key === key ? state : { url: null, error: "" };
+    return { url: own.url, error: own.error, load: waiting ? () => setAllowed((keys) => keys.concat(key)) : null };
+  }
+
+  function MediaStage(props) {
+    const rev = props.rev;
+    const media = useMediaUrl(rev);
+    if (!media.url) {
+      return e(
+        "div",
+        { className: "hsr-media-stage hsr-media-wait" },
+        media.load
+          ? e("button", { type: "button", className: "hsr-tl-btn", onClick: media.load }, "Load " + rev.media_type + " (" + fmtBytes(rev.size) + ")")
+          : media.error ? "Could not load this file: " + media.error : "Loading media…"
+      );
+    }
+    const common = { key: rev.id + ":" + rev.version, ref: props.mediaRef, src: media.url, controls: true, preload: "metadata", onTimeUpdate: props.onTime, onSeeked: props.onTime };
+    return e(
+      "div",
+      { className: "hsr-media-stage", "data-media": rev.media_type },
+      rev.media_type === "video"
+        ? e("video", Object.assign(common, { playsInline: !(isPhone() && !document.documentElement.requestFullscreen), onPlay: playFullscreen, onLoadedMetadata: props.onReady }))
+        : rev.media_type === "audio"
+          ? e("audio", Object.assign(common, { onLoadedMetadata: props.onReady }))
+          : e("img", { src: media.url, alt: rev.title || rev.filename })
+    );
+  }
+
+  // Behind a sign-in the browser downloads the link itself; on loopback the bytes are fetched first.
+  async function saveFile(rev) {
+    const path = withProfile(API_BASE + "/media/" + encodeURIComponent(rev.id) + "?rev=" + encodeURIComponent(rev.version || ""));
+    const link = document.createElement("a");
+    link.download = rev.filename;
+    if (!needsHeader()) {
+      link.href = (window.__HERMES_BASE_PATH__ || "") + path + "&download=1";
+      link.click();
+      return;
+    }
+    const res = await hostFetch(path);
+    if (!res.ok) throw new Error("Download failed: HTTP " + res.status);
+    link.href = URL.createObjectURL(await res.blob());
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  }
+
+  // The episode's cut on a time axis: parts, their own clips, and the notes pinned to it.
+  function EpisodeTimeline(props) {
+    const [data, setData] = useState(null);
+    const [time, setTime] = useState(0);
+    const [clip, setClip] = useState(null);
+    const mediaRef = useRef(null);
+    const pendingSeek = useRef(null);
+    const scope = props.projectId + "/" + props.episodeId;
+
+    useEffect(() => {
+      let live = true;
+      apiFetch("/timeline?project=" + encodeURIComponent(props.projectId) + "&episode=" + encodeURIComponent(props.episodeId))
+        .then((next) => { if (live) setData(Object.assign({ scope: scope }, next)); })
+        // A failed refresh keeps the player that is on screen; the next one catches up.
+        .catch(() => { if (live) setData((prev) => (prev && prev.scope === scope ? prev : { scope: scope, parts: [] })); });
+      return () => { live = false; };
+    }, [scope, props.refreshKey]);
+    useEffect(() => { setClip(null); setTime(0); pendingSeek.current = null; }, [scope]);
+
+    if (!data || data.scope !== scope || !data.cut || !data.duration_s) return null;
+    const total = data.duration_s;
+    const pct = (t) => Math.min(100, Math.max(0, (t / total) * 100)) + "%";
+    const parts = data.parts || [];
+    const current = parts.find((part) => time >= part.start_s && time < part.end_s) || null;
+    const seek = (t) => {
+      setTime(t);
+      setClip(null);
+      if (mediaRef.current) {
+        mediaRef.current.currentTime = t;
+      } else {
+        pendingSeek.current = t;
+      }
+    };
+    const playClip = (part) => {
+      if (mediaRef.current) mediaRef.current.pause();
+      setClip(part);
+    };
+    const onTime = (ev) => { if (!clip) setTime(ev.currentTarget.currentTime); };
+    const onReady = (ev) => {
+      if (pendingSeek.current !== null) {
+        ev.currentTarget.currentTime = pendingSeek.current;
+        pendingSeek.current = null;
+      }
+    };
+    const cutRev = { id: data.cut.video_id, version: data.cut.version, media_type: data.cut.media_type, size: data.cut.size, filename: data.cut.filename };
+    const clipRev = clip ? clip.clip.revisions.find((rev) => rev.is_latest) || clip.clip.revisions[0] : null;
+
+    return e(
+      "section",
+      { className: "hsr-panel hsr-cut", "aria-label": "Timeline" },
+      e(
+        "div",
+        { className: "hsr-meta-row" },
+        e("strong", null, clip ? clip.label + " · " + clip.clip.title : data.cut.asset_title + " · " + data.cut.revision),
+        clip
+          ? e("button", { type: "button", className: "hsr-link", onClick: () => seek(clip.start_s) }, "Back to the cut")
+          : e("span", { className: "hsr-num" }, fmtSeconds(Math.floor(time)) + " / " + fmtSeconds(Math.floor(total)))
+      ),
+      // The cut stays loaded behind a clip: it can be hundreds of megabytes.
+      e("div", { hidden: Boolean(clip) }, e(MediaStage, { rev: cutRev, mediaRef: mediaRef, onTime: onTime, onReady: onReady })),
+      clipRev ? e(MediaStage, { rev: clipRev }) : null,
+      e(
+        "div",
+        { className: "hsr-cut-lanes" },
+        e(
+          "div",
+          { className: "hsr-cut-lane" },
+          parts.map((part) =>
+            e(
+              "button",
+              {
+                key: part.id,
+                type: "button",
+                className: "hsr-cut-part",
+                "data-kind": part.kind,
+                "aria-current": current === part ? "true" : undefined,
+                style: { left: pct(part.start_s), width: pct(part.duration_s) },
+                title: part.label + " · " + part.title + " · " + fmtSeconds(part.start_s),
+                "aria-label": "Go to " + part.label + " " + part.title + " at " + fmtSeconds(part.start_s),
+                onClick: () => seek(part.start_s),
+              },
+              part.duration_s / total > 0.03 ? part.label : null
+            )
+          )
+        ),
+        e(
+          "div",
+          { className: "hsr-cut-lane hsr-cut-notes" },
+          (data.notes || [])
+            .filter((item) => item.on_cut && item.time_s !== null)
+            .map((item) =>
+              e("button", {
+                key: item.id,
+                type: "button",
+                className: "hsr-cut-note",
+                "data-decision": item.decision,
+                style: { left: pct(item.time_s) },
+                title: fmtSeconds(item.time_s) + " · " + (item.note || item.decision),
+                "aria-label": "Note at " + fmtSeconds(item.time_s) + ": " + (item.note || item.decision),
+                onClick: () => seek(item.time_s),
+              })
+            )
+        ),
+        e("b", { className: "hsr-cut-head", style: { left: pct(clip ? clip.start_s : time) } })
+      ),
+      current && !clip
+        ? e(
+            "div",
+            { className: "hsr-meta-row" },
+            e("span", null, current.label + " · " + current.title),
+            current.clip
+              ? e("button", { type: "button", className: "hsr-link", onClick: () => playClip(current) }, "Play clip " + current.clip.latest_revision)
+              : e("span", null, "no clip yet")
+          )
+        : null
     );
   }
 
@@ -651,27 +872,88 @@
     const [stampedTime, setStampedTime] = useState(null);
     const [saving, setSaving] = useState(false);
     const [formErr, setFormErr] = useState("");
+    const [refreshKey, setRefreshKey] = useState(0);
     const mediaRef = useRef(null);
+    const reviewerTouched = useRef(false);
+    const reviewsFor = useRef(null);
+    const assetOnScreen = useRef(null);
+    assetOnScreen.current = selectedAssetId;
+    // The file the review form is about: { id, version }.
+    const [subject, setSubject] = useState(null);
 
-    const loadSnapshot = useCallback(async () => {
-      setLoading(true);
-      setError("");
+    // Stable on purpose: depending on the reviewer re-read the whole library on every keystroke.
+    // Quiet: a refresh nobody asked for neither clears an error on screen nor reports its own.
+    const loadSnapshot = useCallback(async (mode) => {
+      const quiet = mode === "quiet";
+      if (!quiet) {
+        setLoading(true);
+        setError("");
+      }
       try {
         const data = await apiFetch("/snapshot");
         setSnap(data);
-        if (data && data.config && data.config.default_reviewer && reviewer === "owner") {
+        setRefreshKey((n) => n + 1);
+        if (data && data.config && data.config.default_reviewer && !reviewerTouched.current) {
           setReviewer(data.config.default_reviewer);
         }
       } catch (err) {
-        setError(String((err && err.message) || err || "Failed to load Screening Room"));
+        if (!quiet) setError(String((err && err.message) || err || "Failed to load Screening Room"));
       } finally {
-        setLoading(false);
+        if (!quiet) setLoading(false);
       }
-    }, [reviewer]);
+    }, []);
 
     useEffect(() => {
       loadSnapshot();
     }, [loadSnapshot]);
+
+    // The agent tools publish from another process, which cannot reach the socket below.
+    useEffect(() => {
+      const timer = setInterval(() => { if (!document.hidden) loadSnapshot("quiet"); }, POLL_MS);
+      return () => clearInterval(timer);
+    }, [loadSnapshot]);
+
+    // Reviews and syncs made through this backend arrive at once on the plugin's socket.
+    useEffect(() => {
+      if (typeof SDK.buildWsUrl !== "function" || typeof WebSocket === "undefined") return undefined;
+      let socket = null;
+      let retry = null;
+      let settle = null;
+      let closed = false;
+      let dropped = false;
+      const connect = async () => {
+        try {
+          const url = await SDK.buildWsUrl(API_BASE + "/events");
+          if (closed) return;
+          socket = new WebSocket(url);
+          // One refresh per burst, however long the burst lasts.
+          const refreshSoon = () => {
+            if (settle !== null) return;
+            settle = setTimeout(() => { settle = null; loadSnapshot("quiet"); }, 400);
+          };
+          socket.onmessage = refreshSoon;
+          socket.onopen = () => { if (dropped) refreshSoon(); }; // catch up on what was missed
+          socket.onclose = () => {
+            dropped = true;
+            if (!closed) retry = setTimeout(connect, 10000);
+          };
+        } catch {
+          if (!closed) retry = setTimeout(connect, 30000);
+        }
+      };
+      connect();
+      return () => {
+        closed = true;
+        clearTimeout(retry);
+        clearTimeout(settle);
+        if (socket) socket.close();
+      };
+    }, [loadSnapshot]);
+
+    const editReviewer = (ev) => {
+      reviewerTouched.current = true;
+      setReviewer(ev.target.value);
+    };
 
     const episodes = (snap && snap.episodes) || [];
     const projects = (snap && snap.projects) || [];
@@ -706,6 +988,9 @@
     }, [activeAsset, selectedVideoId]);
 
     const loadReviews = useCallback(async (asset) => {
+      const wanted = asset ? asset.asset_id : null;
+      if (reviewsFor.current !== wanted) setReviews([]);
+      reviewsFor.current = wanted;
       if (!asset || !asset.revisions || !asset.revisions.length) {
         setReviews([]);
         return;
@@ -713,9 +998,10 @@
       const ids = asset.revisions.map((r) => r.id).join(",");
       try {
         const rows = await apiFetch("/reviews?videos=" + encodeURIComponent(ids) + "&limit=100");
-        setReviews(Array.isArray(rows) ? rows : []);
+        // A slow answer for the asset just left must not replace this one's history.
+        if (reviewsFor.current === wanted) setReviews(Array.isArray(rows) ? rows : []);
       } catch {
-        setReviews([]);
+        // Keep this asset's history; the next refresh tries again.
       }
     }, []);
 
@@ -730,8 +1016,18 @@
       setFormErr("");
     }, [selectedAssetId, selectedEpisode]);
 
+    useEffect(() => {
+      if (!activeRev || (subject && subject.id === activeRev.id)) return;
+      if (subject) setStampedTime(null); // a moment in the other file
+      setSubject({ id: activeRev.id, version: activeRev.version });
+    }, [activeRev, subject]);
+    // The same revision was overwritten on disk since it was opened.
+    const replaced = Boolean(activeRev && subject && subject.id === activeRev.id && subject.version !== activeRev.version);
+
     async function submitAssetReview(decision) {
-      if (!activeRev) return;
+      if (!activeRev || replaced) return;
+      const reviewed = activeAsset;
+      const stillHere = () => assetOnScreen.current === reviewed.asset_id;
       if (decision === "feedback" && !note.trim()) {
         setFormErr("Feedback requires a note.");
         return;
@@ -751,12 +1047,17 @@
             source: "hermes-dashboard",
           },
         });
-        setNote("");
-        setStampedTime(null);
+        // Moved on while it was saving: the form now belongs to another asset.
+        if (stillHere()) {
+          setNote("");
+          setStampedTime(null);
+        }
         await loadSnapshot();
-        await loadReviews(activeAsset);
+        if (stillHere()) await loadReviews(reviewed);
       } catch (err) {
-        setFormErr(String((err && err.message) || err));
+        const message = String((err && err.message) || err);
+        if (stillHere()) setFormErr(message);
+        else setError("The review of " + reviewed.title + " was not saved: " + message);
       } finally {
         setSaving(false);
       }
@@ -810,6 +1111,21 @@
       return e("button", { type: "button", onClick: onClick, disabled: disabled }, label);
     }
 
+    // One choice out of a few, with the current one announced as pressed.
+    function Choice(label, options, value, onChange) {
+      return e(
+        "div",
+        { className: "hsr-choice", role: "group", "aria-label": label },
+        options.map((option) =>
+          e("button", { key: option[0], type: "button", "aria-pressed": value === option[0], onClick: () => onChange(option[0]) }, option[1])
+        )
+      );
+    }
+
+    const banner = error && snap
+      ? e("div", { className: "hsr-banner", role: "alert" }, e("span", null, error), e("button", { type: "button", className: "hsr-link", onClick: () => setError("") }, "Dismiss"))
+      : null;
+
     if (loading && !snap) {
       return e("div", { className: "hsr-root" }, e("p", null, "Loading Screening Room…"));
     }
@@ -824,9 +1140,6 @@
 
     // Asset Review Viewer
     if (activeAsset && activeRev) {
-      const mediaUrl = withProfile(
-        API_BASE + "/media/" + encodeURIComponent(activeRev.id) + "?rev=" + encodeURIComponent(activeRev.version || "")
-      );
       const siblings = activeEpisode ? activeEpisode.assets || [] : allAssets;
       const idx = siblings.findIndex((a) => a.asset_id === activeAsset.asset_id);
       const prevAsset = idx > 0 ? siblings[idx - 1] : null;
@@ -835,14 +1148,15 @@
       return e(
         "div",
         { className: "hsr-root" },
+        banner,
         e(
           "div",
           { className: "hsr-toolbar" },
           e(
             "div",
             { className: "hsr-toolbar-group" },
-            Btn("← Back", () => { setSelectedAssetId(null); setSelectedVideoId(null); setFormErr(""); }, "ghost"),
-            e("strong", null, activeAsset.title),
+            Btn(activeEpisode ? "← " + activeEpisode.code : "← Back", () => { setSelectedAssetId(null); setSelectedVideoId(null); setFormErr(""); }, "ghost"),
+            e("h2", { className: "hsr-title" }, activeAsset.title),
             decisionBadge(activeRev.review)
           ),
           e(
@@ -850,7 +1164,7 @@
             { className: "hsr-toolbar-group" },
             prevAsset ? Btn("← Prev", () => { setSelectedAssetId(prevAsset.asset_id); setSelectedVideoId(prevAsset.latest_id); }, "outline") : null,
             nextAsset ? Btn("Next →", () => { setSelectedAssetId(nextAsset.asset_id); setSelectedVideoId(nextAsset.latest_id); }, "outline") : null,
-            e("a", { href: mediaUrl + "&download=1", download: activeRev.filename, style: { fontSize: 12 } }, "Download")
+            Btn("Download", () => saveFile(activeRev).catch((err) => setError(String((err && err.message) || err))), "ghost")
           )
         ),
         e(
@@ -859,15 +1173,7 @@
           e(
             "div",
             { style: { display: "flex", flexDirection: "column", gap: 12 } },
-            e(
-              "div",
-              { className: "hsr-media-stage" },
-              activeRev.media_type === "video"
-                ? e("video", { key: activeRev.id + ":" + activeRev.version, ref: mediaRef, src: mediaUrl, controls: true, playsInline: !(isPhone() && !document.documentElement.requestFullscreen), preload: "metadata", onPlay: playFullscreen })
-                : activeRev.media_type === "audio"
-                  ? e("div", { style: { padding: 16, background: "transparent" } }, e("audio", { key: activeRev.id, ref: mediaRef, src: mediaUrl, controls: true, style: { width: "100%" } }))
-                  : e("img", { src: mediaUrl, alt: activeRev.title || activeRev.filename })
-            ),
+            e(MediaStage, { rev: activeRev, mediaRef: mediaRef }),
             e(
               "div",
               { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 8 } },
@@ -887,7 +1193,7 @@
                 )
               ),
               e("div", { className: "hsr-meta-row" }, e("span", null, activeRev.filename + " · " + fmtBytes(activeRev.size))),
-              activeRev.note ? e("p", { style: { margin: 0, fontSize: 13, whiteSpace: "pre-wrap" } }, activeRev.note) : null
+              activeRev.note ? e("p", { className: "hsr-note" }, shortHashes(activeRev.note)) : null
             )
           ),
           e(
@@ -913,20 +1219,29 @@
                   : null
               ),
               Input
-                ? e(Input, { value: reviewer, onChange: (ev) => setReviewer(ev.target.value), placeholder: "Reviewer" })
-                : e("input", { value: reviewer, onChange: (ev) => setReviewer(ev.target.value), placeholder: "Reviewer" }),
+                ? e(Input, { value: reviewer, onChange: editReviewer, placeholder: "Reviewer", "aria-label": "Reviewer" })
+                : e("input", { value: reviewer, onChange: editReviewer, placeholder: "Reviewer", "aria-label": "Reviewer" }),
               e("textarea", {
                 className: "hsr-textarea",
                 value: note,
                 onChange: (ev) => setNote(ev.target.value),
                 placeholder: "Creative notes or requested changes…",
+                "aria-label": "Review note",
               }),
-              formErr ? e("div", { style: { color: "#f87171", fontSize: 12 } }, formErr) : null,
+              formErr ? e("div", { className: "hsr-form-error", role: "alert" }, formErr) : null,
+              replaced
+                ? e(
+                    "div",
+                    { className: "hsr-form-error", role: "alert" },
+                    activeRev.revision + " was replaced on disk after you opened it. Watch the new file before you review it. ",
+                    e("button", { type: "button", className: "hsr-link", onClick: () => { setStampedTime(null); setSubject({ id: activeRev.id, version: activeRev.version }); } }, "Review the new file")
+                  )
+                : null,
               e(
                 "div",
                 { className: "hsr-toolbar-group" },
-                Btn("Approve", () => submitAssetReview("approved"), "default", saving),
-                Btn("Send Feedback", () => submitAssetReview("feedback"), "secondary", saving)
+                Btn("Approve", () => submitAssetReview("approved"), "default", saving || replaced),
+                Btn("Send Feedback", () => submitAssetReview("feedback"), "secondary", saving || replaced)
               )
             ),
             e(
@@ -975,6 +1290,7 @@
       return e(
         "div",
         { className: "hsr-root" },
+        banner,
         e(
           "div",
           { className: "hsr-toolbar" },
@@ -982,11 +1298,14 @@
             "div",
             { className: "hsr-toolbar-group" },
             Btn("← Projects", () => { setSelectedEpisode(null); setFormErr(""); }, "ghost"),
-            e("strong", null, activeEpisode.title),
-            decisionBadge(activeEpisode.gate_decision)
+            e("h2", { className: "hsr-title" }, activeEpisode.title),
+            decisionBadge(activeEpisode.gate_decision, true)
           ),
-          Btn("Refresh", loadSnapshot, "outline")
+          Btn("Refresh", loadSnapshot, "outline", loading)
         ),
+        activeEpisode.cut
+          ? e(EpisodeTimeline, { projectId: activeEpisode.project_id, episodeId: activeEpisode.episode_id, refreshKey: refreshKey })
+          : null,
         e(
           "div",
           { className: "hsr-two-col" },
@@ -994,7 +1313,7 @@
             "div",
             { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 10 } },
             e("strong", null, "Episode Gate"),
-            activeEpisode.description ? e("p", { style: { margin: 0, fontSize: 13 } }, activeEpisode.description) : null,
+            activeEpisode.description ? e("p", { className: "hsr-note" }, activeEpisode.description) : null,
             e(ProgressBar, {
               approved: activeEpisode.approved_assets,
               feedback: activeEpisode.feedback_assets,
@@ -1006,8 +1325,9 @@
               value: note,
               onChange: (ev) => setNote(ev.target.value),
               placeholder: "Episode gate decision note…",
+              "aria-label": "Gate note",
             }),
-            formErr ? e("div", { style: { color: "#f87171", fontSize: 12 } }, formErr) : null,
+            formErr ? e("div", { className: "hsr-form-error", role: "alert" }, formErr) : null,
             e(
               "div",
               { className: "hsr-toolbar-group" },
@@ -1062,7 +1382,7 @@
                 e("strong", { style: { color: "inherit", fontSize: 14 } }, asset.title),
                 decisionBadge(asset.latest_review)
               ),
-              asset.note ? e("div", { style: { fontSize: 12, opacity: 0.8 } }, asset.note.slice(0, 140)) : null,
+              asset.note ? e("div", { className: "hsr-card-note" }, shortHashes(asset.note)) : null,
               e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))
             )
           )
@@ -1072,60 +1392,75 @@
 
     // Home view: Projects & Episodes or All Assets
     const q = query.trim().toLowerCase();
+    const projectTitle = {};
+    projects.forEach((proj) => { projectTitle[proj.project_id] = proj.title || ""; });
     const filteredAssets = allAssets.filter((a) => {
       if (statusFilter === "open" && a.latest_review) return false;
       if (statusFilter === "feedback" && a.latest_review !== "feedback") return false;
       if (statusFilter === "approved" && a.latest_review !== "approved") return false;
       if (!q) return true;
-      return (a.title + " " + a.project_id + " " + a.episode_id + " " + (a.note || "")).toLowerCase().includes(q);
+      return (a.title + " " + a.project_id + " " + projectTitle[a.project_id] + " " + a.episode_id + " " + (a.note || "")).toLowerCase().includes(q);
     });
+
+    const episodeMatches = (ep) => {
+      if (statusFilter === "open" && ep.unreviewed_assets === 0 && ep.gate_decision) return false;
+      if (statusFilter === "feedback" && ep.feedback_assets === 0 && ep.gate_decision !== "feedback") return false;
+      if (statusFilter === "approved" && ep.gate_decision !== "approved" && ep.approved_assets === 0) return false;
+      return !q || (ep.title + " " + ep.episode_id + " " + ep.project_id + " " + projectTitle[ep.project_id] + " " + (ep.description || "")).toLowerCase().includes(q);
+    };
+    const filteredProjects = projects
+      .map((proj) => Object.assign({}, proj, { shown: (proj.episodes || []).filter(episodeMatches) }))
+      .filter((proj) => proj.shown.length || (!q && statusFilter === "all"));
+    const nothing = view === "projects" ? projects.length > 0 && !filteredProjects.length : allAssets.length > 0 && !filteredAssets.length;
 
     return e(
       "div",
       { className: "hsr-root" },
+      banner,
       e(
         "div",
         { className: "hsr-toolbar" },
         e(
           "div",
           { className: "hsr-toolbar-group" },
-          Btn("Projects", () => setView("projects"), view === "projects" ? "default" : "outline"),
-          Btn("All Assets (" + allAssets.length + ")", () => setView("assets"), view === "assets" ? "default" : "outline")
+          Choice("View", [["projects", "Projects"], ["assets", "All Assets (" + allAssets.length + ")"]], view, setView)
         ),
         e(
           "div",
           { className: "hsr-toolbar-group" },
           Input
-            ? e(Input, { value: query, onChange: (ev) => setQuery(ev.target.value), placeholder: "Search…", style: { width: 200 } })
+            ? e(Input, { value: query, onChange: (ev) => setQuery(ev.target.value), placeholder: "Search…", "aria-label": "Search", style: { width: 200 } })
             : e("input", { value: query, onChange: (ev) => setQuery(ev.target.value), placeholder: "Search…" }),
-          Btn("All", () => setStatusFilter("all"), statusFilter === "all" ? "secondary" : "ghost"),
-          Btn("Open", () => setStatusFilter("open"), statusFilter === "open" ? "secondary" : "ghost"),
-          Btn("Feedback", () => setStatusFilter("feedback"), statusFilter === "feedback" ? "secondary" : "ghost"),
-          Btn("Approved", () => setStatusFilter("approved"), statusFilter === "approved" ? "secondary" : "ghost"),
+          Choice("Status", [["all", "All"], ["open", "Needs review"], ["feedback", "Feedback"], ["approved", "Approved"]], statusFilter, setStatusFilter),
           Btn("Sync Kanban", triggerSync, "outline", saving),
-          Btn("Refresh", loadSnapshot, "outline")
+          Btn("Refresh", loadSnapshot, "outline", loading)
         )
       ),
-      Separator ? e(Separator, null) : null,
+      nothing
+        ? e(
+            "div",
+            { className: "hsr-panel hsr-empty" },
+            e("span", null, "Nothing matches this search and filter."),
+            e("button", { type: "button", className: "hsr-link", onClick: () => { setQuery(""); setStatusFilter("all"); } }, "Clear filters")
+          )
+        : null,
       view === "projects"
         ? projects.length === 0
           ? e("div", { className: "hsr-panel" }, "No screening projects yet. Configure library_root or publish an asset via screening_publish_asset.")
-          : projects.map((proj) =>
+          : filteredProjects.map((proj) =>
               e(
                 "div",
                 { key: proj.project_id, style: { display: "flex", flexDirection: "column", gap: 10 } },
                 e(
                   "div",
                   { className: "hsr-meta-row" },
-                  e("strong", { style: { fontSize: 15, color: "inherit" } }, proj.title),
+                  e("h2", { className: "hsr-title" }, proj.title),
                   e("span", null, proj.episode_count + " episodes · " + proj.asset_count + " assets")
                 ),
                 e(
                   "div",
                   { className: "hsr-grid" },
-                  (proj.episodes || [])
-                    .filter((ep) => !q || (ep.title + " " + ep.episode_id + " " + (ep.description || "")).toLowerCase().includes(q))
-                    .map((ep) =>
+                  proj.shown.map((ep) =>
                       e(
                         "button",
                         {
@@ -1140,10 +1475,11 @@
                         e(
                           "div",
                           { className: "hsr-meta-row" },
-                          e("strong", { style: { color: "inherit" } }, ep.code),
-                          decisionBadge(ep.gate_decision)
+                          e("span", { className: "hsr-num" }, ep.code + (ep.cut && ep.cut.duration_s ? " · " + fmtSeconds(Math.floor(ep.cut.duration_s)) : "")),
+                          decisionBadge(ep.gate_decision, true)
                         ),
-                        e("div", { style: { fontWeight: 600, fontSize: 14 } }, ep.title),
+                        e("div", { className: "hsr-card-title" }, ep.title),
+                        ep.cut ? e(CutStrip, { strip: ep.cut.strip }) : null,
                         e(ProgressBar, {
                           approved: ep.approved_assets,
                           feedback: ep.feedback_assets,
@@ -1178,7 +1514,7 @@
                   e("span", null, asset.project_id + " / " + asset.episode_id),
                   decisionBadge(asset.latest_review)
                 ),
-                e("div", { style: { fontWeight: 600, fontSize: 14 } }, asset.title),
+                e("div", { className: "hsr-card-title" }, asset.title),
                 e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))
               )
             )

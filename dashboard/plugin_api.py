@@ -10,6 +10,8 @@ Provides:
 - Base64 data-URL image preview endpoint (`/media-data/{video_id}`) so Desktop
   plugins work seamlessly on local, remote, and OAuth gateways without raw
   bridge access.
+- Read-only episode timeline (`/timeline`): the cut, its parts and the notes
+  pinned to it, built from the catalog and review ledger alone.
 - WebSocket `/events` hub for live updates alongside `broadcast_plugin_event`.
 """
 from __future__ import annotations
@@ -106,6 +108,22 @@ def _content_disposition(filename: Any, mode: str = "inline") -> str:
 def _cfg():
     config_mod, _, _, _ = _load_core()
     return config_mod.load_screening_config()
+
+
+def _load_timeline():
+    """Load the episode timeline module once, via the same core package."""
+    _load_core()
+    full = "hermes_screening_room_core.timeline"
+    if full not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            full, PLUGIN_DIR / "screening_room" / "timeline.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load {full}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules[full]
 
 
 def _load_view():
@@ -305,6 +323,27 @@ async def list_assets(
     if episode:
         rows = [a for a in rows if a["episode_id"] == episode]
     return rows
+
+
+@router.get("/timeline")
+async def get_timeline(
+    project: str = Query(...),
+    episode: str = Query(...),
+    video: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """One episode as a timeline: its cut, parts, bound clips and timed notes.
+
+    Read-only, and independent of the versioned assembly store: it is built
+    from the catalog and the review ledger, which this router already serves.
+    """
+    timeline_mod = _load_timeline()
+    cfg = _cfg()
+    try:
+        return await asyncio.to_thread(
+            timeline_mod.build_episode_timeline, cfg, project, episode, video_id=video or None
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/kanban-badges")

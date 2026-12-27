@@ -331,6 +331,7 @@ class ScreeningRoomTests(unittest.TestCase):
             {
                 "screening_list_projects",
                 "screening_get_episode",
+                "screening_get_timeline",
                 "screening_list_reviews",
                 "screening_publish_asset",
                 "screening_create_episode",
