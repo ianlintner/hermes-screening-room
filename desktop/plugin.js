@@ -1657,7 +1657,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
 
   // Swipe left/right between assets. Controls that use horizontal drags opt out.
   const onTouchStart = (ev) => {
-    const busy = ev.touches.length > 1 || ev.target.closest?.('input, textarea, button, .sr-rail')
+    const busy = ev.touches.length > 1 || ev.target.closest?.('input, textarea, button, .sr-rail, .sr-pseudo-fs')
     swipeRef.current = busy ? null : { x: ev.touches[0].clientX, y: ev.touches[0].clientY }
   }
   const onTouchEnd = (ev) => {
@@ -1704,19 +1704,24 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   }, [revisions])
 
   const submitReview = useMutation({
-    mutationFn: (payload) => api('/reviews', { method: 'POST', body: payload }),
-    onSuccess: () => {
+    mutationFn: ({ body }) => api('/reviews', { method: 'POST', body }),
+    // The reviewer may have moved on before the save returns: `asset` is then
+    // the new one, and its form must be left alone.
+    onSuccess: (_data, { assetId }) => {
       haptic('success')
-      setNote('')
-      setStampedTime(null)
-      setFormError('')
-      setSavedFor(asset.asset_id)
+      if (assetId === asset.asset_id) {
+        setNote('')
+        setStampedTime(null)
+        setFormError('')
+        setSavedFor(assetId)
+      }
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')
-      queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(asset.asset_id) })
+      queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(assetId) })
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
       onMutated?.()
     },
-    onError: (e) => {
+    onError: (e, { assetId }) => {
+      if (assetId !== asset.asset_id) return host.notify?.({ kind: 'error', message: 'A review failed to save.' })
       setFormError(String(e?.message || e || 'Failed to save review'))
     },
   })
@@ -1728,7 +1733,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
       return
     }
     setFormError('')
-    submitReview.mutate({
+    submitReview.mutate({ assetId: asset.asset_id, body: {
       video_id: activeRev.id,
       version: activeRev.version,
       decision,
@@ -1736,7 +1741,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
       time_s: stampedTime,
       reviewer: reviewer.trim() || defaultReviewer || 'owner',
       source: 'hermes-desktop',
-    })
+    } })
   }
 
   const stampCurrentTime = () => {

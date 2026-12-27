@@ -362,7 +362,7 @@
 }
 
 @media (pointer: coarse) {
-  .hsr-root button {
+  :where(.hsr-root) button {
     min-height: 40px;
   }
   .hsr-root input,

@@ -87,7 +87,10 @@ const sdkShim = `
   export const queryClient = { invalidateQueries: () => {} };
   export const useQueryClient = () => queryClient;
   export const useQuery = () => ({ data: globalThis.__sr.reviews, isLoading: false, isError: false, refetch: () => {} });
-  export const useMutation = () => ({ mutate: () => {}, isPending: false });
+  export const useMutation = (options) => {
+    globalThis.__sr.mutationOptions = options;
+    return globalThis.__sr.mutation?.(options) ?? { mutate: () => {}, isPending: false };
+  };
   export const KANBAN_CARD_AREAS = { badges: 'b' }, KEYBINDS_AREA = 'k', PALETTE_AREA = 'p', ROUTES_AREA = 'r',
     SIDEBAR_NAV_AREA = 'n', STATUSBAR_AREAS = { right: 's' }, TRANSCRIPT_DIRECTIVE_AREA = 't';
 `
@@ -450,3 +453,14 @@ for (const phone of [true, false]) {
     assert.equal(requests, phone ? 1 : 0)
   })
 }
+
+test('a save that returns after moving on leaves the next asset alone', async (t) => {
+  let done
+  sdk.mutation = (options) => ({ mutate: (vars) => (done = () => sdk.mutationOptions.onSuccess(null, vars)), isPending: false })
+  t.after(() => delete sdk.mutation)
+  const ui = await mount([rev('r1')])
+  await ui.click(ui.byText('Approve'))
+  await ui.render({ ...ui.asset, asset_id: 'b' })
+  await act(async () => done())
+  assert.doesNotMatch(ui.container.textContent, /Review saved/)
+})
