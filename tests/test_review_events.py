@@ -40,7 +40,7 @@ class FakeKanban(types.ModuleType):
         return [types.SimpleNamespace(author="screening-room", body=b) for t, b in self.comments if t == task_id]
 
     def list_events(self, conn, task_id):
-        return [types.SimpleNamespace(kind="blocked", payload={"reason": self.reasons.get(task_id, "")})]
+        return [types.SimpleNamespace(kind=self.tasks[task_id].status, payload={"reason": self.reasons.get(task_id, "")})]
 
     def unblock_task(self, conn, task_id):
         self.tasks[task_id].status = "ready"
@@ -118,7 +118,7 @@ class ReviewEventTests(unittest.TestCase):
         (action,) = self.events.process(self.cfg)
         self.assertIn("> Tighten the open", self.kb.tasks[action["task_id"]].body)
 
-    def publisher(self, reason: str, title: str = "Cut", status: str = "blocked") -> None:
+    def publisher(self, reason: str, title: str = "Cut", status: str = "scheduled") -> None:
         self.kb.card("t_pub", status, title=title)
         self.kb.reasons["t_pub"] = reason
         self.events.record_origin(self.cfg, self.video_id, board="board", task_id="t_pub")
@@ -137,7 +137,7 @@ class ReviewEventTests(unittest.TestCase):
     def test_leaves_a_card_parked_for_another_reason(self) -> None:
         for reason, title, status in (
             ("Which title should I use?", "Cut", "blocked"),
-            (f"release on Friday {self.video_id}", "Cut", "scheduled"),
+            ("Waiting for the release date", "Cut", "scheduled"),
             (f"review of {self.video_id}", "OWNER HOLD: publish", "blocked"),
         ):
             self.publisher(reason, title, status)

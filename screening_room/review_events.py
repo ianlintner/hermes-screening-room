@@ -6,8 +6,9 @@ while the dispatcher was down is picked up on its next tick.
 
 For each new verdict on an episode whose project is linked to a Kanban board:
 
-* if the card that published the revision is blocked with that revision's
-  video_id in its block reason, comment the verdict on it and unblock it;
+* if the card that published the revision is parked on it (``kanban_schedule``
+  with no deadline, or blocked, with the revision's video_id in the reason),
+  comment the verdict on it and unblock it;
 * otherwise create one follow-up card, and comment on the episode's gate card.
 
 Cards titled "OWNER HOLD" are never unblocked.
@@ -34,7 +35,7 @@ log = logging.getLogger(__name__)
 TABLES = ("reviews", "episode_reviews")
 RETRY_SECONDS = 30  # many callers per dispatch tick; do not hammer a broken board
 GIVE_UP_SECONDS = 3600
-SAME_VERDICT_SECONDS = 600  # a repeat tap; later than this it is a new decision
+SAME_VERDICT_SECONDS = 60  # a repeat tap; later than this it is a new decision
 AUTHOR = "screening-room"
 LIMITS = (
     "This verdict is not a publish order. Release publicly only if an episode card already says this approval "
@@ -169,10 +170,12 @@ def _board_db(cfg: Any, board: str) -> Path:
 
 def _waits_for(kb: Any, conn: Any, task: Any, video_id: str) -> bool:
     """True only for a card that parked itself on this very revision."""
-    if task.status != "blocked":
+    if task.status not in ("blocked", "scheduled"):
         return False
-    blocks = [e for e in kb.list_events(conn, task.id) if e.kind == "blocked"]
-    return bool(blocks) and video_id in str((blocks[-1].payload or {}).get("reason") or "")
+    parks = [e for e in kb.list_events(conn, task.id) if e.kind == task.status]
+    payload = (parks[-1].payload or {}) if parks else {}
+    # A park with a deadline is waiting for that time, not for the owner.
+    return "scheduled_until" not in payload and video_id in str(payload.get("reason") or "")
 
 
 def _handle(

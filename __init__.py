@@ -197,8 +197,11 @@ def register(ctx: Any) -> None:
             if res.get("video_id"):
                 _record_origin(cfg, res["video_id"])
                 if os.environ.get("HERMES_KANBAN_TASK"):
+                    # schedule, not block: a second block on one card is routed to triage,
+                    # which would break publish, feedback, republish.
                     res["to_wait_for_verdict"] = (
-                        f"kanban_block(kind='needs_input', reason='Screening Room review of {res['video_id']}')"
+                        f"First screening_list_reviews(video_id='{res['video_id']}'); if it has no verdict yet: "
+                        f"kanban_schedule(reason='Screening Room review of {res['video_id']}') with no `until`."
                     )
             _emit_desktop_update(
                 "updated",
