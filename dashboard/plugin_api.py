@@ -29,6 +29,8 @@ from fastapi.responses import FileResponse, StreamingResponse
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024
+# Mirrors review_events.OWNER_ADMITTED; the ledger stores this in peer_ip.
+OWNER_ADMITTED = "owner-admitted"
 log = logging.getLogger(__name__)
 
 
@@ -84,6 +86,22 @@ async def _follow_up(events: Any, cfg: Any, table: str, review_id: int) -> dict[
     except Exception:
         log.warning("screening-room: review follow-up failed", exc_info=True)
         return None
+
+
+def _owner_admitted(request: Request) -> bool:
+    """Only host-computed authentication can authorize privileged follow-up.
+
+    ``reviewer`` is display data from the request body; the host's admission
+    flags are set by the gateway after validating a cookie, session token, or
+    native owner ticket. A direct, unauthenticated POST never reaches them.
+    """
+    state = getattr(request, "state", None)
+    if state is None:
+        return False
+    return bool(
+        getattr(state, "hosted_http_authenticated", False)
+        or getattr(state, "native_http_principal", None)
+    )
 
 
 def _reviewer_from(body: dict[str, Any], cfg: Any) -> str:
@@ -368,7 +386,7 @@ async def get_reviews(
 
 
 @router.post("/reviews")
-async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+async def post_review(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _, reviews_mod, _, catalog_mod = _load_core()
     cfg = _cfg()
     video_id = str(body.get("video_id") or "").strip()
@@ -402,8 +420,9 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             note=body.get("note", ""),
             time_s=body.get("time_s"),
             reviewer=_reviewer_from(body, cfg),
-            source=str(body.get("source") or "hermes-ui"),
+            source=OWNER_ADMITTED if _owner_admitted(request) else "unauthenticated",
             title=meta.get("title", ""),
+            client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -440,7 +459,7 @@ async def get_episode_reviews(
 
 
 @router.post("/episode-reviews")
-async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+async def post_episode_review(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _, reviews_mod, _, catalog_mod = _load_core()
     cfg = _cfg()
     project_id = str(body.get("project_id") or "").strip()
@@ -463,9 +482,10 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
             decision=body.get("decision"),
             note=body.get("note", ""),
             reviewer=_reviewer_from(body, cfg),
-            source=str(body.get("source") or "hermes-ui"),
+            source=OWNER_ADMITTED if _owner_admitted(request) else "unauthenticated",
             title=ep_match.get("title", ""),
             gate_card_id=((ep_match.get("kanban") or {}).get("gate_card") or {}).get("id"),
+            client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

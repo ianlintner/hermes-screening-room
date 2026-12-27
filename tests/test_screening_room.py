@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -324,6 +325,19 @@ class ScreeningRoomTests(unittest.TestCase):
             )
             self.assertEqual(response.status_code, 400)
             self.assertIn("version is required", response.json()["detail"])
+
+    def test_owner_admission_comes_from_host_state_not_the_reviewer_name(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        class State:
+            pass
+        request = types.SimpleNamespace(state=State())
+        self.assertFalse(plugin_api._owner_admitted(request))
+        request.state.hosted_http_authenticated = True
+        self.assertTrue(plugin_api._owner_admitted(request))
+        request.state.hosted_http_authenticated = False
+        request.state.native_http_principal = {"capabilities": ["http:owner"]}
+        self.assertTrue(plugin_api._owner_admitted(request))
 
     def test_review_follow_up_falls_back_to_saved_action(self) -> None:
         """A second lookup (or a slow dispatcher) still reports the Kanban card."""

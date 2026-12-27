@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import dataclasses
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -70,8 +71,8 @@ class FakeKanban(types.ModuleType):
         self.tasks[task_id] = types.SimpleNamespace(status="ready", **{**kwargs, "id": task_id})
         return task_id
 
-    def kanban_db_path(self, board=None):
-        return Path(self._board_dir) / (board or "default") / "kanban.db"
+    def kanban_home(self):
+        return self._home
 
 
 class FakeNotify(types.ModuleType):
@@ -104,6 +105,9 @@ class ReviewEventTests(unittest.TestCase):
         boards = root / "boards"
         (boards / "board").mkdir(parents=True)
         (boards / "board/kanban.db").touch()
+        host_boards = root / "kanban" / "boards" / "board"
+        host_boards.mkdir(parents=True, exist_ok=True)
+        (host_boards / "kanban.db").touch()
         self.cfg = config.ScreeningConfig(
             hermes_home=root, data_dir=root / "data", library_root=library, reviews_db=root / "reviews.sqlite3",
             kanban_boards_dir=boards, kanban_sync_state=root / "sync.json", default_project="show",
@@ -112,7 +116,7 @@ class ReviewEventTests(unittest.TestCase):
         (self.video_id, (_, meta)), = catalog.scan_catalog(self.cfg).items()
         self.version = meta["version"]
         self.kb = FakeKanban()
-        self.kb._board_dir = str(boards)
+        self.kb._home = str(root)
         package = types.ModuleType("hermes_cli")
         package.kanban_db = package.kanban_db_connect = self.kb
         patcher = mock.patch.dict(sys.modules, {
@@ -129,10 +133,11 @@ class ReviewEventTests(unittest.TestCase):
         self.addCleanup(gate.stop)
         self.events.ensure_cursor(self.cfg)
 
-    def review(self, decision: str = "approved", note: str = "", reviewer: str = "owner", time_s=None) -> None:
+    def review(self, decision: str = "approved", note: str = "", reviewer: str = "owner", time_s=None, client_key: str = "", source: str | None = None) -> None:
         self.reviews.add_review(
             self.cfg.reviews_db, video_id=self.video_id, version=self.version, decision=decision, note=note,
-            reviewer=reviewer, time_s=time_s,
+            reviewer=reviewer, time_s=time_s, client_key=client_key,
+            source=source if source is not None else self.events.OWNER_ADMITTED,
         )
 
     def test_approval_creates_one_card(self) -> None:
@@ -155,18 +160,62 @@ class ReviewEventTests(unittest.TestCase):
         self.assertEqual(first["task_id"], second["task_id"])
         self.assertEqual(len(self.kb.tasks), 1)
 
+    def test_board_resolution_ignores_the_worker_db_env(self) -> None:
+        """A verdict for another board must not open the injected worker DB."""
+        self.assertFalse(hasattr(self.kb, "kanban_db_path"))
+        worker_db = self.cfg.hermes_home / "worker-board.sqlite3"
+        with mock.patch.dict(os.environ, {"HERMES_KANBAN_DB": str(worker_db)}):
+            self.assertEqual(
+                self.events._board_db(self.cfg, "board"),
+                self.cfg.hermes_home / "kanban" / "boards" / "board" / "kanban.db",
+            )
+            self.assertEqual(self.events._board_db(self.cfg, "default"), self.cfg.hermes_home / "kanban.db")
+
+    def test_replay_after_results_eviction_does_not_re_emit(self) -> None:
+        self.review()
+        self.review("feedback", "Later note")
+        self.assertEqual(len(self.events.process(self.cfg)), 2)
+        path = self.cfg.data_dir / "review_events.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        # Simulate both a lost cursor and eviction of the bounded HTTP cache.
+        state["results"] = {}
+        state["reviews"] = 0
+        path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(self.events.process(self.cfg), [])
+
+    def test_namespace_is_stable_across_symlinked_paths(self) -> None:
+        alias = self.cfg.hermes_home / "alias-data"
+        alias.symlink_to(self.cfg.data_dir, target_is_directory=True)
+        alias_cfg = dataclasses.replace(self.cfg, data_dir=alias)
+        self.assertEqual(self.events._namespace(self.cfg), self.events._namespace(alias_cfg))
+
+    def test_control_characters_and_markup_are_inert(self) -> None:
+        self.review(note="> [click](http://x)\r\n\tline\x07", reviewer="a\r\nb")
+        (action,) = self.events.process(self.cfg)
+        body = self.kb.tasks[action["task_id"]].body
+        self.assertNotIn("\r", body)
+        self.assertNotIn("\x07", body)
+        self.assertIn(r"\[click\]", body)
+        self.assertIn('reviewer "a b"', body)
+        self.assertTrue(all(line.startswith("> ") for line in body.splitlines() if line.startswith(">")))
+
     def test_history_is_not_replayed(self) -> None:
         (self.cfg.data_dir / "review_events.json").unlink()
         self.review()
         self.assertEqual(self.events.process(self.cfg), [])
 
-    def test_double_tap_is_one_card_but_a_changed_verdict_is_another(self) -> None:
-        self.review()
-        self.review()
+    def test_explicit_client_key_suppresses_a_double_tap(self) -> None:
+        self.review(client_key="tap-1")
+        self.review(client_key="tap-1")
         self.assertEqual(len(self.events.process(self.cfg)), 1)
         self.review("feedback", "Tighten the open")
         (action,) = self.events.process(self.cfg)
         self.assertIn("> Tighten the open", self.kb.tasks[action["task_id"]].body)
+
+    def test_identical_reviews_without_a_token_are_distinct(self) -> None:
+        self.review()
+        self.review()
+        self.assertEqual(len(self.events.process(self.cfg)), 2)
 
     def test_same_words_at_a_new_timecode_or_reviewer_are_new(self) -> None:
         self.review(note="Tighten the open", time_s=12)
@@ -179,6 +228,16 @@ class ReviewEventTests(unittest.TestCase):
         self.kb.card("t_pub", status, title=title)
         self.kb.reasons["t_pub"] = reason
         self.events.record_origin(self.cfg, self.video_id, board="board", task_id="t_pub")
+
+    def test_unauthenticated_review_cannot_resume_publisher(self) -> None:
+        self.publisher(self.events._review_reason(self.video_id))
+        self.review(source="unauthenticated")
+        (action,) = self.events.process(self.cfg)
+        self.assertEqual(action["action"], "created")
+        self.assertEqual(self.kb.tasks["t_pub"].status, "scheduled")
+        self.review(source=self.events.OWNER_ADMITTED)
+        (action,) = self.events.process(self.cfg)
+        self.assertEqual((action["action"], action["task_id"]), ("resumed", "t_pub"))
 
     def test_resumes_the_publisher_waiting_on_this_revision(self) -> None:
         self.publisher(self.events._review_reason(self.video_id))
@@ -224,6 +283,11 @@ class ReviewEventTests(unittest.TestCase):
         self.assertEqual(
             self.events._gate_id(db, self.kb, "ep1", {"gate_card_id": "t_gate"}, "board", self.cfg),
             "t_gate",
+        )
+        # With no stored gate card, the newest matching card wins.
+        self.assertEqual(
+            self.events._gate_id(db, self.kb, "ep1", {}, "board", self.cfg),
+            "t_stale",
         )
 
     def test_cas_refuses_a_card_renamed_to_owner_hold_before_the_write(self) -> None:
@@ -310,16 +374,18 @@ class ReviewEventTests(unittest.TestCase):
         self.assertEqual(list(self.kb.tasks), ["t_pub"])
 
     def test_a_later_identical_episode_approval_is_new(self) -> None:
-        def approve(at: str) -> None:
+        def approve(at: str, key: str = "") -> None:
             with mock.patch.object(self.reviews, "utc_now", return_value=at):
                 self.reviews.add_episode_review(
-                    self.cfg.reviews_db, project_id="show", episode_id="ep1", decision="approved"
+                    self.cfg.reviews_db, project_id="show", episode_id="ep1", decision="approved",
+                    source=self.events.OWNER_ADMITTED, client_key=key,
                 )
 
         approve("2026-01-01T10:00:00Z")
         approve("2026-01-01T10:00:05Z")
-        self.assertEqual(len(self.events.process(self.cfg)), 1)
-        approve("2026-01-02T10:00:00Z")
+        self.assertEqual(len(self.events.process(self.cfg)), 2)
+        approve("2026-01-02T10:00:00Z", "retry-3")
+        approve("2026-01-02T10:00:01Z", "retry-3")
         self.assertEqual(len(self.events.process(self.cfg)), 1)
 
     def test_retries_are_spaced_and_later_verdicts_still_process(self) -> None:

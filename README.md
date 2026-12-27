@@ -8,10 +8,10 @@ Organize rendered **video**, **audio**, and **image** deliverables into **Projec
 
 When you approve or send feedback on an episode whose project has a `kanban_board`, Screening Room hands it to Kanban at once:
 
-- If the card that published the revision is parked on it (`kanban_schedule` with the short `until` deadline returned by the publisher, reason `SCREENING_ROOM_REVIEW:<video_id>`), it gets the verdict as a comment and is resumed. Cards parked for any other reason are left alone. A verdict covers a specific revision version: if the file changed after review, no work is activated until that version is reviewed.
+- If the card that published the revision is parked on it (`kanban_schedule` with the short `until` deadline returned by the publisher, reason `SCREENING_ROOM_REVIEW:<video_id>`), a review submitted from an authenticated owner session gets the verdict as a comment and is resumed. Cards parked for any other reason are left alone. A verdict covers a specific revision version: if the file changed after review, no work is activated until that version is reviewed.
 - Otherwise a follow-up card is created for `review_assignee` (default `default`), and the episode's gate card gets a comment. The chat or card that published the revision is notified when it finishes.
 
-`OWNER HOLD` cards are never unblocked, and a follow-up card is not a publish order. Verdicts saved while the backend could not act are picked up on the next dispatcher tick. Set `review_events: false` to turn this off.
+`OWNER HOLD` cards are never unblocked, and a follow-up card is not a publish order. The `reviewer` field is only a display label: an anonymous submission still records a verdict and creates a follow-up, but it cannot resume work. Duplicated submissions are suppressed only when the caller supplies the same `client_idempotency_key`; otherwise every submission is a distinct verdict. Verdicts saved while the backend could not act are picked up on the next dispatcher tick. Set `review_events: false` to turn this off.
 
 ## Highlights
 
