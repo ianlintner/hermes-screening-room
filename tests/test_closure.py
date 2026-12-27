@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from screening_room import catalog, closure, config, reviews  # noqa: E402
+from screening_room import catalog, closure, config, publisher, reviews  # noqa: E402
 
 
 def local(stamp: str) -> float:
@@ -28,7 +28,7 @@ class ReleaseInfoTests(unittest.TestCase):
             {"privacy": "private", "video_id": "abc", "status": "withdrawn"},
             {"privacy": "public", "video_id": " "},
         ):
-            self.assertIsNone(closure.release_info(packaging, 0), packaging)
+            self.assertIsNone(closure.release_info(packaging), packaging)
 
     def test_reads_the_date_from_each_place_it_is_kept(self) -> None:
         public = {"privacy": "public", "video_id": "abc"}
@@ -36,15 +36,29 @@ class ReleaseInfoTests(unittest.TestCase):
             {"published_at": "2026-01-05T12:00:00"},
             {"publish": {"published_at": "2026-01-05T12:00:00"}},
             {"status": "PUBLIC 2026-01-05 as abc, checked 2026-01-06"},
+            {"status": "PUBLIC 2026-01-05T18:00:00Z as abc"},
+            {"status": "Published Jan 5, 2026 with approval"},
+            {"published_at": "soon", "status": "PUBLIC 2026-01-05"},
         ):
-            info = closure.release_info({**public, **extra}, 0)
+            info = closure.release_info({**public, **extra})
             self.assertEqual(info["date"], "2026-01-05", extra)
             self.assertEqual(info["covers_until"], int(local("2026-01-06T00:00:00")))
-        self.assertEqual(closure.release_info(public, local("2026-01-07T09:00:00"))["date"], "2026-01-07")
+
+    def test_an_unreadable_date_closes_nothing(self) -> None:
+        public = {"privacy": "public", "video_id": "abc"}
+        for extra in (
+            {},
+            {"status": "public"},
+            {"published_at": "0001-01-01T00:00:00"},
+            {"published_at": "9999-12-31"},
+            {"published_at": ["2026"], "status": 7},
+        ):
+            info = closure.release_info({**public, **extra})
+            self.assertEqual((info["date"], info["covers_until"]), (None, 0), extra)
 
     def test_a_replaced_video_was_released(self) -> None:
         info = closure.release_info(
-            {"privacy": "unlisted", "video_id": "old", "replaced_by_video_id": "new", "status": "x"}, 0
+            {"privacy": "unlisted", "video_id": "old", "replaced_by_video_id": "new", "status": "x"}
         )
         self.assertEqual(info["url"], "https://youtu.be/old")
 
@@ -124,6 +138,28 @@ class HierarchyTests(unittest.TestCase):
         self.add("cut", "2026-01-06T09:00:00")
         self.review("clip", "feedback", "2026-01-06T09:00:00")
         self.assertEqual(self.states(), {"cut": "open", "clip": "feedback", "poster": "published"})
+
+    def test_a_cut_rendered_early_but_added_late_is_still_reviewed(self) -> None:
+        source = self.root / "render.mp4"
+        source.write_bytes(b"late")
+        os.utime(source, (local("2026-01-05T09:00:00"),) * 2)
+        self.approve_episode("2026-01-05T12:00:00")
+        self.publish()
+        publisher.publish_asset_file(
+            self.cfg, source_path=str(source), project_id="show", episode_id="ep01", asset_slug="late"
+        )
+        self.assertEqual(self.states()["late-v1"], "open")
+
+    def test_gate_feedback_is_settled_by_a_release_unless_it_came_later(self) -> None:
+        def gate_open() -> bool:
+            return catalog.build_hierarchy(self.cfg)["episodes"][0]["gate_feedback_open"]
+
+        self.approve_episode("2026-01-05T09:00:00", "feedback")
+        self.assertTrue(gate_open())
+        self.publish()
+        self.assertFalse(gate_open())
+        self.approve_episode("2026-01-06T09:00:00", "feedback")
+        self.assertTrue(gate_open())
 
     def test_blank_feedback_after_release_asks_for_nothing(self) -> None:
         self.review("clip", "feedback", "2026-01-06T09:00:00")

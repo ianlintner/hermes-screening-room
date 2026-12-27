@@ -513,6 +513,7 @@ def build_hierarchy(
                 "release": release,
                 "latest_modified": latest_mod,
                 "gate_decision": gate_latest["decision"] if gate_latest else None,
+                "gate_feedback_open": closure.gate_feedback_open(gate_latest, release),
                 "gate_note": gate_latest["note"] if gate_latest else "",
                 "gate_updated_utc": gate_latest["created_utc"] if gate_latest else None,
                 "gate_reviews": gate_history,
@@ -573,6 +574,7 @@ def build_hierarchy(
             "feedback_assets": ep["feedback_assets"],
             "unreviewed_assets": ep["unreviewed_assets"],
             "release": ep["release"],
+            "gate_feedback_open": ep["gate_feedback_open"],
         }
         gate_id = (kb.get("gate_card") or {}).get("id")
         if gate_id:

@@ -16,22 +16,30 @@ from datetime import datetime, timedelta
 import re
 from typing import Any
 
-_DAY = re.compile(r"\b20\d\d-\d\d-\d\d\b")
+_DATED = re.compile(
+    r"(?<!\d)20\d\d-\d\d-\d\d(?!\d)(?:T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?"
+    r"|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2}, 20\d\d\b"
+)
 
 
 def _parse(value: Any) -> datetime | None:
+    text = str(value)
     try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError:
+        if text[:1].isalpha():
+            parsed = datetime.strptime(text, "%b %d, %Y")
+        else:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return parsed.astimezone() if 2000 <= parsed.year < 2100 else None
+    except (ValueError, OverflowError, OSError):
         return None
-    return parsed.astimezone()
 
 
-def release_info(packaging: dict[str, Any], file_mtime: float) -> dict[str, Any] | None:
+def release_info(packaging: dict[str, Any]) -> dict[str, Any] | None:
     """The public release a packaging file records, or None.
 
     ``privacy`` alone is only the plan; the video id shows the upload happened.
-    A video replaced by a newer one was still released.
+    A video replaced by a newer one was still released. Without a readable date
+    the release covers nothing: guessing one could close work nobody has seen.
     """
     video_id = packaging.get("video_id")
     if not isinstance(video_id, str) or not video_id.strip():
@@ -39,22 +47,32 @@ def release_info(packaging: dict[str, Any], file_mtime: float) -> dict[str, Any]
     if packaging.get("privacy") != "public" and not packaging.get("replaced_by_video_id"):
         return None
     nested = packaging.get("publish")
-    stamp = packaging.get("published_at") or (nested.get("published_at") if isinstance(nested, dict) else None)
-    when = _parse(stamp) if stamp else None
+    when = _parse(packaging.get("published_at")) or (
+        _parse(nested.get("published_at")) if isinstance(nested, dict) else None
+    )
     if when is None:
-        found = _DAY.search(str(packaging.get("status") or ""))
+        found = _DATED.search(str(packaging.get("status") or ""))
         when = _parse(found.group()) if found else None
-    if when is None:
-        when = datetime.fromtimestamp(file_mtime).astimezone()
-    # Most records carry only a date, so a release covers that whole local day.
-    midnight = when.replace(hour=0, minute=0, second=0, microsecond=0)
+    covers_until = 0
+    if when is not None:
+        # Most records carry only a date, so a release covers that whole local day.
+        next_day = when.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        covers_until = int(next_day.timestamp())
     url = packaging.get("url")
     return {
         "video_id": video_id.strip(),
         "url": url if isinstance(url, str) and url.startswith("https://") else f"https://youtu.be/{video_id.strip()}",
-        "date": when.date().isoformat(),
-        "covers_until": int((midnight + timedelta(days=1)).timestamp()),
+        "date": when.date().isoformat() if when else None,
+        "covers_until": covers_until,
     }
+
+
+def gate_feedback_open(gate: dict[str, Any] | None, release: dict[str, Any] | None) -> bool:
+    """Whether the episode's latest verdict still asks for changes."""
+    if not gate or gate["decision"] != "feedback":
+        return False
+    asked = _parse(gate["created_utc"])
+    return not release or asked is None or asked.timestamp() >= release["covers_until"]
 
 
 def review_state(

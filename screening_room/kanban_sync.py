@@ -364,7 +364,7 @@ def enrich_episode_packaging(project: dict[str, Any], episode_id: str) -> dict[s
                 out["primary_keyword"] = data["primary_keyword"].strip()
             if isinstance(data.get("status"), str) and data["status"].strip():
                 out["packaging_status"] = data["status"].strip()
-            out["release"] = closure.release_info(data, (meta_dir / candidate).stat().st_mtime)
+            out["release"] = closure.release_info(data)
             return out
     return {}
 

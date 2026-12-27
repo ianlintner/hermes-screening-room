@@ -85,7 +85,9 @@ def publish_asset_file(
     fd, tmp_name = tempfile.mkstemp(prefix=".pub-", suffix=ext, dir=str(dest_dir))
     os.close(fd)
     try:
-        shutil.copy2(src, tmp_name)
+        # Not copy2: the file's time must say when it arrived, not when it was rendered,
+        # or a cut added after an episode closed would look as if it had been covered.
+        shutil.copyfile(src, tmp_name)
         os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, dest_path)
     except Exception:

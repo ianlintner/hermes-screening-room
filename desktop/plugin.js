@@ -217,13 +217,22 @@ function isClosed(asset) {
   return ['published', 'episode_approved'].includes(reviewState(asset))
 }
 
-function closedNote(asset, release) {
+function closedNote(asset, rev, release) {
   const why =
     reviewState(asset) === 'published'
       ? `The episode was published${release?.date ? ` on ${release.date}` : ''}, so no review is needed.`
       : 'The whole episode was approved, so no review is needed.'
-  const verdict = asset.latest_review === 'feedback' ? 'Its last verdict was feedback, not approval.' : 'This file was never approved on its own.'
+  const verdict = rev.review === 'feedback' ? 'The last verdict here was feedback, not approval.' : 'This revision was never approved on its own.'
   return `${why} ${verdict}`
+}
+
+// Feedback a release already settled no longer counts; an older backend cannot tell.
+function gateFeedbackOpen(ep) {
+  return ep.gate_feedback_open ?? ep.gate_decision === 'feedback'
+}
+
+function publishedLabel(release) {
+  return release.date ? `Published ${release.date}` : 'Published'
 }
 
 function kanbanStatusTone(status) {
@@ -2083,8 +2092,8 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                         })
                       : null,
                     formError ? jsx('div', { className: 'text-xs text-destructive', children: formError }) : null,
-                    isClosed(asset)
-                      ? jsx('p', { className: 'text-xs text-(--ui-text-secondary)', children: closedNote(asset, episode?.release) })
+                    isClosed(asset) && activeRev && activeRev.review !== 'approved'
+                      ? jsx('p', { className: 'text-xs text-(--ui-text-secondary)', children: closedNote(asset, activeRev, episode?.release) })
                       : null,
                     savedFor === asset.asset_id
                       ? jsxs('div', {
@@ -2281,7 +2290,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                     ? 'No episode approval'
                     : 'Gate open',
               }),
-              episode.release ? jsx(Badge, { variant: 'success', children: `Published ${episode.release.date}` }) : null,
+              episode.release ? jsx(Badge, { variant: 'success', children: publishedLabel(episode.release) }) : null,
             ],
           }),
           jsxs('div', {
@@ -2704,7 +2713,7 @@ function ScreeningRoomPage() {
         const eps = (p.episodes || []).filter((e) => {
           if (statusFilter === 'open' && e.unreviewed_assets === 0 && (e.gate_decision || e.release)) return false
           if (statusFilter === 'closed' && !e.closed_assets) return false
-          if (statusFilter === 'feedback' && e.feedback_assets === 0 && e.gate_decision !== 'feedback') return false
+          if (statusFilter === 'feedback' && e.feedback_assets === 0 && !gateFeedbackOpen(e)) return false
           if (statusFilter === 'approved' && e.gate_decision !== 'approved' && e.approved_assets === 0) return false
           if (!q) return true
           return `${p.title} ${p.project_id} ${e.title} ${e.episode_id} ${e.description || ''}`
@@ -2973,9 +2982,9 @@ function ScreeningRoomPage() {
                                                     })
                                                   : null,
                                                 jsx(Badge, {
-                                                  variant: ep.release ? 'success' : decisionVariant(ep.gate_decision),
+                                                  variant: ep.release && !gateFeedbackOpen(ep) ? 'success' : decisionVariant(ep.gate_decision),
                                                   size: 'xs',
-                                                  children: ep.release ? 'Published' : ep.gate_decision ? decisionLabel(ep.gate_decision) : 'Open',
+                                                  children: ep.release && !gateFeedbackOpen(ep) ? 'Published' : ep.gate_decision ? decisionLabel(ep.gate_decision) : 'Open',
                                                 }),
                                               ],
                                             }),
@@ -3307,13 +3316,13 @@ const plugin = {
             const badges = $kanbanBadges.get()
             const info = badges && card?.id ? badges[card.id] : null
             if (!info) return null
-            if (info.release) {
-              return { label: `${info.code} OUT`, tone: 'green', tooltip: `Published ${info.release.date} (${info.approved_assets}/${info.asset_count} assets approved)` }
+            if (info.release && !info.feedback_assets && !gateFeedbackOpen(info)) {
+              return { label: `${info.code} OUT`, tone: 'green', tooltip: `${publishedLabel(info.release)} (${info.approved_assets}/${info.asset_count} assets approved)` }
             }
-            if (info.gate_decision === 'approved') {
+            if (info.gate_decision === 'approved' && !(info.release && info.feedback_assets)) {
               return { label: `${info.code} OK`, tone: 'green', tooltip: `Screening gate approved (${info.approved_assets}/${info.asset_count} assets)` }
             }
-            if (info.feedback_assets > 0 || info.gate_decision === 'feedback') {
+            if (info.feedback_assets > 0 || gateFeedbackOpen(info)) {
               return { label: `${info.code} FB`, tone: 'yellow', tooltip: `Screening feedback pending (${info.feedback_assets} asset feedback)` }
             }
             if (info.asset_count > 0) {

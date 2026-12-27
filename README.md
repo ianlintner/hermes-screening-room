@@ -15,7 +15,8 @@ Assets nobody approved leave the review queue once their episode no longer needs
 | `episode_approved` | The whole episode was approved, not this file. |
 
 - An episode counts as published when its packaging file (`<meta_dir>/<episode>_youtube_meta.json`) has a `video_id` and `"privacy": "public"`, or a `replaced_by_video_id`.
-- Only what existed at the time is closed: up to the end of the release day, or the moment of the episode approval. A later cut, or later feedback with a note, stays in the queue.
+- The release date comes from `published_at`, `publish.published_at` or the first date in `status`. With no date the episode shows as published, but nothing is closed.
+- Only what existed at the time is closed, going by when the file was modified (`screening_publish_asset` stamps its arrival): up to the end of the release day, or the moment of the episode approval. A later cut, or later feedback with a note, stays in the queue.
 - `latest_review` still holds the file's own last verdict. `closed_assets` counts both closed states.
 
 ## Highlights

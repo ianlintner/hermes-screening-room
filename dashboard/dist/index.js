@@ -242,9 +242,13 @@
     return ["published", "episode_approved"].includes(reviewState(asset));
   }
 
+  function gateFeedbackOpen(ep) {
+    return ep.gate_feedback_open ?? ep.gate_decision === "feedback";
+  }
+
   function releaseBadge(ep) {
     if (!ep.release) return null;
-    const text = "Published " + ep.release.date;
+    const text = ep.release.date ? "Published " + ep.release.date : "Published";
     return Badge ? e(Badge, { variant: "default" }, text) : e("span", { style: { fontSize: 11, fontWeight: 600 } }, text);
   }
 
@@ -1158,7 +1162,7 @@
                           "div",
                           { className: "hsr-meta-row" },
                           e("strong", { style: { color: "inherit" } }, ep.code),
-                          releaseBadge(ep) || decisionBadge(ep.gate_decision)
+                          (!gateFeedbackOpen(ep) && releaseBadge(ep)) || decisionBadge(ep.gate_decision)
                         ),
                         e("div", { style: { fontWeight: 600, fontSize: 14 } }, ep.title),
                         e(ProgressBar, {

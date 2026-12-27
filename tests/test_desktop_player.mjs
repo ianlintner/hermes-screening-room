@@ -504,5 +504,5 @@ test('assets of a published episode read as published, never as approved or wait
   assert.match(container.textContent, /1\/3 approved.*2 closed/)
   sdk.reviews = []
   await act(async () => root.render(React.createElement(AssetReviewViewer, { asset: assets[1], episode, allAssets: assets })))
-  assert.match(container.textContent, /published on 2026-01-05, so no review is needed. Its last verdict was feedback/)
+  assert.match(container.textContent, /published on 2026-01-05, so no review is needed. The last verdict here was feedback/)
 })
