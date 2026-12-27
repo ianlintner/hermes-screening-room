@@ -480,20 +480,23 @@ const SR_CSS = `
 .text-white\/80{color:rgb(255 255 255/.8)}.text-white\/95{color:rgb(255 255 255/.95)}
 
 .sr-page{container:sr / inline-size;height:100%;min-height:0;min-width:0}
-.sr-scroll{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
+.sr-scroll{container-type:size;flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}
 .sr-body{width:100%;max-width:110rem;margin:0 auto;padding:1rem;box-sizing:border-box}
 .sr-cards{display:grid;gap:.75rem;grid-template-columns:repeat(auto-fill,minmax(min(100%,17rem),1fr))}
 .sr-two{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr))}
 .sr-viewer{display:grid;gap:1rem;grid-template-columns:minmax(0,1fr);align-items:start}
 .sr-viewer>*{min-width:0}
 @container sr (min-width:900px){.sr-viewer{grid-template-columns:minmax(0,1fr) 340px}
+.sr-viewer:has([data-sr-portrait=true]){grid-template-columns:22rem minmax(20rem,32rem);justify-content:center}
 .sr-viewer:has([data-sr-theater=true]){grid-template-columns:minmax(0,1fr)}}
 
-.sr-stage{aspect-ratio:var(--sr-ratio,16/9);width:100%;max-height:72vh;max-height:72dvh;min-height:12rem;container-type:inline-size}
-.sr-stage[data-sr-theater=true]{max-height:86dvh}
+.sr-frame{--sr-cap:clamp(14rem,calc(100cqh - 9rem),38rem);container-type:inline-size;margin-inline:auto;width:min(100%,max(22rem,calc(var(--sr-cap) * var(--sr-ratio,1.7778))))}
+.sr-frame:has([data-sr-theater=true]){--sr-cap:max(14rem,calc(100cqh - 4rem))}
+.sr-stage{aspect-ratio:var(--sr-ratio,1.7778);width:100%;max-height:var(--sr-cap);min-height:11rem;container-type:inline-size}
 .sr-stage>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
 .sr-stage:fullscreen,.sr-stage.sr-pseudo-fs{aspect-ratio:auto;width:100vw;height:100vh;height:100dvh;max-height:none}
 .sr-stage.sr-pseudo-fs{position:fixed;inset:0;z-index:9999}
+.sr-page:has(.sr-pseudo-fs),.sr-page:has(.sr-pseudo-fs) :is(.sr-scroll,.sr-frame){container-type:normal}
 .sr-chrome{padding-left:max(.75rem,env(safe-area-inset-left));padding-right:max(.75rem,env(safe-area-inset-right));padding-bottom:max(.5rem,env(safe-area-inset-bottom))}
 .sr-chrome{pointer-events:none}.sr-chrome>*{pointer-events:auto}.sr-chrome.pointer-events-none>*{pointer-events:none}
 .sr-center{z-index:15}
@@ -503,7 +506,7 @@ const SR_CSS = `
 @container (max-width:520px){.sr-wide-only{display:none!important}.sr-speed{max-height:9rem}}
 
 .sr-image{display:flex;justify-content:center;padding:.5rem}
-.sr-image>img{max-width:100%;max-height:72dvh;height:auto;object-fit:contain}
+.sr-image>img{max-width:100%;max-height:clamp(14rem,calc(100cqh - 9rem),38rem);height:auto;object-fit:contain}
 
 .sr-head{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.5rem}
 .sr-head>*{min-width:0;max-width:100%}
@@ -1088,14 +1091,15 @@ function ScreeningVideoPlayer({
   }
 
   return jsxs('div', {
-    className: 'overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-black',
+    className: 'sr-frame overflow-hidden rounded-lg border border-(--ui-stroke-secondary) bg-black',
+    'data-sr-portrait': ratio !== null && ratio < 0.7,
+    style: ratio ? { '--sr-ratio': String(ratio) } : undefined,
     children: [
       jsxs('div', {
         ref: containerRef,
         tabIndex: 0,
         'data-sr-player': 'true',
         'data-sr-theater': theater,
-        style: ratio ? { '--sr-ratio': String(ratio) } : undefined,
         onPointerDownCapture: () => {
           chromeAtTapRef.current = showChrome
         },

@@ -95,8 +95,8 @@
   display: block;
   width: 100%;
   height: auto;
-  max-height: 72vh;
-  max-height: 72dvh;
+  max-height: 70vh;
+  max-height: min(38rem, 70dvh);
   object-fit: contain;
   background: #000;
 }
@@ -104,7 +104,7 @@
 .hsr-media-stage img {
   display: block;
   max-width: 100%;
-  max-height: 72dvh;
+  max-height: min(38rem, 70dvh);
   margin: 0 auto;
   object-fit: contain;
 }
