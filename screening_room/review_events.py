@@ -90,29 +90,88 @@ def _read(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _read_strict(path: Path) -> dict[str, Any] | None:
-    """Like _read, but distinguish corrupt state from a missing file.
+def _quarantine(path: Path) -> None:
+    """Keep a copy of unreadable state so it can be inspected, never silently lost."""
+    try:
+        quarantine = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+        path.replace(quarantine)
+        log.error("screening-room: quarantined unreadable state at %s", quarantine)
+    except OSError:
+        log.warning("screening-room: could not quarantine %s", path, exc_info=True)
 
-    Corrupt state must never reset the cursor: that turns installation
-    history into new work and replays verdicts that were already handled.
+
+def _read_strict(path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """Return (state, unreadable).
+
+    - valid JSON object, or a missing file -> (data, False)
+    - corrupt / non-object state -> (None, True), with a quarantined copy kept.
+      The caller rebuilds a safe state that never re-baselines past unhandled
+      verdicts and never replays ones already handled.
+    - transient OSError (cannot read right now) -> (None, False): back off, retry.
     """
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return {}
+        return {}, False
     except OSError as exc:
         log.error("screening-room: cannot read review event state at %s: %s", path, exc)
-        return None
+        return None, False
+    try:
+        data = json.loads(raw)
     except ValueError:
         log.error("screening-room: unreadable review event state at %s", path)
-        try:
-            quarantine = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
-            path.replace(quarantine)
-            log.error("screening-room: quarantined corrupt state at %s", quarantine)
-        except OSError:
-            pass
-        return None
-    return data if isinstance(data, dict) else None
+        _quarantine(path)
+        return None, True
+    if not isinstance(data, dict):
+        log.error("screening-room: review event state at %s is not a JSON object", path)
+        _quarantine(path)
+        return None, True
+    return data, False
+
+
+def _recover_state(cfg: Any) -> dict[str, Any]:
+    """A safe state after the state file was lost or corrupt.
+
+    The state file is the only record of the cursor, so recovery re-processes
+    from the canonical baseline ``id:0``: every readable verdict is re-offered
+    to the idempotent handlers (card idempotency key, comment markers, CAS
+    resume) and nothing is skipped. An empty cursor is the only choice that
+    never strands an unhandled verdict sitting behind where a cursor used to be.
+
+    Actions that were already delivered to an HTTP caller are recorded in the
+    separate ``review_events.reported`` log (see ``_mark_reported``) so a
+    recovery never re-emits old work to the caller either.
+    """
+    try:
+        present = {table: reviews.max_id(cfg.reviews_db, table) for table in TABLES}
+    except Exception:
+        log.warning("screening-room: could not read the ledger while recovering state", exc_info=True)
+        present = {}
+    return {table: 0 for table in TABLES} | {
+        "recovered": {"at": int(time.time()), "present": present},
+    }
+
+
+def _reported_path(cfg: Any) -> Path:
+    return cfg.data_dir / "review_events.reported"
+
+
+def _load_reported(cfg: Any) -> dict[str, Any]:
+    """Actions already delivered to callers/HTTP, durable across state loss."""
+    reported = _read(_reported_path(cfg)).get("reported")
+    if not isinstance(reported, dict):
+        return {}
+    return {str(k): v for k, v in reported.items() if isinstance(v, dict)}
+
+
+def _mark_reported(cfg: Any, entries: dict[str, Any]) -> None:
+    if not entries:
+        return
+    try:
+        merged = {**_load_reported(cfg), **{str(k): v for k, v in entries.items() if isinstance(v, dict)}}
+        kanban_sync.atomic_write_json(_reported_path(cfg), {"reported": merged})
+    except Exception:
+        log.warning("screening-room: could not record reported actions", exc_info=True)
 
 
 @contextmanager
@@ -134,15 +193,24 @@ def ensure_cursor(cfg: Any) -> None:
 
     While the feature is off the cursor is dropped, so turning it back on does
     not act on the verdicts given in between.
+
+    A state file that existed before (its durable ``review_events.reported``
+    sibling is present) but is now missing was lost, not a fresh install: do
+    not re-baseline to max_id, which would strand any verdict written in
+    between. ``process`` will rebuild the state from the reported log.
     """
     if not cfg.review_events:
         _state_path(cfg).unlink(missing_ok=True)
+        _reported_path(cfg).unlink(missing_ok=True)
         return
     if _state_path(cfg).is_file():
         return
     with _locked(cfg):
-        if not _state_path(cfg).is_file():
-            kanban_sync.atomic_write_json(_state_path(cfg), _initial_state(cfg))
+        if _state_path(cfg).is_file():
+            return
+        if _reported_path(cfg).is_file():
+            return  # lost state: process() recovers without re-baselining
+        kanban_sync.atomic_write_json(_state_path(cfg), _initial_state(cfg))
 
 
 NOTIFY_STR_KEYS = ("platform", "chat_id", "thread_id", "user_id", "user_id_alt", "chat_type", "notifier_profile")
@@ -267,16 +335,43 @@ def process(cfg: Any) -> list[dict[str, Any]]:
         return []
     actions: list[dict[str, Any]] = []
     with _locked(cfg):
-        state = _read_strict(_state_path(cfg))
+        state, unreadable = _read_strict(_state_path(cfg))
+        if state is not None and not state and _reported_path(cfg).is_file():
+            # The cursor file is gone but the durable log shows it existed:
+            # a lost state file, not a fresh install. Recover like corrupt.
+            unreadable = True
+            state = None
         if state is None:
-            return []  # do not touch verdicts while the replay guard is unreadable
-        # A missing cursor starts at the installation baseline, not at max_id.
-        # For an existing but corrupt file we returned above; no re-baselining.
+            if not unreadable:
+                return []  # transient read error: do not touch verdicts this tick
+            # Corrupt / non-object state was quarantined. Rebuild with empty
+            # cursors: never re-baseline to max_id (that strands unhandled
+            # verdicts), and replay is still guarded by _has_run and the
+            # idempotent handlers below.
+            state = _recover_state(cfg)
+            _save(cfg, state, {}, [])
         pending: dict[str, Any] = state.get("pending") if isinstance(state.get("pending"), dict) else {}
         skipped: list[str] = [
             k for k in (state.get("skipped") or []) if isinstance(k, str)
         ] if isinstance(state.get("skipped"), list) else []
         context: dict[str, Any] = {}
+        # The durable log of actions already delivered to callers. The state
+        # file's ``reported`` map is folded in so a state written before this
+        # log existed cannot re-send an action after recovery either.
+        durable = _load_reported(cfg)
+        prior_reported = state.get("reported")
+        if isinstance(prior_reported, dict):
+            handled_map = state.get("handled") if isinstance(state.get("handled"), dict) else {}
+            for reported_key in prior_reported:
+                if str(reported_key) not in durable and isinstance(handled_map.get(str(reported_key)), dict):
+                    durable[str(reported_key)] = handled_map[str(reported_key)]
+        # The recovered state has no ``handled`` map; the durable log is the
+        # authoritative record of what was already acted on.
+        if state.get("recovered"):
+            handled = state.setdefault("handled", {})
+            for dkey, daction in durable.items():
+                handled.setdefault(dkey, daction)
+        emitted_now: dict[str, Any] = {}
         for table in TABLES:
             # A missing/bad cursor starts at zero, not at max_id.
             cursor = state.get(table)
@@ -319,8 +414,9 @@ def process(cfg: Any) -> list[dict[str, Any]]:
                                 # resume we cannot prove is still outstanding.
                                 stale = True
                         emitted = state.get("reported") if isinstance(state.get("reported"), dict) else {}
-                        if not stale and key not in emitted:
+                        if not stale and key not in emitted and key not in durable:
                             actions.append(action)
+                            emitted_now[key] = action
                         # Always mark reported: a stale action must not be
                         # reconsidered on every later tick either.
                         emitted[key] = True
@@ -351,6 +447,7 @@ def process(cfg: Any) -> list[dict[str, Any]]:
                     emitted = state.get("reported") if isinstance(state.get("reported"), dict) else {}
                     emitted[key] = True
                     state["reported"] = emitted
+                    emitted_now[key] = action
                 state[table] = row["id"]
                 _save(cfg, state, pending, skipped)
             # A failed row must keep the cursor behind it, so a later tick
@@ -362,8 +459,16 @@ def process(cfg: Any) -> list[dict[str, Any]]:
             if failed_ids:
                 state[table] = min(min(failed_ids) - 1, int(state.get(table) or 0))
                 _save(cfg, state, pending, skipped)
+        for queued in context.pop("_pending_subscriptions", []) or []:
+            subs = state.get("subscriptions") if isinstance(state.get("subscriptions"), dict) else {}
+            subs[str(queued["task_id"])] = {
+                "video_id": queued["video_id"], "board": queued["board"], "tried": int(time.time()),
+            }
+            state["subscriptions"] = subs
+        _retry_subscriptions(cfg, state, context)
         _reconcile_waits(cfg, state, context, actions)
         _save(cfg, state, pending, skipped)
+        _mark_reported(cfg, emitted_now)
     return actions
 
 
@@ -392,7 +497,9 @@ def _reconcile_waits(
         if not task_id or not kanban_sync.valid_slug(board):
             continue
         # The newest admitted verdict on this video that was handled as a
-        # follow-up (created) is the one a late park is waiting for.
+        # follow-up (created) is the one a late park is waiting for — but only
+        # while no other verdict on the video is newer (see the supersede
+        # check below).
         latest_key: str | None = None
         latest_row: dict[str, Any] | None = None
         for key, action in handled.items():
@@ -417,10 +524,12 @@ def _reconcile_waits(
             continue
         # A park is waiting for the newest verdict on this video, not for
         # whichever "created" action happens to be the newest one we acted on.
-        # ANY later verdict — admitted or anonymous — supersedes the older
-        # follow-up for reconcile purposes. An anonymous newer verdict cannot
-        # resume the card itself, but it must not be shadowed by an older
-        # admitted "created" action silently re-applying stale feedback.
+        # ANY later verdict — admitted or anonymous, created, resumed or still
+        # pending — supersedes the older follow-up for reconcile purposes. An
+        # anonymous or resumed newer verdict cannot resume the card itself,
+        # but it must not be shadowed by an older admitted "created" action
+        # silently re-applying stale feedback. Only a strict newer verdict
+        # supersedes; the verdict being reconciled is itself the newest.
         newest = reviews.list_reviews(cfg.reviews_db, video_id=video_id, limit=1)
         if newest and int(newest[0].get("id") or 0) > int(latest_row.get("id") or 0):
             continue
@@ -727,12 +836,15 @@ def _gate_id(
             body = str(r["body"] or "")
             key = str(r["idempotency_key"] or "")
             code = kanban_sync.extract_episode_code(title, body, key)
-            marker = f"[{episode_id.upper()}]"
-            # Exact slug match only; EP01 must not match EP010.
-            if code != episode_id.lower() and marker not in title.upper():
-                continue
-            if project_id and not _mentions_project(title, body, key, project_id):
-                continue
+            # The manifest's explicit gate ID is authoritative even when the
+            # heuristic episode/project match would miss it.
+            if str(r["id"]) != stored:
+                marker = f"[{episode_id.upper()}]"
+                # Exact slug match only; EP01 must not match EP010.
+                if code != episode_id.lower() and marker not in title.upper():
+                    continue
+                if project_id and not _mentions_project(title, body, key, project_id):
+                    continue
             rows.append(dict(r))
     else:
         # Test connectors without SQL support can still supply a gate through
@@ -797,9 +909,124 @@ def _reviewed_on_disk(path: Path, root: Path, meta: dict[str, Any]) -> bool:
     return bool(now and expected and now == expected)
 
 
+def _host_notify() -> Any:
+    try:
+        from hermes_cli import kanban_db_notify  # type: ignore
+
+        return kanban_db_notify
+    except ImportError:
+        return None
+
+
+def _subscribed(conn: Any, task_id: str, notify: dict[str, Any]) -> bool:
+    """True when the host already has a matching subscription for this card.
+
+    Uses the host's own lister; a connector without SQL support (tests) simply
+    reports "not subscribed" and the idempotent add_notify_sub still runs.
+    """
+    hosts = _host_notify()
+    lister = getattr(hosts, "list_notify_subs", None)
+    if not callable(lister):
+        return False
+    try:
+        for sub in lister(conn, task_id=task_id) or []:
+            if (
+                str(sub.get("platform") or "") == str(notify.get("platform") or "")
+                and str(sub.get("chat_id") or "") == str(notify.get("chat_id") or "")
+                and str(sub.get("thread_id") or "") == str(notify.get("thread_id") or "")
+            ):
+                return True
+    except Exception:
+        log.debug("screening-room: could not list notify subs for %s", task_id, exc_info=True)
+    return False
+
+
+def _ensure_subscription(cfg: Any, conn: Any, task_id: str, origin: dict[str, Any]) -> bool:
+    """Subscribe the publisher's chat, retrying on later ticks until it lands.
+
+    Returns True when there is nothing left to do (no notify, already
+    subscribed, or just subscribed). On a transient failure the follow-up
+    card is remembered in ``state[\"subscriptions\"]`` (callers persist the
+    returned state) and retried with the same 30s spacing as failed rows, so a
+    temporary "database is locked" no longer drops the completion notice.
+    """
+    notify = _clean_notify(origin.get("notify"))
+    if not notify:
+        return True
+    hosts = _host_notify()
+    if hosts is None or not callable(getattr(hosts, "add_notify_sub", None)):
+        return True
+    try:
+        if _subscribed(conn, task_id, notify):
+            return True
+        hosts.add_notify_sub(conn, task_id=task_id, **notify)
+        return True
+    except Exception:
+        log.warning(
+            "screening-room: could not subscribe %s to notifications for %s; will retry",
+            task_id, origin.get("board"), exc_info=True,
+        )
+        return False
+
+
+def _retry_subscriptions(cfg: Any, state: dict[str, Any], context: dict[str, Any]) -> None:
+    """Retry completion subscriptions that failed when their card was created."""
+    bookkeeping = state.get("subscriptions")
+    if not isinstance(bookkeeping, dict) or not bookkeeping:
+        return
+    origins = _read(_origins_path(cfg))
+    kb = _host_kanban()
+    if kb is None or not callable(getattr(kb, "get_task", None)):
+        return
+    now = time.time()
+    for task_id in list(bookkeeping):
+        entry = bookkeeping.get(task_id)
+        if not isinstance(entry, dict):
+            bookkeeping.pop(task_id, None)
+            continue
+        tried = float(entry.get("tried") or 0)
+        if now - tried < RETRY_SECONDS:
+            continue
+        board = str(entry.get("board") or "")
+        origin = origins.get(str(entry.get("video_id") or "")) or {}
+        notify = _clean_notify(origin.get("notify")) if isinstance(origin, dict) else None
+        if not notify:
+            bookkeeping.pop(task_id, None)
+            continue
+        if not kanban_sync.valid_slug(board or "default"):
+            bookkeeping.pop(task_id, None)
+            continue
+        try:
+            from hermes_cli import kanban_db_connect as kbc  # type: ignore
+        except ImportError:
+            return
+        db_path = _board_db(cfg, board or "default")
+        if not db_path.is_file():
+            continue
+        try:
+            with kbc.connect_closing(db_path=db_path) as conn:
+                if kb.get_task(conn, task_id) is None:
+                    bookkeeping.pop(task_id, None)  # card is gone; nothing to notify
+                    continue
+                if _ensure_subscription(cfg, conn, task_id, origin):
+                    bookkeeping.pop(task_id, None)
+                else:
+                    entry["tried"] = now
+        except Exception:
+            log.warning("screening-room: could not retry subscription for %s", task_id, exc_info=True)
+            entry["tried"] = now
+    if not bookkeeping:
+        state.pop("subscriptions", None)
+
+
 def _handle(
     cfg: Any, table: str, row: dict[str, Any], context: dict[str, Any], skipped: list[str]
 ) -> dict[str, Any] | None:
+    """Turn one verdict into work.
+
+    A subscription that could not be written is queued on ``context``
+    (``_pending_subscriptions``) so ``process`` can record it for retry.
+    """
     video_id = row["video_id"] if table == "reviews" else ""
     if "projects" not in context:
         context["projects"] = kanban_sync.load_projects(cfg.library_root)
@@ -900,21 +1127,15 @@ def _handle(
             # still checked by the host when it deduplicates submissions.
             idempotency_key=f"screening:{_namespace(cfg)}:{table}:{row['id']}",
             board=board,
+            # Inherit the publisher card's durable session and notification
+            # subscriptions inside the host's create transaction.
+            creator_task_id=source_id or None,
         )
-        # The card exists from here on; notices are extras and must not repeat it.
-        # A subscription is an extra: a bad or rejected notify payload must not
-        # keep the verdict (and the cursor) stuck behind this row forever.
-        notify = _clean_notify(origin.get("notify"))
-        if notify:
-            try:
-                from hermes_cli import kanban_db_notify  # type: ignore
-
-                kanban_db_notify.add_notify_sub(conn, task_id=task_id, **notify)
-            except Exception:
-                log.warning(
-                    "screening-room: could not subscribe %s to notifications for %s",
-                    task_id, origin.get("board"), exc_info=True,
-                )
+        # Notices are extras and must not repeat the card; the subscription is
+        # retried on later ticks until it lands (see _retry_subscriptions).
+        if not _ensure_subscription(cfg, conn, task_id, origin):
+            pending_subs = context.setdefault("_pending_subscriptions", [])
+            pending_subs.append({"task_id": task_id, "video_id": video_id, "board": board})
         for other in {gate_id, source_id} - {"", task_id}:
             target = kb.get_task(conn, other)
             if target is None:
@@ -938,7 +1159,8 @@ def _facts(
     # become worker instructions, regardless of what a caller submitted.
     who = _safe_text(row["reviewer"], 120)
     lines = [
-        f"Screening Room {subject} #{row['id']}: {verdict.upper()} recorded by reviewer \"{who}\" at {row['created_utc']}.",
+        f"Screening Room {subject} #{row['id']}: {verdict.upper()} recorded by reviewer \"{who}\" "
+        f"at {_safe_text(row['created_utc'], 64)}.",
         f"Subject: {_safe_text(label, 200)}",
     ]
     if row["note"]:
@@ -948,8 +1170,16 @@ def _facts(
         lines.append(f"At {row['time_s']}s in the media.")
     if media:
         path, meta = media
-        lines.append(f"File: {path}")
-        lines.append(f"video_id: {row['video_id']} | version: {row['version']} | revision: {meta.get('revision')}")
+        # File metadata is untrusted too (a filename can contain newlines):
+        # every value goes through _safe_text so it stays on its own line.
+        shown = _safe_text(path, 300)
+        stem = Path(str(meta.get("revision") or "")).name
+        lines.append(f"File: {shown}")
+        lines.append(
+            f"video_id: {_safe_text(row['video_id'], 120)}"
+            f" | version: {_safe_text(row['version'], 120)}"
+            f" | revision: {_safe_text(stem or meta.get('revision'), 160)}"
+        )
     return "\n".join(lines)
 
 
@@ -968,7 +1198,7 @@ def _card_body(
         if table == "reviews"
         else f'screening_list_reviews(scope="episodes", project_id="{project_id}", episode_id="{episode_id}")'
     )
-    lines = [f"Episode: {episode_id} | Project: {project_id} | Board: {board}", "", facts, ""]
+    lines = [f"Episode: {_safe_text(episode_id, 80)} | Project: {_safe_text(project_id, 80)} | Board: {_safe_text(board, 80)}", "", facts, ""]
     if gate_id:
         lines.append(f"Gate card: {gate_id}")
     if source_id:

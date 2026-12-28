@@ -185,7 +185,7 @@ def find_client_key(
     retry must not suppress an owner-admitted verdict (or vice versa).
     """
     token = str(client_key or "").strip()
-    if not token:
+    if not token or not Path(db_path).is_file():
         return None
     clauses = ["client_key = ?"]
     params: list[Any] = [token[:200]]
@@ -193,7 +193,12 @@ def find_client_key(
         clauses.append("admitted_by_host = ?")
         params.append(1 if admitted else 0)
     with closing(_connect(db_path)) as conn:
-        if not _table_columns(conn, table):
+        columns = _table_columns(conn, table)
+        if not columns:
+            return None
+        # A pre-upgrade ledger has neither column yet: no row can carry this
+        # token, so this is a miss rather than an OperationalError (HTTP 500).
+        if "client_key" not in columns or (admitted is not None and "admitted_by_host" not in columns):
             return None
         found = conn.execute(
             f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT 1", params
