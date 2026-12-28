@@ -677,6 +677,57 @@ class ReviewEventTests(unittest.TestCase):
         comments = db.execute("SELECT body FROM task_comments").fetchall()
         self.assertEqual([c["body"] for c in comments], ["verdict note"])
 
+    def test_resume_keeps_a_parent_prerequisite_and_does_not_force_ready(self) -> None:
+        """Host re-gating: an unfinished parent lands todo, not ready."""
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, current_run_id INTEGER, "
+            "scheduled_until TEXT, consecutive_failures INTEGER, last_failure_error TEXT);"
+            "CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);"
+            "CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER);"
+            "CREATE TABLE task_links (parent_id TEXT, child_id TEXT);"
+        )
+        db.execute("INSERT INTO tasks (id, title, status) VALUES ('t_cut', 'Cut', 'blocked')")
+        db.execute("INSERT INTO tasks (id, title, status) VALUES ('t_parent', 'Render', 'running')")
+        db.execute("INSERT INTO task_links VALUES ('t_parent', 't_cut')")
+        db.execute(
+            "INSERT INTO task_events VALUES (1, 't_cut', 'blocked', ?)",
+            (json.dumps({"reason": self.events._review_reason(self.video_id)}),),
+        )
+        db.commit()
+        self.addCleanup(db.close)
+
+        class HostLikeKanban:
+            def _insert_comment(self, conn, task_id, author, body, created_at):
+                conn.execute(
+                    "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                    (task_id, author, body, created_at),
+                )
+
+            def _resume_status_from_events(self, conn, task_id):
+                return "ready"
+
+            def _parents_satisfied(self, conn, task_id):
+                row = conn.execute(
+                    "SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
+                    "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                return row is None
+
+            def _append_event(self, conn, task_id, kind, payload=None, *, run_id=None):
+                conn.execute(
+                    "INSERT INTO task_events (task_id, kind, payload) VALUES (?, ?, ?)",
+                    (task_id, kind, json.dumps(payload) if payload is not None else None),
+                )
+
+        self.assertTrue(self.events._resume_cas(db, "t_cut", self.video_id, HostLikeKanban(), "note"))
+        self.assertEqual(
+            db.execute("SELECT status FROM tasks WHERE id='t_cut'").fetchone()["status"], "todo"
+        )
+        self.assertEqual(len(db.execute("SELECT 1 FROM task_comments").fetchall()), 1)
+
     def test_aba_retry_keeps_the_original_action(self) -> None:
         self.review(decision="approved", client_key="same")
         (first,) = self.events.process(self.cfg)
