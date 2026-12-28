@@ -362,18 +362,28 @@ class PublishTests(_LibraryCell):
         lock = self.assets / publisher.LOCK_NAME
         lock.write_text(json.dumps({"pid": dead.pid, "token": "crashed"}))
         inside: list[int] = []
+        current = 0
+        peak = 0
+        counter = threading.Lock()
         barrier = threading.Barrier(8)
 
         def worker() -> None:
+            nonlocal current, peak
             barrier.wait()
             with publisher._one_at_a_time(self.assets):
                 inside.append(1)
-                time.sleep(0.01)
+                with counter:
+                    current += 1
+                    peak = max(peak, current)
+                time.sleep(0.02)
+                with counter:
+                    current -= 1
 
         with mock.patch("fcntl.flock", side_effect=OSError("not supported")):
             with ThreadPoolExecutor(8) as pool:
                 list(pool.map(lambda _: worker(), range(8)))
         self.assertEqual(len(inside), 8)
+        self.assertEqual(peak, 1, "two publishers overlapped inside the fallback lock")
         self.assertFalse(lock.exists())
         self.assertFalse((self.assets / publisher.RECLAIM_NAME).exists())
 

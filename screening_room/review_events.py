@@ -322,23 +322,68 @@ def _note_card_key(cfg: Any, table: str, row: dict[str, Any], board: str) -> str
 
 
 def _card_by_key(conn: Any, kb: Any, key: str) -> str:
-    """Find the live follow-up card already carrying this idempotency key."""
+    """Find an eligible shared-note card carrying this key.
+
+    Only an untouched, unassigned-to-work card (todo/ready) and never an
+    OWNER HOLD card may collect more notes; started/completed/archived
+    cards are left alone and a fresh card is opened instead.
+    """
+    def eligible(status: Any, title: Any) -> bool:
+        return str(status or "").lower() in ("todo", "ready") and "owner hold" not in str(title or "").lower()
+
     if callable(getattr(conn, "execute", None)):
         try:
             row = conn.execute(
-                "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' "
-                "ORDER BY created_at DESC LIMIT 1", (key,),
+                "SELECT id, status, title FROM tasks WHERE idempotency_key = ? "
+                "ORDER BY created_at DESC LIMIT 10", (key,),
             ).fetchone()
-            return str(row["id"]) if row is not None else ""
-        except sqlite3.Error:
+            # fetchone may miss eligible rows behind ineligible ones; scan via fetchall when available
+            rows = [row] if row is not None else []
+            try:
+                rows = list(conn.execute(
+                    "SELECT id, status, title FROM tasks WHERE idempotency_key = ? "
+                    "ORDER BY created_at DESC LIMIT 10", (key,),
+                ).fetchall())
+            except Exception:
+                pass
+            for r in rows:
+                try:
+                    if eligible(r["status"], r["title"]):
+                        return str(r["id"])
+                except Exception:
+                    continue
+            return ""
+        except Exception:
             return ""
     for task in getattr(kb, "tasks", {}).values():
-        if (
-            str(getattr(task, "idempotency_key", "") or "") == key
-            and str(getattr(task, "status", "") or "").lower() != "archived"
+        if str(getattr(task, "idempotency_key", "") or "") == key and eligible(
+            getattr(task, "status", ""), getattr(task, "title", "")
         ):
             return str(getattr(task, "id", "") or "")
     return ""
+
+
+def _has_notice(comments: Any, notice: str) -> bool:
+    """Notice completion is recorded as an exact comment body by AUTHOR."""
+    try:
+        return any(getattr(c, "author", None) == AUTHOR and str(getattr(c, "body", "") or "") == notice for c in comments)
+    except Exception:
+        return False
+
+
+def _has_own_line(comments: Any, marker: str) -> bool:
+    """True only if *marker* is a whole line of an AUTHOR comment.
+
+    Substring matching would confuse dispatcher metadata with the same
+    text quoted inside a reviewer note.
+    """
+    try:
+        return any(
+            getattr(c, "author", None) == AUTHOR and marker in str(getattr(c, "body", "") or "").splitlines()
+            for c in comments
+        )
+    except Exception:
+        return False
 
 
 def _remember(state: dict[str, Any], key: str, action: dict[str, Any] | None) -> None:
@@ -1061,6 +1106,7 @@ def _retry_subscriptions(cfg: Any, state: dict[str, Any], context: dict[str, Any
                     bookkeeping.pop(task_id, None)  # card is gone; nothing to notify
                     continue
                 if _ensure_subscription(cfg, conn, task_id, origin):
+                    _commit_pending(conn)
                     bookkeeping.pop(task_id, None)
                 else:
                     entry["tried"] = now
@@ -1069,6 +1115,33 @@ def _retry_subscriptions(cfg: Any, state: dict[str, Any], context: dict[str, Any
             entry["tried"] = now
     if not bookkeeping:
         state.pop("subscriptions", None)
+
+
+def _collect_note_on_shared_card(cfg, conn, kb, *, note_key, table, row, facts, done, gate_id, source_id, origin, context, video_id, board, project_id, episode_id, verdict, label):
+    """Append/create the shared note card for a resumed verdict's note.
+
+    A resume must not strand later notes on a fresh per-verdict card: the
+    note still belongs on the revision's shared card.
+    """
+    existing = _card_by_key(conn, kb, note_key)
+    if existing:
+        marker = f"Timeline note ({done['table']}:{done['review_id']}) added to this card."
+        if not _has_own_line(kb.list_comments(conn, existing), marker):
+            kb.add_comment(conn, existing, AUTHOR, f"{facts}\n\n{LIMITS}\n{marker}")
+        _commit_pending(conn)
+        return existing
+    task_id = kb.create_task(
+        conn, title=_safe_text(f"[{episode_id.upper()}] {verdict}: {label}", 200),
+        body=_card_body(table, row, facts, board, project_id, episode_id, gate_id, source_id),
+        assignee=cfg.review_assignee, created_by=AUTHOR, idempotency_key=note_key, board=board,
+        creator_task_id=source_id or None,
+    )
+    if not _ensure_subscription(cfg, conn, task_id, origin):
+        pending_subs = context.setdefault("_pending_subscriptions", [])
+        pending_subs.append({"task_id": task_id, "video_id": video_id, "board": board})
+    _commit_pending(conn)
+    return task_id
+
 
 
 def _handle(
@@ -1138,12 +1211,15 @@ def _handle(
         # anonymous reviews still create a follow-up for human handling.
         if admitted and source is not None and "owner hold" not in source.title.lower():
             comment = f"{facts}\n\n{LIMITS}\n{marker}"
-            said = any(c.author == AUTHOR and marker in c.body for c in kb.list_comments(conn, source.id))
+            said = _has_own_line(kb.list_comments(conn, source.id), marker)
             if said and source.status not in ("blocked", "scheduled"):
                 # A previous run resumed it and stopped before saving the cursor,
                 # but a renamed OWNER HOLD card is never resumed on that basis.
                 live = kb.get_task(conn, source.id)
                 if live is not None and "owner hold" not in str(live.title).lower():
+                    nk = _note_card_key(cfg, table, row, board)
+                    if nk:
+                        _collect_note_on_shared_card(cfg, conn, kb, note_key=nk, table=table, row=row, facts=facts, done=done, gate_id=gate_id, source_id=source_id, origin=origin, context=context, video_id=video_id, board=board, project_id=project_id, episode_id=episode_id, verdict=verdict, label=label)
                     _commit_pending(conn)
                     return {**done, "task_id": source.id, "action": "resumed"}
             if _waits_for(kb, conn, source, video_id) or (said and source.status in ("blocked", "scheduled")):
@@ -1168,23 +1244,35 @@ def _handle(
                     if resumed and payload:
                         kb.add_comment(conn, source.id, AUTHOR, payload)
                 if resumed:
+                    nk = _note_card_key(cfg, table, row, board)
+                    if nk:
+                        _collect_note_on_shared_card(cfg, conn, kb, note_key=nk, table=table, row=row, facts=facts, done=done, gate_id=gate_id, source_id=source_id, origin=origin, context=context, video_id=video_id, board=board, project_id=project_id, episode_id=episode_id, verdict=verdict, label=label)
                     _commit_pending(conn)
                     return {**done, "task_id": source.id, "action": "resumed"}
 
         note_key = _note_card_key(cfg, table, row, board)
         card_key = note_key or f"screening:{_namespace(cfg)}:{table}:{row['id']}"
-        existing = _card_by_key(conn, kb, card_key)
+        existing = _card_by_key(conn, kb, card_key) if note_key else ""
         if existing:
             # Notes on this revision already have a card: append this note there
             # instead of opening a second one. The marker is per ledger row, so a
             # replay cannot add the same note twice.
             note_marker = f"Timeline note ({key}) added to this card."
             note_body = f"{facts}\n\n{LIMITS}\n{note_marker}"
-            if not any(
-                c.author == AUTHOR and note_marker in c.body for c in kb.list_comments(conn, existing)
-            ):
+            if not _has_own_line(kb.list_comments(conn, existing), note_marker):
                 kb.add_comment(conn, existing, AUTHOR, note_body)
-                _commit_pending(conn)
+            if not _ensure_subscription(cfg, conn, existing, origin):
+                pending_subs = context.setdefault("_pending_subscriptions", [])
+                if not any(q.get("task_id") == existing for q in pending_subs):
+                    pending_subs.append({"task_id": existing, "video_id": video_id, "board": board})
+            for other in {gate_id, source_id} - {"", existing}:
+                target = kb.get_task(conn, other)
+                if target is None:
+                    continue
+                notice = f"{facts}\n{LIMITS}\nFollow-up card: {existing}\nThis is a record of a verdict, not a publish order."
+                if not _has_notice(kb.list_comments(conn, other), notice):
+                    kb.add_comment(conn, other, AUTHOR, notice)
+            _commit_pending(conn)
             return {**done, "task_id": existing, "action": "commented"}
 
         task_id = kb.create_task(
@@ -1211,7 +1299,7 @@ def _handle(
             if target is None:
                 continue
             notice = f"{facts}\n{LIMITS}\nFollow-up card: {task_id}\nThis is a record of a verdict, not a publish order."
-            if not any(c.author == AUTHOR and notice in c.body for c in kb.list_comments(conn, other)):
+            if not _has_notice(kb.list_comments(conn, other), notice):
                 kb.add_comment(conn, other, AUTHOR, notice)
         # The card, gate/source notices and subscription are board writes; on a
         # connector that leaves INSERTs uncommitted they would all be rolled
@@ -1282,7 +1370,7 @@ def _card_body(
         "",
         "This card records a review. It grants no release authority.",
         "For a human owner:",
-        f"1. Confirm this is still the latest verdict with {latest}.",
+        f"1. Read ALL notes on this revision (every comment on this card and {latest}); do not rely on the latest verdict alone.",
         "2. Read the episode's cards; if another owner already handled it, say so and complete.",
         "3. Act only within the authority those cards and a person with release authority grant.",
         "",
