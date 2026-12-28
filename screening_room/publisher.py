@@ -1,18 +1,21 @@
 """Safe atomic asset/revision publisher for Hermes Screening Room."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from . import catalog, kanban_sync
 from .config import ScreeningConfig
 
 SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+PART_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 
 
 def _safe_stem(raw: str) -> str:
@@ -20,6 +23,78 @@ def _safe_stem(raw: str) -> str:
     if not cleaned:
         raise ValueError("Invalid asset name")
     return cleaned[:96]
+
+
+LOCK_NAME = ".publish.lock"
+LOCK_WAIT_S = 30.0
+
+
+@contextmanager
+def _one_at_a_time(directory: Path) -> Iterator[None]:
+    """Serialise publishers of one folder, across processes.
+
+    The folder itself is locked, so nothing is left behind. Where folders
+    cannot be locked (Windows, some network drives) a lock file takes its
+    place; publishing never goes on without one of the two.
+    """
+    fd = -1
+    try:
+        import fcntl
+
+        fd = os.open(directory, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if fd >= 0:
+            os.close(fd)
+        fd = -1
+    if fd >= 0:
+        try:
+            yield
+        finally:
+            os.close(fd)
+        return
+
+    lock = directory / LOCK_NAME
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            break
+        except (FileExistsError, PermissionError) as exc:  # Windows: also while it is being deleted
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Another publish holds {lock}. If none is running, delete that file and try again."
+                ) from exc
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.unlink(lock)
+
+
+def _record(root: Path, dest_dir: Path, dest_name: str, changes: dict[str, str]) -> Callable[[], None]:
+    """Merge one file's entry into the folder's asset.json and return how to undo it.
+
+    Raises rather than lose any other entry.
+    """
+    path = dest_dir / "asset.json"
+    sidecar = kanban_sync.read_json_for_update(path, root, catalog.MAX_SIDECAR_BYTES)
+    before = kanban_sync.read_contained(path, root, catalog.MAX_SIDECAR_BYTES)
+    files_map = dict(sidecar["files"]) if isinstance(sidecar.get("files"), dict) else {}
+    entry = files_map.get(dest_name)
+    files_map[dest_name] = {**(entry if isinstance(entry, dict) else {}), **changes}
+    sidecar["files"] = files_map
+    if len(json.dumps(sidecar, indent=2).encode("utf-8")) >= catalog.MAX_SIDECAR_BYTES:
+        raise ValueError(f"asset.json in {dest_dir.name}/ is full; publish into a subgroup")
+    kanban_sync.atomic_write_json(path, sidecar)
+
+    def undo() -> None:
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            kanban_sync.atomic_write_text(path, before.decode("utf-8"))
+
+    return undo
 
 
 def publish_asset_file(
@@ -33,11 +108,16 @@ def publish_asset_file(
     note: str | None = None,
     revision: str | None = None,
     subgroup: str | None = None,
+    part: str | None = None,
 ) -> dict[str, Any]:
     """Copy a local media file atomically into an episode's assets/ folder.
 
     Automatically assigns the next revision (v1, v2, ...) when revision is omitted
-    and updates asset.json sidecar metadata when title/note are provided.
+    and updates asset.json sidecar metadata when title/note/part are provided.
+
+    ``part`` is the timeline part this file is the clip of (``scene_03``). It is
+    recorded in the sidecar so the clip loads into that part of the episode
+    timeline, and it names the asset when ``asset_slug`` is omitted.
     """
     src = Path(source_path).expanduser()
     if src.is_symlink() or not src.is_file():
@@ -46,6 +126,10 @@ def publish_asset_file(
         raise ValueError(f"Unsupported media extension: {src.suffix!r}")
     if not kanban_sync.valid_slug(project_id) or not kanban_sync.valid_slug(episode_id):
         raise ValueError("project_id and episode_id must match ^[a-z0-9][a-z0-9_-]{0,63}$")
+
+    part_id = part.strip() if isinstance(part, str) else ""
+    if part_id and not PART_ID_RE.match(part_id):
+        raise ValueError(f"Invalid part id: {part!r}")
 
     ep_path, _ = kanban_sync.ensure_episode_folder(cfg.library_root, project_id, episode_id)
     dest_dir = ep_path / "assets"
@@ -56,33 +140,14 @@ def publish_asset_file(
     dest_dir.mkdir(parents=True, exist_ok=True)
 
     ext = src.suffix.lower()
-    base_stem = _safe_stem(asset_slug) if asset_slug else _safe_stem(catalog._split_stem_revision(src.stem)[0])
-
-    # Determine next revision number by inspecting existing files with matching base stem
-    existing_nums: list[int] = []
-    for child in dest_dir.iterdir():
-        if child.is_file() and catalog.is_supported_media(child):
-            c_base, _, c_num = catalog._split_stem_revision(child.stem)
-            if c_base.lower() == base_stem.lower():
-                existing_nums.append(c_num)
-
-    if revision:
-        rev_label = _safe_stem(revision).lower()
+    if asset_slug:
+        base_stem = _safe_stem(asset_slug)
+    elif part_id:
+        base_stem = _safe_stem(part_id)
     else:
-        next_num = (max(existing_nums) + 1) if existing_nums else 1
-        rev_label = f"v{next_num}"
+        base_stem = _safe_stem(catalog.base_stem(src.name))
 
-    dest_name = f"{base_stem}-{rev_label}{ext}"
-    dest_path = dest_dir / dest_name
-    if dest_path.exists():
-        # Avoid silent overwrite; bump suffix safely
-        suffix_idx = 2
-        while (dest_dir / f"{base_stem}-{rev_label}-{suffix_idx}{ext}").exists():
-            suffix_idx += 1
-        dest_name = f"{base_stem}-{rev_label}-{suffix_idx}{ext}"
-        dest_path = dest_dir / dest_name
-
-    # Atomic copy via temp file in same directory
+    # The copy can take a while, so it is made before anything is locked.
     fd, tmp_name = tempfile.mkstemp(prefix=".pub-", suffix=ext, dir=str(dest_dir))
     os.close(fd)
     try:
@@ -90,32 +155,59 @@ def publish_asset_file(
         # or a cut added after an episode closed would look as if it had been covered.
         shutil.copyfile(src, tmp_name)
         os.chmod(tmp_name, 0o644)
-        # Stamp before the rename so even a scan racing the replace sees the
-        # arrival time, never the staged copy's original render time.
-        now = time.time()
-        os.utime(tmp_name, (now, now))
-        os.replace(tmp_name, dest_path)
-    except Exception:
+        with _one_at_a_time(dest_dir):
+            # Determine next revision number by inspecting existing files with matching base stem
+            existing_nums: list[int] = []
+            for child in dest_dir.iterdir():
+                if child.is_file() and catalog.is_supported_media(child):
+                    c_base, _, c_num = catalog._split_stem_revision(child.stem)
+                    if c_base.lower() == base_stem.lower():
+                        existing_nums.append(c_num)
+
+            if revision:
+                rev_label = _safe_stem(revision).lower()
+            else:
+                next_num = (max(existing_nums) + 1) if existing_nums else 1
+                rev_label = f"v{next_num}"
+
+            dest_name = f"{base_stem}-{rev_label}{ext}"
+            dest_path = dest_dir / dest_name
+            if dest_path.exists():
+                # Avoid silent overwrite; bump suffix safely
+                suffix_idx = 2
+                while (dest_dir / f"{base_stem}-{rev_label}-{suffix_idx}{ext}").exists():
+                    suffix_idx += 1
+                dest_name = f"{base_stem}-{rev_label}-{suffix_idx}{ext}"
+                dest_path = dest_dir / dest_name
+
+            # Recorded before the file appears: it is never seen without its
+            # title and part, and a sidecar that cannot be updated publishes nothing.
+            undo = None
+            if title or note or part_id:
+                changes = {"label": rev_label}
+                if title:
+                    changes["asset_title"] = title.strip()
+                if note:
+                    changes["note"] = note.strip()
+                if part_id:
+                    changes["part"] = part_id
+                undo = _record(cfg.library_root, dest_dir, dest_name, changes)
+            try:
+                # Stamp right before the rename so even a scan racing the replace sees the
+                # arrival time, never the staged copy's original render time.
+                now = time.time()
+                os.utime(tmp_name, (now, now))
+                os.replace(tmp_name, dest_path)
+            except BaseException:
+                if undo:
+                    undo()
+                raise
+    except BaseException:
         try:
             os.unlink(tmp_name)
         except OSError:
             pass
         raise
-
-    # Update asset.json sidecar if title or note supplied
-    if title or note:
-        sidecar_path = dest_dir / "asset.json"
-        sidecar = kanban_sync.read_safe_json(sidecar_path, cfg.library_root) if sidecar_path.exists() else {}
-        files_map = dict(sidecar.get("files") or {}) if isinstance(sidecar.get("files"), dict) else {}
-        entry = dict(files_map.get(dest_name) or {})
-        if title:
-            entry["asset_title"] = title.strip()
-        if note:
-            entry["note"] = note.strip()
-        entry["label"] = rev_label
-        files_map[dest_name] = entry
-        sidecar["files"] = files_map
-        kanban_sync.atomic_write_json(sidecar_path, sidecar)
 
     # Re-scan to return canonical record + directive helper
     cat = catalog.scan_catalog(cfg)
@@ -128,6 +220,7 @@ def publish_asset_file(
                 "episode_id": episode_id,
                 "revision": meta["revision"],
                 "version": meta["version"],
+                "part": meta["part"],
                 "file_path": str(dest_path),
                 "directive": f'::screening{{project="{project_id}" episode="{episode_id}" asset="{meta["asset_id"]}" video="{key}"}}',
             }

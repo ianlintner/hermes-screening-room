@@ -9,8 +9,11 @@ import vm from 'node:vm'
 // targeted lane command can run them alone. Importing them here also makes the
 // existing CI dashboard step execute the whole surface test set.
 import './test_assembly_ui.mjs'
-// Mounted React behavior tests for the Desktop player (needs `npm ci`).
+// Mounted React behavior tests for the Desktop player, the episode timeline and
+// the dashboard page (needs `npm ci`).
 import './test_desktop_player.mjs'
+import './test_desktop_timeline.mjs'
+import './test_dashboard_page.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '..')
@@ -239,8 +242,10 @@ test('desktop/plugin.js registers all expected desktop areas and cleans up on di
     export const useValue = (a) => a.get();
   `
   const reactShim = `
+    export const memo = (component) => component;
     export const useCallback = (fn) => fn;
     export const useEffect = () => {};
+    export const useLayoutEffect = () => {};
     export const useMemo = (fn) => fn();
     export const useRef = (v) => ({ current: v });
     export const useState = (v) => [typeof v === 'function' ? v() : v, () => {}];

@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Mapping
 
 DECISIONS = ("approved", "feedback")
 MAX_NOTE = 4000
@@ -46,7 +46,20 @@ CREATE TABLE IF NOT EXISTS episode_reviews (
     created_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS episode_reviews_latest ON episode_reviews (project_id, episode_id, id DESC);
+CREATE TABLE IF NOT EXISTS reviewed_files (
+    video_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (video_id, version)
+);
+CREATE TABLE IF NOT EXISTS ledger_marks (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
+# Reviews from this id on keep their stamp in thousandths of a second. Earlier
+# ones were rounded to hundredths, which can move a note off its part's start.
+EXACT_STAMPS_FROM = "exact_stamps_from"
 
 
 def utc_now() -> str:
@@ -75,6 +88,10 @@ def init_db(db_path: Path) -> Path:
     with closing(_connect(db_path)) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        conn.execute(
+            "INSERT OR IGNORE INTO ledger_marks (name, value) SELECT ?, COALESCE(MAX(id), 0) + 1 FROM reviews",
+            (EXACT_STAMPS_FROM,),
+        )
         conn.commit()
     try:
         os.chmod(db_path, 0o600)
@@ -167,6 +184,41 @@ def resolve_asset_review(
     if not isinstance(version, str) or not version:
         return None
     return reviews.get((video_id, version))
+
+
+def exact_stamps_from(db_path: Path) -> int | None:
+    """The first review id whose stamp was not rounded to hundredths, or None when there is none yet."""
+    if not db_path.is_file():
+        return None
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, "ledger_marks"):
+            return None
+        row = conn.execute("SELECT value FROM ledger_marks WHERE name = ?", (EXACT_STAMPS_FROM,)).fetchone()
+    return int(row["value"]) if row else None
+
+
+def reviewed_files(db_path: Path) -> dict[tuple[str, str], str]:
+    """What each reviewed file held when it was reviewed: ``(video_id, version) -> fingerprint``."""
+    if not db_path.is_file():
+        return {}
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, "reviewed_files"):
+            return {}
+        rows = conn.execute("SELECT video_id, version, fingerprint FROM reviewed_files").fetchall()
+    return {(r["video_id"], r["version"]): r["fingerprint"] for r in rows}
+
+
+def record_files(db_path: Path, files: Mapping[tuple[str, str], str]) -> None:
+    """Remember reviewed files. The first record of a version stands."""
+    if not files:
+        return
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO reviewed_files (video_id, version, fingerprint) VALUES (?, ?, ?)",
+            [(video_id, version, fingerprint) for (video_id, version), fingerprint in files.items()],
+        )
+        conn.commit()
 
 
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
@@ -297,7 +349,7 @@ def validate_review_payload(
         val = float(time_s)
         if not math.isfinite(val) or val < 0:
             raise ValueError("time_s must be a finite non-negative number")
-        parsed_time = round(val, 2)
+        parsed_time = round(val, 3)
 
     rev_str = str(reviewer or "owner").strip() or "owner"
     if len(rev_str) > MAX_REVIEWER:
