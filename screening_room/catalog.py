@@ -9,9 +9,10 @@ from __future__ import annotations
 import hashlib
 import json
 import mimetypes
+import os
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Collection, Mapping
 
 from .config import ScreeningConfig
 from . import kanban_sync, mediaprobe, reviews, timing
@@ -40,7 +41,8 @@ STEM_REV_RE = re.compile(
     re.IGNORECASE,
 )
 DEFAULT_NOTE = "Ready for review."
-MAX_SIDECAR_BYTES = 65536
+# Shared with the publisher, which must never write more than is read back.
+MAX_SIDECAR_BYTES = 1048576
 # A video at least this fraction of the longest one in its episode may be the cut.
 CUT_LENGTH_RATIO = 0.5
 PART_NAME_RE = re.compile(r"(?:^|[^a-z])(?:scene|shot|chapter|card|intro|outro|bumper)[^a-z0-9]?\d*(?:$|[^a-z0-9])")
@@ -186,29 +188,41 @@ def base_stem(filename: str) -> str:
     return _split_stem_revision(Path(filename).stem)[0]
 
 
-def pick_cut(assets: list[dict[str, Any]]) -> dict[str, Any] | None:
+def pick_cut(assets: list[dict[str, Any]], clip_names: Collection[str] = ()) -> dict[str, Any] | None:
     """The asset that is the episode itself, among one episode's assets.
 
-    Only a long video qualifies (one whose length cannot be read may be long),
-    and never one published as the clip of a part. A pin decides; then a name
-    that says so; a name like ``scene-03`` counts against; then the newest.
+    Never the clip of a part, whether its sidecar says so or its name is one of
+    ``clip_names`` (see ``timing.clip_names``). Of the rest only a long video
+    qualifies (one whose length cannot be read may be long). A pin decides; then
+    a name that says so; a name like ``scene-03`` counts against; then the newest.
     """
-    videos = [a for a in assets if a.get("media_type") == "video" and not a.get("part")]
+    videos = [
+        a
+        for a in assets
+        if a.get("media_type") == "video"
+        and not a.get("part")
+        and (a.get("pinned") or timing.norm(base_stem(a.get("latest_filename") or "")) not in clip_names)
+    ]
     if not videos:
         return None
-    longest = max((a.get("latest_duration_s") or 0.0) for a in videos)
+
+    def stem(asset: dict[str, Any]) -> str:
+        return Path(asset.get("latest_filename") or "").stem.lower()
+
+    # A raw take can outlast the cut it was made for, so takes do not set the bar.
+    whole = [a for a in videos if not PART_NAME_RE.search(stem(a))] or videos
+    longest = max((a.get("latest_duration_s") or 0.0) for a in whole)
     candidates = [
         a
         for a in videos
-        if a.get("latest_duration_s") is None or a["latest_duration_s"] >= longest * CUT_LENGTH_RATIO
+        if a.get("pinned") or a.get("latest_duration_s") is None or a["latest_duration_s"] >= longest * CUT_LENGTH_RATIO
     ]
 
     def rank(asset: dict[str, Any]) -> tuple[Any, ...]:
-        stem = Path(asset.get("latest_filename") or "").stem.lower()
-        is_part = bool(PART_NAME_RE.search(stem))
+        is_part = bool(PART_NAME_RE.search(stem(asset)))
         return (
             bool(asset.get("pinned")),
-            bool(set(re.split(r"[^a-z0-9]+", stem)) & CUT_HINTS) and not is_part,
+            bool(set(re.split(r"[^a-z0-9]+", stem(asset))) & CUT_HINTS) and not is_part,
             not is_part,
             asset.get("latest_duration_s") is not None,
             asset.get("latest_modified") or 0,
@@ -233,6 +247,45 @@ def _next_revision_label(revisions: list[dict[str, Any]]) -> str:
     return f"{prefix}{max(max_num + 1, 2)}"
 
 
+def _version(path: Path, stat: os.stat_result, key: str, known: Mapping[tuple[str, str], str]) -> str:
+    """The version a review of this file is saved under: its date and size.
+
+    A file put in the place of a reviewed one with the same date and size gets
+    a version of its own, so it never inherits that review.
+    """
+    version = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+    reviewed = known.get((key, version))
+    if reviewed:
+        current = mediaprobe.fingerprint(path, stat)
+        if current and current != reviewed:
+            return f"{version}-{current[:12]}"
+    return version
+
+
+def remember_reviewed_files(cfg: ScreeningConfig, cat: Mapping[str, tuple[Path, dict[str, Any]]], video_id: str) -> None:
+    """Record what the file about to be reviewed holds.
+
+    Files reviewed before this was recorded are caught up with on the way.
+    """
+    known = reviews.reviewed_files(cfg.reviews_db)
+    decided = reviews.latest_asset_decisions(cfg.reviews_db)
+    found: dict[tuple[str, str], str] = {}
+    for key, (path, meta) in cat.items():
+        entry = (key, meta["version"])
+        if entry in known or (key != video_id and entry not in decided):
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        # Only the file the catalog saw, not one that has since taken its place.
+        if meta["version"].startswith(f"{stat.st_mtime_ns:x}-{stat.st_size:x}"):
+            fingerprint = mediaprobe.fingerprint(path, stat)
+            if fingerprint:
+                found[entry] = fingerprint
+    reviews.record_files(cfg.reviews_db, found)
+
+
 def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]:
     """Scan library_root for supported media files and return key -> (Path, metadata)."""
     root = cfg.library_root
@@ -241,6 +294,7 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
         return result
 
     seen: set[Path] = set()
+    known = reviews.reviewed_files(cfg.reviews_db)
     sidecars: dict[Path, dict[str, Any]] = {}
     projects_cfg = kanban_sync.load_projects(root)
     fallback_proj = (
@@ -265,7 +319,8 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
     ) -> None:
         if p in seen or not usable_media(p, root):
             return
-        if any(tok in p.name.lower() for tok in IGNORED_NAME_TOKENS):
+        # A dot file is a copy still being published.
+        if p.name.startswith(".") or any(tok in p.name.lower() for tok in IGNORED_NAME_TOKENS):
             return
         seen.add(p)
         s = p.stat()
@@ -300,7 +355,7 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
                 "pinned": pinned,
                 "size": s.st_size,
                 "modified": int(s.st_mtime),
-                "version": f"{s.st_mtime_ns:x}-{s.st_size:x}",
+                "version": _version(p, s, key, known),
                 "duration_s": probe.get("duration_s"),
                 "width": probe.get("width"),
                 "height": probe.get("height"),
@@ -548,12 +603,13 @@ def build_hierarchy(
 
         gate_latest = latest_ep_map.get((pid, eid))
         gate_history = ep_reviews_by_key.get((pid, eid), [])
-        cut_asset = pick_cut(ep_assets)
+        declared = timing.load_timing(cfg.library_root, proj, eid)
+        cut_asset = pick_cut(ep_assets, timing.clip_names(declared, eid))
         # The cut's parts as a strip, so an episode card can show its shape.
         strip: list[dict[str, Any]] = []
         if cut_asset and cut_asset["latest_duration_s"]:
             strip_parts, _ = timing.resolve_parts(
-                timing.load_timing(cfg.library_root, proj, eid),
+                declared,
                 duration=cut_asset["latest_duration_s"],
                 fps=cut_asset["revisions"][0]["fps"],
                 cut_title=cut_asset["title"],

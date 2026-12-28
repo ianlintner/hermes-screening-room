@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import tempfile
 import time
 from typing import Any
@@ -41,21 +42,63 @@ def valid_slug(s: Any) -> bool:
     return isinstance(s, str) and bool(SLUG_RE.match(s))
 
 
-def read_safe_json(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+def read_contained(path: Path, root: Path, max_bytes: int) -> bytes | None:
+    """The bytes of a regular file inside ``root``, or None.
+
+    Type and size are checked on the file that is then read, not on its name,
+    and opening it never follows a link or waits on a pipe.
+    """
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, name, 0)
+    fd = -1
     try:
         resolved = path.resolve(strict=True)
-        root_resolved = root.resolve()
-        if not (
-            resolved.is_relative_to(root_resolved)
-            and not path.is_symlink()
-            and path.is_file()
-            and 0 < path.stat().st_size <= max_bytes
-        ):
-            return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, RuntimeError, ValueError, UnicodeError):
+        if path.is_symlink() or not resolved.is_relative_to(root.resolve()):
+            return None
+        fd = os.open(resolved, flags)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= max_bytes:
+            return None
+        # A folder on the way may have been swapped for a link meanwhile.
+        if path.resolve(strict=True) != resolved or not os.path.samestat(os.lstat(resolved), info):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(max_bytes + 1)
+        return data if len(data) <= max_bytes else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def read_safe_json(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+    raw = read_contained(path, root, max_bytes)
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, RecursionError):
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_json_for_update(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+    """A manifest about to be rewritten: ``{}`` when there is none yet.
+
+    Raises ValueError when there is one that cannot be read, because writing
+    what we made of it would erase what it says.
+    """
+    if not os.path.lexists(path):
+        return {}
+    raw = read_contained(path, root, max_bytes)
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else None
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} cannot be read (over {max_bytes // 1024} KB, or not JSON); it was left as it is")
+    return data
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -205,7 +248,10 @@ def ensure_project(
     proj_path.mkdir(parents=True, exist_ok=True)
     (proj_path / "episodes").mkdir(parents=True, exist_ok=True)
 
-    cur = read_safe_json(manifest_path, root) if existed else {}
+    try:
+        cur = read_json_for_update(manifest_path, root)
+    except ValueError:
+        return proj_path, "unchanged"
     before = json.dumps(cur, sort_keys=True)
     cur["project_id"] = project_id
     if title:
@@ -294,7 +340,10 @@ def ensure_episode_folder(
     ep_path.mkdir(parents=True, exist_ok=True)
     assets_path.mkdir(parents=True, exist_ok=True)
 
-    cur = read_safe_json(manifest_path, root) if existed else {}
+    try:
+        cur = read_json_for_update(manifest_path, root)
+    except ValueError:
+        return ep_path, "unchanged"
     before = json.dumps(cur, sort_keys=True)
 
     cur.setdefault("project_id", project_id)
@@ -374,14 +423,21 @@ def sync_kanban_events(
     board_filter: str | None = None,
     seed_only: bool = False,
     force: bool = False,
+    failed: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Consume new Kanban task_events(kind='created') read-only and auto-create episode folders."""
+    """Consume new Kanban task_events(kind='created') read-only and auto-create episode folders.
+
+    A board that cannot be read is skipped, so one broken board never stops the
+    others. Pass ``failed`` to be told which ones: ``{"board", "error"}`` each.
+    """
     projects = load_projects(root)
     state = _load_sync_state(state_path)
     boards_state = state.setdefault("boards", {})
     actions: list[dict[str, Any]] = []
     state_dirty = False
 
+    if board_filter and failed is not None and not any(p.get("kanban_board") == board_filter for p in projects):
+        failed.append({"board": board_filter, "error": "no project is linked to this board"})
     for proj in projects:
         board = proj.get("kanban_board")
         if not board:
@@ -390,6 +446,8 @@ def sync_kanban_events(
             continue
         db_path = boards_dir / board / "kanban.db"
         if not db_path.is_file():
+            if failed is not None:
+                failed.append({"board": board, "error": "no such board"})
             continue
 
         sig = _db_signature(db_path)
@@ -472,7 +530,9 @@ def sync_kanban_events(
                     boards_state[board] = {"last_event_id": new_last, "updated_at": int(time.time())}
                     state_dirty = True
                 _SYNC_DB_SIG[cache_key] = sig
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError) as exc:
+            if failed is not None:
+                failed.append({"board": board, "error": str(exc)[:200]})
             continue
 
     if state_dirty:

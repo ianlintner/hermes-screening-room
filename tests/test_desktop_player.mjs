@@ -171,7 +171,7 @@ test('a pending resume never reaches another revision', async () => {
   stateOf(ui.video()).currentTime = 41
   await ui.emit('error')
   await act(async () => $selectedVideoId.set('r1'))
-  assert.match(ui.video().src, /^hermes-media:.*r1\.mp4$/)
+  assert.match(ui.video().src, /^hermes-media:.*r1\.mp4\?v=v1$/)
   await ui.load()
   assert.equal(ui.video().currentTime, 0)
 })
@@ -421,4 +421,36 @@ test('arrow keys pressed while the page is hidden, or in another pane, do not ch
   container.style.visibility = ''
   await right(window.document.body)
   assert.deepEqual(opened, ['b'])
+})
+
+test('a draft waits with its own revision, and a late save clears only what it sent', async (t) => {
+  let done
+  sdk.mutation = () => ({ mutate: (vars) => (done = () => sdk.mutationOptions.onSuccess(null, vars)), isPending: false })
+  t.after(() => delete sdk.mutation)
+  const ui = await mount([rev('r2'), rev('r1')])
+  const field = () => ui.$('textarea')
+  const write = (text) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(field(), text)
+      field().dispatchEvent(new window.Event('input', { bubbles: true }))
+    })
+  await write('about r2')
+  await act(async () => $selectedVideoId.set('r1'))
+  assert.equal(field().value, '')
+  await write('about r1')
+  await act(async () => $selectedVideoId.set('r2'))
+  assert.equal(field().value, 'about r2')
+
+  await ui.click(ui.byText('Send Feedback'))
+  await act(async () => $selectedVideoId.set('r1'))
+  await act(async () => done())
+  assert.equal(field().value, 'about r1')
+  await act(async () => $selectedVideoId.set('r2'))
+  assert.equal(field().value, '')
+
+  await write('second thought')
+  await ui.click(ui.byText('Send Feedback'))
+  await write('second thought, and a third')
+  await act(async () => done())
+  assert.equal(field().value, 'second thought, and a third')
 })

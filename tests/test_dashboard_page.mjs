@@ -155,6 +155,12 @@ test('a failed sync is reported instead of swallowed', async () => {
   assert.match(page.$('[role="alert"]').textContent, /board is locked/)
 })
 
+test('a sync that could not read one board says which', async () => {
+  const page = await mount({ answer: (url) => (url.includes('/sync-kanban') ? [{ synced: 0, actions: [], failed: [{ board: 'films', error: 'file is not a database' }] }] : null) })
+  await page.click(page.button('Sync Kanban'))
+  assert.match(page.$('[role="alert"]').textContent, /films: file is not a database/)
+})
+
 test('captions shorten checksums', async () => {
   const page = await mount()
   await page.click(page.cards()[0])
@@ -378,4 +384,157 @@ test('the cut stays loaded while a clip plays', async () => {
   assert.equal(shown().length, 1)
   assert.ok(shown()[0] === cut)
   assert.deepEqual(media(page), ['ep1a-rev', 'clip1'])
+})
+
+// jsdom elements neither load nor play.
+const loaded = async (video, duration) => {
+  let time = 0
+  Object.defineProperties(video, {
+    duration: { value: duration, configurable: true }, readyState: { value: 4, configurable: true },
+    currentTime: { get: () => time, set: (next) => { time = next }, configurable: true },
+    play: { value: () => { video.dataset.playing = 'yes' }, configurable: true }, pause: { value: () => { delete video.dataset.playing }, configurable: true },
+  })
+  await act(async () => void video.dispatchEvent(new window.Event('loadedmetadata')))
+}
+const timelinePage = async (answer) => {
+  const page = await mount({
+    answer: (url, init) => {
+      const custom = answer(url, init)
+      if (custom || !url.includes('/snapshot')) return custom
+      const next = snapshot()
+      next.episodes[0].cut = { asset_id: 'ep1a', duration_s: 60, strip: [] }
+      return [next]
+    },
+  })
+  await page.click(page.cards()[0])
+  return page
+}
+const shownVideo = (page) => [...page.container.querySelectorAll('.hsr-cut video')].find((video) => !video.closest('[hidden]'))
+
+test('Play clip plays', async () => {
+  const page = await timelinePage((url) => {
+    if (!url.includes('/timeline')) return null
+    const view = withTimeline()
+    view.parts[0].clip = { title: 'Clip one', latest_revision: 'v1', revisions: [rev('clip1')] }
+    return [view]
+  })
+  await page.click(page.button('Play clip v1'))
+  await loaded(shownVideo(page), 10)
+  assert.equal(shownVideo(page).dataset.playing, 'yes')
+})
+
+test('the timeline player offers a newer or replaced file and never swaps it in', async () => {
+  let state = 'one'
+  const cut = (id, version, revision) => ({ ...withTimeline().cut, video_id: id, version, revision })
+  const main = (id, revision) => ({ asset_id: 'ep1a', video_id: id, revision, title: 'Main cut' })
+  const asked = []
+  const page = await timelinePage((url) => {
+    if (!url.includes('/timeline')) return null
+    const video = new URL(url, 'http://x').searchParams.get('video')
+    asked.push(video)
+    if (state === 'one') return [withTimeline({ cut: cut('a', '1', 'v1'), main: main('a', 'v1') })]
+    if (state === 'two') return [withTimeline(video === 'a' ? { cut: cut('a', '1', 'v1'), main: main('b', 'v2') } : { cut: cut('b', '1', 'v2'), main: main('b', 'v2') })]
+    if (state === 'replaced') return [withTimeline({ cut: cut('b', '2', 'v2'), main: main('b', 'v2') })]
+    return video === 'b' ? [{ detail: 'Cut not found' }, 404] : [withTimeline({ cut: cut('c', '1', 'v3'), main: main('c', 'v3') })]
+  })
+  const media = () => page.calls.filter((call) => call.url.includes('/media/')).map((call) => call.url.match(/media\/(.*)$/)[1])
+  const player = shownVideo(page)
+  assert.deepEqual([asked, media()], [[null], ['a?rev=1']])
+
+  state = 'two'
+  await poll()
+  assert.equal(asked.at(-1), 'a')
+  assert.ok(shownVideo(page) === player)
+  await page.click(page.button('Open v2'))
+  assert.equal(media().at(-1), 'b?rev=1')
+
+  state = 'replaced'
+  await poll()
+  assert.equal(media().at(-1), 'b?rev=1')
+  assert.match(page.container.textContent, /v2 was replaced on disk/)
+  await page.click(page.button('Load the new file'))
+  assert.equal(media().at(-1), 'b?rev=2')
+
+  state = 'gone'
+  await poll()
+  assert.equal(media().at(-1), 'b?rev=2')
+  await page.click(page.button('Open v3'))
+  assert.equal(media().at(-1), 'c?rev=1')
+  assert.ok(!page.button('Open v3'))
+})
+
+test('a cut whose length only the player knows still gets its timeline', async () => {
+  const page = await timelinePage((url) => {
+    if (!url.includes('/timeline')) return null
+    const view = withTimeline({ duration_s: null })
+    Object.assign(view.parts[0], { end_s: null, duration_s: null })
+    return [view]
+  })
+  assert.ok(shownVideo(page))
+  assert.ok(!page.$('.hsr-cut-part'))
+  await loaded(shownVideo(page), 80)
+  assert.equal(page.$('.hsr-cut-part').style.width, '100%')
+  assert.match(page.$('.hsr-cut').textContent, /01:20/)
+})
+
+test('a stamp in the history opens the revision it was made on', async () => {
+  const row = (id, video, version, time) => ({ id, video_id: video, version, reviewer: 'x', decision: 'feedback', note: `n${id}`, time_s: time, created_utc: '' })
+  const page = await mount({
+    answer: (url) => {
+      if (url.includes('/reviews?')) return [[row(1, 'old', 'old-ver', 7), row(2, 'ep1a-rev', 'ep1a-rev-ver', 9), row(3, 'old', 'before-it-was-replaced', 11)]]
+      if (!url.includes('/snapshot')) return null
+      const next = snapshot()
+      next.episodes[0].assets[0].revisions.push({ ...rev('old'), revision: 'v0', is_latest: false })
+      return [next]
+    },
+  })
+  await page.openAsset('EP1')
+  const video = () => page.$('.hsr-media-stage video')
+  await loaded(video(), 60)
+  const latest = video()
+  await page.click(page.button('@ 00:09'))
+  assert.deepEqual([video() === latest, video().currentTime], [true, 9])
+  assert.equal(page.button('@ 00:11').disabled, true)
+  await page.click(page.button('@ 00:07'))
+  assert.ok(video() !== latest)
+  await loaded(video(), 60)
+  assert.deepEqual([video().currentTime, video().dataset.playing], [7, 'yes'])
+})
+
+test('a draft waits with its own file or episode, and a late save clears only what it sent', async () => {
+  let release
+  const page = await mount({
+    answer: (url, init) => {
+      if (init.method === 'POST') return new Promise((resolve) => { release = () => resolve([{}]) })
+      if (!url.includes('/snapshot')) return null
+      const next = snapshot()
+      next.episodes[0].assets[0].revisions.push({ ...rev('old'), revision: 'v0', is_latest: false })
+      return [next]
+    },
+  })
+  const field = () => page.$('textarea')
+  await page.click(page.cards()[0])
+  await page.type(field(), 'about episode one')
+  await page.click(page.button('Request Changes'))
+  await page.click(page.button('← Projects'))
+  await page.click(page.cards()[1])
+  await page.type(field(), 'about episode two')
+  release()
+  await settle()
+  assert.equal(field().value, 'about episode two')
+  await page.click(page.button('← Projects'))
+  await page.click(page.cards()[0])
+  assert.equal(field().value, '')
+
+  await page.click(page.$('.hsr-grid .hsr-card'))
+  await page.type(field(), 'about v1')
+  await page.click(page.button('Send Feedback'))
+  await page.type(field(), 'about v1, and more')
+  release()
+  await settle()
+  assert.equal(field().value, 'about v1, and more')
+  await page.click(page.button('v0'))
+  assert.equal(field().value, '')
+  await page.click(page.button('v1 (latest)'))
+  assert.equal(field().value, 'about v1, and more')
 })

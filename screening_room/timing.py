@@ -61,6 +61,22 @@ EMPTY_TIMING: dict[str, Any] = {
 }
 
 
+def norm(text: Any) -> str:
+    """Letters and digits only, lower case: how names are compared."""
+    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
+
+
+def is_nameable(part: Mapping[str, Any]) -> bool:
+    """Whether a file can be this part's clip by its name alone."""
+    return part["kind"] not in ("cut", "chapter") and len(norm(part["id"])) >= 3
+
+
+def clip_names(timing: Mapping[str, Any], episode_id: str) -> set[str]:
+    """The normalised file stems that belong to a declared part of this episode."""
+    keys = {norm(part["id"]) for part in timing.get("parts") or [] if is_nameable(part)}
+    return keys | {norm(episode_id) + key for key in keys}
+
+
 def number(value: Any) -> float | None:
     """A finite, non-negative number (bool excluded), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -167,17 +183,10 @@ def _default_title(part_id: str, kind: str) -> str:
 
 def _read_json_file(path: Path, root: Path, max_bytes: int) -> Any:
     """Parse a contained, regular, size-bounded JSON file, or return None."""
+    raw = kanban_sync.read_contained(path, root, max_bytes)
     try:
-        resolved = path.resolve(strict=True)
-        if not (
-            resolved.is_relative_to(root.resolve())
-            and not path.is_symlink()
-            and path.is_file()
-            and 0 < path.stat().st_size <= max_bytes
-        ):
-            return None
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, RuntimeError, ValueError, UnicodeError):
+        return json.loads(raw.decode("utf-8")) if raw else None
+    except (ValueError, RecursionError):
         return None
 
 
@@ -319,8 +328,8 @@ def resolve_parts(
 
     Returns ``(parts, chapters)``, both ordered and non-overlapping. A part or
     chapter that starts at or after the end of the cut is dropped: the manifest
-    was timed for another file. With nothing declared and a cut present, the
-    whole cut is one part. ``frames`` is the cut's own frame count, if known.
+    was timed for another file. With nothing left and a cut present, the whole
+    cut is one part. ``frames`` is the cut's own frame count, if known.
 
     Seconds are what the manifest and the cut share. Declared frame numbers
     count at the manifest's rate, so they are turned into seconds at that rate
@@ -336,6 +345,9 @@ def resolve_parts(
     raw_parts = [p for p in raw_parts if p["start_s"] is not None]
     raw_parts.sort(key=lambda p: p["start_s"])
     chapters: list[dict[str, Any]] = [dict(c) for c in timing.get("chapters") or []]
+    if duration:
+        raw_parts = [p for p in raw_parts if p["start_s"] < duration]
+        chapters = [c for c in chapters if c["start_s"] < duration]
 
     if not raw_parts and chapters:
         raw_parts = [
@@ -351,9 +363,6 @@ def resolve_parts(
     if not raw_parts and cut_title is not None:
         raw_parts = [{"id": "cut", "kind": "cut", "title": cut_title, "start_s": 0.0, "start_frame": 0}]
 
-    if duration:
-        raw_parts = [p for p in raw_parts if p["start_s"] < duration]
-        chapters = [c for c in chapters if c["start_s"] < duration]
     # Two parts cannot start on the same instant; the first one keeps it.
     ordered: list[dict[str, Any]] = []
     for part in raw_parts:
@@ -376,8 +385,9 @@ def resolve_parts(
         title = part["title"] or (chapter if named_by_chapter else "")
         start_frame = round(start * fps) if fps else part["start_frame"]
         end_frame = round(end * fps) if (fps and end is not None) else None
-        if end_frame is not None and frames and frames < end_frame:
-            end_frame = frames  # the container can outlast its video track
+        if frames:  # the sound can outlast the picture
+            start_frame = None if start_frame is None else min(start_frame, frames)
+            end_frame = None if end_frame is None else min(end_frame, frames)
         parts.append({
             "id": part["id"],
             "index": i,

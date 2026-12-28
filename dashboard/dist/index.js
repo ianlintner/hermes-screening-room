@@ -318,6 +318,39 @@
     return { url: own.url, error: own.error, load: waiting ? () => setAllowed((keys) => keys.concat(key)) : null };
   }
 
+  const NO_DRAFT = { note: "", stamp: null };
+  const stampOf = (seconds) => Math.round(seconds * 1000) / 1000;
+
+  // Unsaved text and its time stamp, kept with the file (or episode) they are
+  // about: a draft waits there while another one is open, and a save clears
+  // only the draft it sent, not what was typed since.
+  function useDraft(key) {
+    const [drafts, setDrafts] = useState({});
+    const open = useRef(key);
+    open.current = key;
+    const edit = (change) => setDrafts((all) => Object.assign({}, all, { [key]: Object.assign({}, all[key] || NO_DRAFT, change) }));
+    return Object.assign({}, drafts[key] || NO_DRAFT, {
+      key: key,
+      isOpen: (at) => open.current === at,
+      setNote: (note) => edit({ note: note }),
+      setStamp: (stamp) => edit({ stamp: stamp }),
+      saved: (at, sent) => setDrafts((all) => {
+        const now = all[at];
+        if (!now || now.note.trim() !== sent.note || now.stamp !== sent.stamp) return all;
+        const next = Object.assign({}, all);
+        delete next[at];
+        return next;
+      }),
+      // The words may still apply to the file that took this one's place; the moment does not.
+      carryTo: (to) => setDrafts((all) => {
+        const next = Object.assign({}, all);
+        delete next[key];
+        if (all[key] && all[key].note) next[to] = { note: all[key].note, stamp: null };
+        return next;
+      }),
+    });
+  }
+
   function MediaStage(props) {
     const rev = props.rev;
     const media = useMediaUrl(rev);
@@ -359,30 +392,83 @@
     setTimeout(() => URL.revokeObjectURL(link.href), 60000);
   }
 
+  // For a file that was asked for with a Play button.
+  const startPlaying = (ev) => {
+    const started = ev.currentTarget.play && ev.currentTarget.play();
+    if (started && started.catch) started.catch(() => {}); // refused: its own controls are there
+  };
+
   // The episode's cut on a time axis: parts, their own clips, and the notes pinned to it.
   function EpisodeTimeline(props) {
     const [data, setData] = useState(null);
+    const [offer, setOffer] = useState(null); // a newer file: { label, action, video?, view? }
     const [time, setTime] = useState(0);
+    const [length, setLength] = useState(0); // as the player measured it
     const [clip, setClip] = useState(null);
     const mediaRef = useRef(null);
     const pendingSeek = useRef(null);
     const scope = props.projectId + "/" + props.episodeId;
+    const shown = useRef(null);
+    const wanted = useRef(null);
 
+    const read = (video) => apiFetch(
+      "/timeline?project=" + encodeURIComponent(props.projectId) + "&episode=" + encodeURIComponent(props.episodeId) +
+      (video ? "&video=" + encodeURIComponent(video) : "")
+    );
+    const show = (view) => {
+      const before = shown.current;
+      const next = Object.assign({}, view, { scope: scope });
+      shown.current = next;
+      setData(next);
+      const main = next.main;
+      setOffer(main && next.cut && main.video_id !== next.cut.video_id
+        ? { label: main.title + " " + main.revision + " is the current cut.", action: "Open " + main.revision, video: main.video_id }
+        : null);
+      const same = before && before.scope === scope && before.cut && next.cut && before.cut.video_id === next.cut.video_id && before.cut.version === next.cut.version;
+      if (same) return;
+      setClip(null);
+      setTime(0);
+      setLength(0);
+      pendingSeek.current = null;
+    };
+    const accept = () => {
+      if (offer.view) return show(offer.view);
+      const at = scope;
+      read(offer.video).then((view) => { if (wanted.current === at) show(view); }).catch(() => {});
+    };
+
+    // The player stays on the file it opened. Another one is offered, never swapped in.
     useEffect(() => {
       let live = true;
-      apiFetch("/timeline?project=" + encodeURIComponent(props.projectId) + "&episode=" + encodeURIComponent(props.episodeId))
-        .then((next) => { if (live) setData(Object.assign({ scope: scope }, next)); })
-        // A failed refresh keeps the player that is on screen; the next one catches up.
-        .catch(() => { if (live) setData((prev) => (prev && prev.scope === scope ? prev : { scope: scope, parts: [] })); });
+      wanted.current = scope;
+      const held = shown.current && shown.current.scope === scope ? shown.current.cut : null;
+      read(held && held.video_id)
+        .then((view) => {
+          if (!live) return;
+          if (held && view.cut && view.cut.version !== held.version) {
+            setOffer({ label: held.revision + " was replaced on disk.", action: "Load the new file", view: view });
+          } else show(view);
+        })
+        .catch(async () => {
+          if (!live) return;
+          if (!held) { if (!shown.current || shown.current.scope !== scope) show({ parts: [] }); return; }
+          // A failed refresh keeps the player that is on screen. If the revision itself is gone, say so.
+          try {
+            const view = await read();
+            if (live && view.cut && view.cut.video_id !== held.video_id) {
+              setOffer({ label: held.revision + " is no longer in the library.", action: "Open " + view.cut.revision, view: view });
+            }
+          } catch { /* the next refresh tries again */ }
+        });
       return () => { live = false; };
     }, [scope, props.refreshKey]);
-    useEffect(() => { setClip(null); setTime(0); pendingSeek.current = null; }, [scope]);
 
-    if (!data || data.scope !== scope || !data.cut || !data.duration_s) return null;
-    const total = data.duration_s;
+    if (!data || data.scope !== scope || !data.cut) return null;
+    const total = data.duration_s || length;
     const pct = (t) => Math.min(100, Math.max(0, (t / total) * 100)) + "%";
     const parts = data.parts || [];
-    const current = parts.find((part) => time >= part.start_s && time < part.end_s) || null;
+    const endOf = (part) => (part.end_s === null || part.end_s === undefined ? total : part.end_s);
+    const current = parts.find((part) => time >= part.start_s && time < endOf(part)) || null;
     const seek = (t) => {
       setTime(t);
       setClip(null);
@@ -398,6 +484,8 @@
     };
     const onTime = (ev) => { if (!clip) setTime(ev.currentTarget.currentTime); };
     const onReady = (ev) => {
+      const measured = ev.currentTarget.duration;
+      setLength(Number.isFinite(measured) && measured > 0 ? measured : 0);
       if (pendingSeek.current !== null) {
         ev.currentTarget.currentTime = pendingSeek.current;
         pendingSeek.current = null;
@@ -415,12 +503,16 @@
         e("strong", null, clip ? clip.label + " · " + clip.clip.title : data.cut.asset_title + " · " + data.cut.revision),
         clip
           ? e("button", { type: "button", className: "hsr-link", onClick: () => seek(clip.start_s) }, "Back to the cut")
-          : e("span", { className: "hsr-num" }, fmtSeconds(Math.floor(time)) + " / " + fmtSeconds(Math.floor(total)))
+          : e("span", { className: "hsr-num" }, fmtSeconds(Math.floor(time)) + (total ? " / " + fmtSeconds(Math.floor(total)) : ""))
       ),
+      offer
+        ? e("div", { className: "hsr-meta-row", role: "status" }, e("span", null, offer.label), e("button", { type: "button", className: "hsr-link", onClick: accept }, offer.action))
+        : null,
       // The cut stays loaded behind a clip: it can be hundreds of megabytes.
       e("div", { hidden: Boolean(clip) }, e(MediaStage, { rev: cutRev, mediaRef: mediaRef, onTime: onTime, onReady: onReady })),
-      clipRev ? e(MediaStage, { rev: clipRev }) : null,
-      e(
+      clipRev ? e(MediaStage, { rev: clipRev, onReady: startPlaying }) : null,
+      // Without a length there is no axis to draw on; the player supplies one once it loads.
+      total ? e(
         "div",
         { className: "hsr-cut-lanes" },
         e(
@@ -435,12 +527,12 @@
                 className: "hsr-cut-part",
                 "data-kind": part.kind,
                 "aria-current": current === part ? "true" : undefined,
-                style: { left: pct(part.start_s), width: pct(part.duration_s) },
+                style: { left: pct(part.start_s), width: pct(endOf(part) - part.start_s) },
                 title: part.label + " · " + part.title + " · " + fmtSeconds(part.start_s),
                 "aria-label": "Go to " + part.label + " " + part.title + " at " + fmtSeconds(part.start_s),
                 onClick: () => seek(part.start_s),
               },
-              part.duration_s / total > 0.03 ? part.label : null
+              (endOf(part) - part.start_s) / total > 0.03 ? part.label : null
             )
           )
         ),
@@ -463,7 +555,7 @@
             )
         ),
         e("b", { className: "hsr-cut-head", style: { left: pct(clip ? clip.start_s : time) } })
-      ),
+      ) : null,
       current && !clip
         ? e(
             "div",
@@ -868,16 +960,13 @@
     const [selectedVideoId, setSelectedVideoId] = useState(null);
     const [reviews, setReviews] = useState([]);
     const [reviewer, setReviewer] = useState("owner");
-    const [note, setNote] = useState("");
-    const [stampedTime, setStampedTime] = useState(null);
     const [saving, setSaving] = useState(false);
     const [formErr, setFormErr] = useState("");
     const [refreshKey, setRefreshKey] = useState(0);
     const mediaRef = useRef(null);
     const reviewerTouched = useRef(false);
     const reviewsFor = useRef(null);
-    const assetOnScreen = useRef(null);
-    assetOnScreen.current = selectedAssetId;
+    const pendingJump = useRef(null); // { key, time }: a history stamp on a file still loading
     // The file the review form is about: { id, version }.
     const [subject, setSubject] = useState(null);
 
@@ -1009,25 +1098,50 @@
       if (activeAsset) loadReviews(activeAsset);
     }, [activeAsset, loadReviews]);
 
-    // A note typed against one asset or episode must never be filed against another.
-    useEffect(() => {
-      setNote("");
-      setStampedTime(null);
-      setFormErr("");
-    }, [selectedAssetId, selectedEpisode]);
+    const revKey = activeRev ? activeRev.id + ":" + activeRev.version : "";
+    const draft = useDraft(
+      activeRev ? activeRev.id + ":" + (subject && subject.id === activeRev.id ? subject.version : activeRev.version)
+        : activeEpisode ? "episode:" + activeEpisode.project_id + "/" + activeEpisode.episode_id : ""
+    );
+    const note = draft.note;
+    const setNote = draft.setNote;
+    const stampedTime = draft.stamp;
+    useEffect(() => setFormErr(""), [draft.key]);
 
     useEffect(() => {
       if (!activeRev || (subject && subject.id === activeRev.id)) return;
-      if (subject) setStampedTime(null); // a moment in the other file
       setSubject({ id: activeRev.id, version: activeRev.version });
     }, [activeRev, subject]);
     // The same revision was overwritten on disk since it was opened.
     const replaced = Boolean(activeRev && subject && subject.id === activeRev.id && subject.version !== activeRev.version);
 
+    // A stamp is a moment in the file it was made on, not in whichever revision is open.
+    const reviewedRev = (row) => ((activeAsset && activeAsset.revisions) || []).find((rev) => rev.id === row.video_id && rev.version === row.version) || null;
+    const playFrom = (el, seconds) => {
+      el.currentTime = seconds;
+      startPlaying({ currentTarget: el });
+    };
+    const openReview = (row) => {
+      const rev = reviewedRev(row);
+      if (!rev) return;
+      if (rev.id === activeRev.id && mediaRef.current && mediaRef.current.readyState >= 1) {
+        playFrom(mediaRef.current, Number(row.time_s));
+        return;
+      }
+      pendingJump.current = { key: rev.id + ":" + rev.version, time: Number(row.time_s) };
+      setSelectedVideoId(rev.id);
+    };
+    const onReviewMediaReady = (ev) => {
+      const jump = pendingJump.current;
+      pendingJump.current = null;
+      if (jump && jump.key === revKey) playFrom(ev.currentTarget, jump.time);
+    };
+
     async function submitAssetReview(decision) {
       if (!activeRev || replaced) return;
       const reviewed = activeAsset;
-      const stillHere = () => assetOnScreen.current === reviewed.asset_id;
+      const sent = { key: draft.key, note: note.trim(), stamp: stampedTime };
+      const stillHere = () => draft.isOpen(sent.key);
       if (decision === "feedback" && !note.trim()) {
         setFormErr("Feedback requires a note.");
         return;
@@ -1041,19 +1155,16 @@
             video_id: activeRev.id,
             version: activeRev.version,
             decision: decision,
-            note: note.trim(),
-            time_s: stampedTime,
+            note: sent.note,
+            time_s: sent.stamp,
             reviewer: reviewer.trim() || "owner",
             source: "hermes-dashboard",
           },
         });
-        // Moved on while it was saving: the form now belongs to another asset.
-        if (stillHere()) {
-          setNote("");
-          setStampedTime(null);
-        }
+        draft.saved(sent.key, sent);
         await loadSnapshot();
-        if (stillHere()) await loadReviews(reviewed);
+        // Moved on while it was saving: the history on screen belongs to another asset.
+        if (reviewsFor.current === reviewed.asset_id) await loadReviews(reviewed);
       } catch (err) {
         const message = String((err && err.message) || err);
         if (stillHere()) setFormErr(message);
@@ -1069,24 +1180,28 @@
         setFormErr("Requesting episode changes requires a note.");
         return;
       }
+      const decided = activeEpisode;
+      const sent = { key: draft.key, note: note.trim(), stamp: null };
       setSaving(true);
       setFormErr("");
       try {
         await apiFetch("/episode-reviews", {
           method: "POST",
           body: {
-            project_id: activeEpisode.project_id,
-            episode_id: activeEpisode.episode_id,
+            project_id: decided.project_id,
+            episode_id: decided.episode_id,
             decision: decision,
-            note: note.trim(),
+            note: sent.note,
             reviewer: reviewer.trim() || "owner",
             source: "hermes-dashboard",
           },
         });
-        setNote("");
+        draft.saved(sent.key, sent);
         await loadSnapshot();
       } catch (err) {
-        setFormErr(String((err && err.message) || err));
+        const message = String((err && err.message) || err);
+        if (draft.isOpen(sent.key)) setFormErr(message);
+        else setError("The decision on " + decided.title + " was not saved: " + message);
       } finally {
         setSaving(false);
       }
@@ -1095,8 +1210,10 @@
     async function triggerSync() {
       setSaving(true);
       try {
-        await apiFetch("/sync-kanban", { method: "POST", body: {} });
+        const result = await apiFetch("/sync-kanban", { method: "POST", body: {} });
         await loadSnapshot();
+        const failed = (result && result.failed) || [];
+        if (failed.length) setError("Could not sync " + failed.map((item) => item.board || "Kanban").join(", ") + ": " + failed[0].error);
       } catch (err) {
         setError(String((err && err.message) || err));
       } finally {
@@ -1173,7 +1290,7 @@
           e(
             "div",
             { style: { display: "flex", flexDirection: "column", gap: 12 } },
-            e(MediaStage, { rev: activeRev, mediaRef: mediaRef }),
+            e(MediaStage, { rev: activeRev, mediaRef: mediaRef, onReady: onReviewMediaReady }),
             e(
               "div",
               { className: "hsr-panel", style: { display: "flex", flexDirection: "column", gap: 8 } },
@@ -1211,7 +1328,7 @@
                       stampedTime !== null ? "At " + fmtSeconds(stampedTime) : "Stamp time",
                       () => {
                         if (mediaRef.current && Number.isFinite(mediaRef.current.currentTime)) {
-                          setStampedTime(Math.round(mediaRef.current.currentTime * 100) / 100);
+                          draft.setStamp(stampOf(mediaRef.current.currentTime));
                         }
                       },
                       "outline"
@@ -1234,7 +1351,7 @@
                     "div",
                     { className: "hsr-form-error", role: "alert" },
                     activeRev.revision + " was replaced on disk after you opened it. Watch the new file before you review it. ",
-                    e("button", { type: "button", className: "hsr-link", onClick: () => { setStampedTime(null); setSubject({ id: activeRev.id, version: activeRev.version }); } }, "Review the new file")
+                    e("button", { type: "button", className: "hsr-link", onClick: () => { draft.carryTo(revKey); setSubject({ id: activeRev.id, version: activeRev.version }); } }, "Review the new file")
                   )
                 : null,
               e(
@@ -1264,15 +1381,14 @@
                           row.time_s !== null && row.time_s !== undefined
                             ? Btn(
                                 "@ " + fmtSeconds(row.time_s),
-                                () => {
-                                  if (mediaRef.current) {
-                                    mediaRef.current.currentTime = Number(row.time_s);
-                                    mediaRef.current.play && mediaRef.current.play().catch(() => {});
-                                  }
-                                },
-                                "ghost"
+                                () => openReview(row),
+                                "ghost",
+                                !reviewedRev(row)
                               )
-                            : null
+                            : null,
+                          reviewedRev(row)
+                            ? reviewedRev(row).id === activeRev.id ? null : e("span", null, "on " + reviewedRev(row).revision)
+                            : e("span", null, "on a file since replaced")
                         ),
                         e("span", null, row.reviewer + " · " + (row.created_utc || "").slice(0, 16).replace("T", " "))
                       ),

@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Mapping
 
 DECISIONS = ("approved", "feedback")
 MAX_NOTE = 4000
@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS episode_reviews (
     created_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS episode_reviews_latest ON episode_reviews (project_id, episode_id, id DESC);
+CREATE TABLE IF NOT EXISTS reviewed_files (
+    video_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY (video_id, version)
+);
 """
 
 
@@ -92,6 +98,30 @@ def latest_asset_decisions(db_path: Path) -> dict[tuple[str, str], str]:
             """
         ).fetchall()
     return {(r["video_id"], r["version"]): r["decision"] for r in rows}
+
+
+def reviewed_files(db_path: Path) -> dict[tuple[str, str], str]:
+    """What each reviewed file held when it was reviewed: ``(video_id, version) -> fingerprint``."""
+    if not db_path.is_file():
+        return {}
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, "reviewed_files"):
+            return {}
+        rows = conn.execute("SELECT video_id, version, fingerprint FROM reviewed_files").fetchall()
+    return {(r["video_id"], r["version"]): r["fingerprint"] for r in rows}
+
+
+def record_files(db_path: Path, files: Mapping[tuple[str, str], str]) -> None:
+    """Remember reviewed files. The first record of a version stands."""
+    if not files:
+        return
+    init_db(db_path)
+    with closing(_connect(db_path)) as conn:
+        conn.executemany(
+            "INSERT OR IGNORE INTO reviewed_files (video_id, version, fingerprint) VALUES (?, ?, ?)",
+            [(video_id, version, fingerprint) for (video_id, version), fingerprint in files.items()],
+        )
+        conn.commit()
 
 
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:
@@ -222,7 +252,7 @@ def validate_review_payload(
         val = float(time_s)
         if not math.isfinite(val) or val < 0:
             raise ValueError("time_s must be a finite non-negative number")
-        parsed_time = round(val, 2)
+        parsed_time = round(val, 3)
 
     rev_str = str(reviewer or "owner").strip() or "owner"
     if len(rev_str) > MAX_REVIEWER:

@@ -26,17 +26,16 @@ from .config import ScreeningConfig
 # A packaging duration this close to the file's is the same cut.
 DURATION_TOLERANCE_S = 0.5
 DURATION_TOLERANCE_RATIO = 0.005
-# Reviews keep hundredths of a second and parts start on thousandths, so a note
-# made exactly at a part's start is stored up to half a hundredth before it.
-STAMP_ROUNDING_S = 0.006
+# A note made exactly at a part's start can be stored up to half a rounding step
+# before it. Stamps are kept in thousandths; older ones are in hundredths.
+STAMP_ROUNDING_S = 0.0006
+OLD_STAMP_ROUNDING_S = 0.006
+# A stamp on the last frame can read a little past the measured length.
+STAMP_END_TOLERANCE_S = 0.5
 MAX_RELATED = 12
 MAX_CARDS = 6
 MAX_GENERAL_NOTES = 50
 REVIEW_LIMIT = 500
-
-
-def _norm(text: Any) -> str:
-    return re.sub(r"[^a-z0-9]+", "", str(text or "").lower())
 
 
 def _revision_view(rev: Mapping[str, Any]) -> dict[str, Any]:
@@ -86,11 +85,11 @@ def _spaced(text: Any) -> str:
 
 def _bind(parts: list[dict[str, Any]], assets: list[dict[str, Any]], cut_asset_id: str | None, episode_id: str) -> None:
     """Attach each part's own clip, related takes and stills."""
-    episode = _norm(episode_id)
+    episode = timing.norm(episode_id)
     others = [a for a in assets if a["asset_id"] != cut_asset_id]
     names = {
         a["asset_id"]: (
-            _norm(catalog.base_stem(a.get("latest_filename") or "")),
+            timing.norm(catalog.base_stem(a.get("latest_filename") or "")),
             _spaced(catalog.base_stem(a.get("latest_filename") or "")) + "\n" + _spaced(a.get("title")),
         )
         for a in others
@@ -104,8 +103,8 @@ def _bind(parts: list[dict[str, Any]], assets: list[dict[str, Any]], cut_asset_i
         part["clip"] = None
         part["related"] = []
         part["stills"] = []
-        key = _norm(part["id"])
-        nameable = part["kind"] not in ("cut", "chapter") and len(key) >= 3
+        key = timing.norm(part["id"])
+        nameable = timing.is_nameable(part)
         named = _names_part(part["id"])
         for asset in others:
             stem, text = names[asset["asset_id"]]
@@ -182,6 +181,13 @@ def build_episode_timeline(
         raise LookupError("Episode not found")
     assets: list[dict[str, Any]] = episode.get("assets") or []
 
+    # --- declared timing ----------------------------------------------------
+    projects = {p["project_id"]: p for p in kanban_sync.load_projects(cfg.library_root)}
+    project = projects.get(project_id) or {"project_id": project_id}
+    declared = timing.load_timing(cfg.library_root, project, episode_id)
+    declared_duration = declared["duration_s"]
+    clip_names = timing.clip_names(declared, episode_id)
+
     # --- the cut -----------------------------------------------------------
     cut_asset = None
     cut_rev = None
@@ -194,12 +200,12 @@ def build_episode_timeline(
         if cut_asset is None:
             raise LookupError("Cut not found in this episode")
     else:
-        cut_asset = catalog.pick_cut(assets)
+        cut_asset = catalog.pick_cut(assets, clip_names)
         cut_rev = cut_asset["revisions"][0] if cut_asset else None
 
     # What opens when no video is asked for, so a view that stays on one
     # revision can tell that a newer one is out.
-    main_asset = catalog.pick_cut(assets)
+    main_asset = catalog.pick_cut(assets, clip_names)
     main = None
     if main_asset:
         main = {
@@ -212,11 +218,7 @@ def build_episode_timeline(
     cut_duration = cut_rev.get("duration_s") if cut_rev else None
     cut_fps = cut_rev.get("fps") if cut_rev else None
 
-    # --- declared timing, laid out on the cut -------------------------------
-    projects = {p["project_id"]: p for p in kanban_sync.load_projects(cfg.library_root)}
-    project = projects.get(project_id) or {"project_id": project_id}
-    declared = timing.load_timing(cfg.library_root, project, episode_id)
-    declared_duration = declared["duration_s"]
+    # --- the parts, laid out on the cut ---------------------------------------
     fps = cut_fps
     if fps is None and declared["frames"] and declared_duration:
         fps = round(declared["frames"] / declared_duration, 3)
@@ -242,6 +244,7 @@ def build_episode_timeline(
     general: list[dict[str, Any]] = []
     if cut_asset:
         labels = {r["id"]: r["revision"] for r in cut_asset["revisions"]}
+        versions = {r["id"]: r["version"] for r in cut_asset["revisions"]}
         rows = reviews.list_reviews(cfg.reviews_db, video_ids=list(labels), limit=REVIEW_LIMIT)
         for row in rows:
             on_cut = row["video_id"] == cut_rev["id"] and row["version"] == cut_rev["version"]
@@ -254,6 +257,8 @@ def build_episode_timeline(
                 "video_id": row["video_id"],
                 "revision": labels.get(row["video_id"], ""),
                 "on_cut": on_cut,
+                # Whether the exact file this was written about can still be opened.
+                "playable": versions.get(row["video_id"]) == row["version"],
             }
             time_s = timing.number(row.get("time_s"))
             if time_s is None:
@@ -261,16 +266,18 @@ def build_episode_timeline(
                     general.append(item)
                 continue
             item["time_s"] = time_s
-            # The part on screen at that moment; a stamp on the last frame
-            # still belongs to the last part.
+            # The part on screen at that moment. Only this revision's notes have
+            # one: the same second of another revision is other footage.
             item["part_id"] = None
-            for part in parts:
-                if part["start_s"] <= time_s + STAMP_ROUNDING_S:
-                    item["part_id"] = part["id"]
+            slack = OLD_STAMP_ROUNDING_S if round(time_s, 2) == time_s else STAMP_ROUNDING_S
+            if on_cut and (not duration or time_s <= duration + STAMP_END_TOLERANCE_S):
+                for part in parts:
+                    if part["start_s"] <= time_s + slack:
+                        item["part_id"] = part["id"]
             notes.append(item)
         notes.sort(key=lambda n: (n["time_s"], n["id"]))
     for part in parts:
-        part["note_count"] = sum(1 for n in notes if n["on_cut"] and n["part_id"] == part["id"])
+        part["note_count"] = sum(1 for n in notes if n["part_id"] == part["id"])
 
     cut = None
     if cut_asset and cut_rev:

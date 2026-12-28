@@ -312,9 +312,36 @@ test('a revision published mid-note is offered, not swapped in', async () => {
   await view.click(view.buttonNamed(/^Open v3$/))
   assert.match(view.video().getAttribute('src'), /cut3/)
   assert.doesNotMatch(view.container.textContent, /00:47/, 'the stamp belongs to the other file')
+  assert.equal(view.$('textarea').value, '', 'and so do the words')
   await view.press('n') // before v3 has loaded
+  await view.write('about v3')
   await view.click(view.buttonNamed(/Add note/))
-  assert.deepEqual([posted.at(-1).video_id, posted.at(-1).time_s], ['cut3', 0])
+  assert.deepEqual([posted.at(-1).video_id, posted.at(-1).time_s, posted.at(-1).note], ['cut3', 0, 'about v3'])
+  await act(async () => $timelineSeek.set({ project: 'p', episode: 'e', video: 'cut1' }))
+  await settle()
+  assert.equal(view.$('textarea').value, 'hold this longer')
+})
+
+test('a save that returns late clears the note it sent and nothing else', async () => {
+  let done
+  sdk.mutation = () => ({ isPending: false, mutate: (vars) => (done = () => sdk.mutationOptions.onSuccess(null, vars)) })
+  const view = await mount((key) => (key.includes('cut3') ? cutRevision('cut3', 'v3') : cutRevision('cut1', 'v2')))
+  await view.load()
+  await view.press('n')
+  await view.write('first')
+  await view.click(view.buttonNamed(/Add note/))
+  await view.write('first, and more')
+  await act(async () => done())
+  assert.equal(view.$('textarea').value, 'first, and more')
+  await view.click(view.buttonNamed(/Add note/))
+  await view.click(view.buttonNamed(/^Open v3$/))
+  await view.press('n')
+  await view.write('about v3')
+  await act(async () => done())
+  assert.equal(view.$('textarea').value, 'about v3')
+  await act(async () => $timelineSeek.set({ project: 'p', episode: 'e', video: 'cut1' }))
+  await settle()
+  assert.equal(view.$('textarea').value, '')
 })
 
 test('a file overwritten on disk cannot be reviewed until it is looked at again', async () => {
@@ -495,4 +522,88 @@ test('a chat card waits for the library, then opens its revision at its moment',
   assert.equal(button().textContent, 'Timeline')
   await act(async () => button().click())
   assert.deepEqual($timelineSeek.get(), { project: 'p', episode: 'e', time: 42, video: 'cut1' })
+})
+
+// --- what is on screen is what is played and reviewed ---
+
+test('Play part stops at the end of the part, and playing on from there is not stopped again', async () => {
+  const view = await mount()
+  await view.load()
+  await view.click(view.$('.sr-tl-block[data-part="scene_02"]'))
+  await view.click(view.buttonNamed(/^Play part$/))
+  assert.deepEqual([view.now(), stateOf(view.video()).paused], [30, false])
+  await at(view, 45)
+  assert.equal(stateOf(view.video()).paused, false)
+  await at(view, 59.98)
+  assert.equal(stateOf(view.video()).paused, true)
+  stateOf(view.video()).paused = false
+  await at(view, 60.5)
+  assert.equal(stateOf(view.video()).paused, false)
+})
+
+test('moving somewhere else while a part plays on its own cancels the stop', async () => {
+  const view = await mount()
+  await view.load()
+  await view.click(view.$('.sr-tl-block[data-part="scene_02"]'))
+  await view.click(view.buttonNamed(/^Play part$/))
+  await at(view, 40)
+  await at(view, 80) // dragged there on the player's own bar
+  assert.equal(stateOf(view.video()).paused, false)
+  await at(view, 59.98)
+  assert.equal(stateOf(view.video()).paused, false)
+})
+
+test('a note cannot be filed against the cut while a clip is on screen', async () => {
+  const posted = posts()
+  const view = await mount()
+  await view.load()
+  await view.press('n')
+  await view.write('half a thought')
+  await view.click(view.$('.sr-tl-clip[data-state=loaded]'))
+  await view.load(45)
+  await at(view, 44) // the clip is longer than its slot, which ends at 60
+  await view.click(view.buttonNamed(/^Notes/))
+  assert.ok(!view.$('textarea'))
+  assert.ok(!view.buttonNamed(/Approve cut/))
+  assert.match(view.container.textContent, /Your draft is kept/)
+
+  await view.press('n')
+  assert.match(view.video().getAttribute('src'), /cut1/)
+  await view.load()
+  assert.ok(view.now() > 59.9 && view.now() < 60, `${view.now()} is still in the clip's part`)
+  assert.equal(view.$('textarea').value, 'half a thought')
+  await view.click(view.buttonNamed(/Add note/))
+  assert.deepEqual(posted.map((body) => [body.video_id, body.time_s]), [['cut1', 59.96]])
+})
+
+test('a note about the cut leaves the clip that is on screen', async () => {
+  const view = await mount()
+  await view.load()
+  await view.click(view.$('.sr-tl-clip[data-state=loaded]'))
+  await view.load(30)
+  await view.click(view.$$('.sr-tl-note')[1]) // 45 s, inside the clip's slot
+  assert.match(view.video().getAttribute('src'), /cut1/)
+  await view.load()
+  assert.equal(view.now(), 45)
+})
+
+test('a note from another revision opens that revision, unless its file was replaced', async () => {
+  const notes = [noteRow(7, 12, { on_cut: false, playable: true, video_id: 'cut1', part_id: null }), noteRow(8, 20, { on_cut: false, playable: false, video_id: 'cut0', revision: 'v1', part_id: null })]
+  const view = await mount((key) => ({ ...(key.includes('cut1') ? cutRevision('cut1', 'v2') : cutRevision('cut3', 'v3')), notes }))
+  await view.load()
+  assert.match(view.video().getAttribute('src'), /cut3/)
+  assert.deepEqual(view.$$('.sr-tl-note').map((item) => item.disabled), [false, true])
+  await view.click(view.$$('.sr-tl-note')[0])
+  await view.load()
+  assert.match(view.video().getAttribute('src'), /cut1/)
+  assert.equal(view.now(), 12)
+})
+
+test('a chapter that was given a clip shows it', async () => {
+  const clip = timeline().parts[1].clip
+  const view = await mount(timeline({ parts: [part('one', 0, 0, 50, { kind: 'chapter' }), part('two', 1, 50, 100, { kind: 'chapter', clip })] }))
+  await view.load()
+  assert.equal(view.$$('.sr-tl-clip').length, 1)
+  await view.click(view.$('.sr-tl-block[data-part="two"]'))
+  assert.ok(view.buttonNamed(/^Play clip$/))
 })

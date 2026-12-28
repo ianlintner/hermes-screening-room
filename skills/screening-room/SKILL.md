@@ -44,7 +44,7 @@ Publish rendered video, audio, or image cuts into the Screening Room DAM, inspec
 3. If any asset has `latest_review == "feedback"`, call `screening_list_reviews(scope="assets", video_id=...)` to inspect exact timestamped feedback before starting the next revision.
 
 ### Sync Linked Kanban Boards
-- Episode folders auto-provision on linked Kanban boards when new episode cards are created. Call `screening_sync_kanban` if you want to force an immediate read-only scan.
+- Episode folders auto-provision on linked Kanban boards when new episode cards are created. Call `screening_sync_kanban` if you want to force an immediate read-only scan. Boards it could not read are listed under `failed`; report those instead of treating the sync as complete.
 
 ### Versioned Assembly Operations (writer-isolated only)
 - The `assembly_get`, `assembly_diff`, `assembly_commit` and `assembly_attach_build` tools are registered only in a trusted isolated orchestration process with `HERMES_SCREENING_ASSEMBLY_WRITER=1` set in its own environment. Never try to unlock them with tool arguments or a caller identity; they are absent in normal profiles.

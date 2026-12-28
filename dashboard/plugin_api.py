@@ -174,7 +174,10 @@ def _view_call(view, fn, *args, **kwargs):
         raise HTTPException(status_code=404, detail="Assembly not found") from exc
 
 
-def _maybe_sync(cfg: Any, *, force: bool = False, board: str | None = None) -> list[dict[str, Any]]:
+def _maybe_sync(
+    cfg: Any, *, force: bool = False, board: str | None = None, failed: list[dict[str, str]] | None = None
+) -> list[dict[str, Any]]:
+    """Sync linked boards. A page load never fails on a board; a caller that passes ``failed`` learns which did."""
     if not force and not cfg.auto_sync_kanban:
         return []
     _, _, kanban_mod, _ = _load_core()
@@ -185,8 +188,11 @@ def _maybe_sync(cfg: Any, *, force: bool = False, board: str | None = None) -> l
             state_path=cfg.kanban_sync_state,
             board_filter=board,
             force=force,
+            failed=failed,
         )
-    except Exception:
+    except Exception as exc:
+        if failed is not None:
+            failed.append({"board": board or "", "error": str(exc)[:200]})
         return []
 
 
@@ -395,6 +401,11 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         )
 
     try:
+        reviews_mod.validate_review_payload(
+            decision=body.get("decision"), note=body.get("note", ""), time_s=body.get("time_s"),
+            reviewer=body.get("reviewer") or cfg.default_reviewer,
+        )
+        await asyncio.to_thread(catalog_mod.remember_reviewed_files, cfg, cat, video_id)
         row = await asyncio.to_thread(
             reviews_mod.add_review,
             cfg.reviews_db,
@@ -481,10 +492,11 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
 async def sync_kanban(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
     cfg = _cfg()
     board = str((body or {}).get("board") or "").strip() or None
-    actions = await asyncio.to_thread(_maybe_sync, cfg, force=True, board=board)
+    failed: list[dict[str, str]] = []
+    actions = await asyncio.to_thread(_maybe_sync, cfg, force=True, board=board, failed=failed)
     if actions:
         await _hub.broadcast("updated", {"reason": "kanban_sync", "count": len(actions)})
-    return {"synced": len(actions), "actions": actions}
+    return {"synced": len(actions), "actions": actions, "failed": failed}
 
 
 @router.get("/media-data/{video_id}")
@@ -715,8 +727,25 @@ async def stream_assembly_media(
     )
 
 
+def _socket_authorized(websocket: WebSocket) -> bool:
+    """The host's own check of a socket's credential, the one its core sockets use.
+
+    The host's plugin gate does not make it on a loopback dashboard, where the
+    HTTP routes do ask for the session token. Outside a Hermes host there is
+    nothing to check against.
+    """
+    try:
+        from hermes_cli.web_server_chat import _ws_auth_ok  # type: ignore
+    except ImportError:
+        return True
+    return bool(_ws_auth_ok(websocket))
+
+
 @router.websocket("/events")
 async def ws_events(websocket: WebSocket) -> None:
+    if not _socket_authorized(websocket):
+        await websocket.close(code=1008)
+        return
     await _hub.connect(websocket)
     try:
         while True:

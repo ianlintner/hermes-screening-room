@@ -200,9 +200,59 @@ function mediaStreamSrc(rev, connectionId, profile, useHttpFallback) {
     const params = new URLSearchParams()
     params.set('connectionId', conn)
     if (profile) params.set('profile', profile)
+    params.set('v', rev.version || '')
     return `hermes-media://remote/${encodeURIComponent(filePath)}?${params.toString()}`
   }
-  return `hermes-media://stream/${encodeURIComponent(filePath)}`
+  // The host reads only the path; the version keeps an overwritten file from
+  // being answered out of the media cache.
+  return `hermes-media://stream/${encodeURIComponent(filePath)}?v=${encodeURIComponent(rev.version || '')}`
+}
+
+const stampOf = (seconds) => Math.round(seconds * 1000) / 1000
+
+const NO_DRAFT = { note: '', stamp: null }
+
+// Unsaved text and its time stamp, kept with the file (or episode) they are
+// about: a draft waits there while another one is open, and a save clears only
+// the draft it sent, not what was typed since.
+function useDraft(key) {
+  const [drafts, setDrafts] = useState({})
+  const keyRef = useRef(key)
+  keyRef.current = key
+  const actions = useMemo(() => {
+    const edit = (change) => {
+      const at = keyRef.current
+      setDrafts((all) => ({ ...all, [at]: { ...(all[at] || NO_DRAFT), ...change } }))
+    }
+    return {
+      isOpen: (at) => keyRef.current === at,
+      setNote: (note) => edit({ note }),
+      setStamp: (stamp) => edit({ stamp }),
+      saved: (at, sent) =>
+        setDrafts((all) => {
+          const now = all[at]
+          if (!now || now.note.trim() !== sent.note || now.stamp !== sent.stamp) return all
+          const { [at]: _done, ...rest } = all
+          return rest
+        }),
+      // The words may still apply to the file that took this one's place; the moment does not.
+      carryTo: (next) =>
+        setDrafts((all) => {
+          const { [keyRef.current]: draft, ...rest } = all
+          return draft?.note ? { ...rest, [next]: { note: draft.note, stamp: null } } : rest
+        }),
+    }
+  }, [])
+  return { key, ...(drafts[key] || NO_DRAFT), ...actions }
+}
+
+// What a manual Kanban sync did, including the boards it could not read.
+function syncNotice(result) {
+  const failed = Array.isArray(result?.failed) ? result.failed : []
+  const synced = result?.synced ? `Synced ${result.synced} episode folder(s) from Kanban.` : ''
+  if (!failed.length) return { kind: 'info', message: synced || 'Kanban boards are up to date.' }
+  const boards = failed.map((item) => item.board || 'Kanban').join(', ')
+  return { kind: 'error', message: `Could not sync ${boards}: ${failed[0].error}.${synced ? ` ${synced}` : ''}` }
 }
 
 function decisionVariant(decision) {
@@ -1859,6 +1909,8 @@ const PART_KIND_NAMES = {
 }
 // A part of one of these kinds can have its own clip.
 const CLIP_KINDS = new Set(['intro', 'scene', 'card', 'bumper', 'outro'])
+// Any part can be given a clip; these are expected to get one.
+const hasClipSlot = (part) => Boolean(part.clip) || CLIP_KINDS.has(part.kind)
 const TIMING_SOURCE_LABELS = {
   'episode:parts': 'episode.json',
   'episode:chapters': 'episode.json chapters',
@@ -1959,6 +2011,8 @@ function fmtRulerLabel(seconds, major) {
   return major < 1 ? `${base}.${Math.round((seconds - whole) * 10)}` : base
 }
 
+// This close to a part's end, the next part is a frame or two away.
+const PART_END_SLACK = 0.04
 const partEnd = (part, duration) => (Number.isFinite(part.end_s) ? part.end_s : Math.max(part.start_s, duration || 0))
 
 // Frames of one video, captured through a second, silent <video> for the
@@ -2510,7 +2564,7 @@ function TimelineDock({
   // A block is inset 4px from each edge of its lane.
   const tileH = Math.max(24, laneHeight - 9)
   const tileW = Math.max(20, Math.round(tileH * aspect))
-  const hasClipLane = parts.some((part) => CLIP_KINDS.has(part.kind))
+  const hasClipLane = parts.some(hasClipSlot)
   const stepLabel = fps ? 'frame' : '≈1/30 s'
 
   const partBlocks = useMemo(
@@ -2701,7 +2755,7 @@ function TimelineDock({
                   ? jsx('div', {
                       className: 'sr-tl-lane sr-tl-h-clips',
                       children: partBlocks.map(({ part, left, width: blockWidth }) => {
-                        if (!CLIP_KINDS.has(part.kind)) return null
+                        if (!hasClipSlot(part)) return null
                         const style = { left: `${left}px`, width: `${blockWidth}px` }
                         if (!part.clip) {
                           return blockWidth > 10
@@ -2761,6 +2815,7 @@ function TimelineDock({
                           title: `${fmtSeconds(note.time_s)} · ${note.reviewer}${note.on_cut ? '' : ` · on ${note.revision}`}\n${note.note || decisionLabel(note.decision)}`,
                           'aria-label': `Note at ${fmtSeconds(note.time_s)}: ${note.note || note.decision}`,
                           style: { left: `${TL_PAD + Math.min(note.time_s, duration) * pps}px` },
+                          disabled: !canOpenNote(note),
                           onClick: () => onSelectNote(note),
                         },
                         note.id
@@ -2847,14 +2902,18 @@ function AssetRow({ asset, icon, hint, onOpen }) {
   })
 }
 
-function PartInspector({ view, part, pinned, duration, clipRev, onUnpin, onPlayPart, onOpenClip, onBackToCut, onOpenAsset, onSeek, onSelectNote, loopPart, onToggleLoop }) {
+const canOpenNote = (note) => note.on_cut || note.playable !== false
+const noteWhere = (note) =>
+  note.on_cut ? 'Jump to this moment' : canOpenNote(note) ? `Open ${note.revision} at this moment` : `${note.revision || 'That revision'} was replaced on disk after this note`
+
+function PartInspector({ view, part, pinned, duration, clipRev, onUnpin, onPlayPart, onOpenClip, onBackToCut, onOpenAsset, onSelectNote, loopPart, onToggleLoop }) {
   if (!part) {
     return jsx('p', { className: 'sr-muted', children: 'Play the cut or pick a part on the timeline to inspect it.' })
   }
   const fps = view.fps
   const end = partEnd(part, duration)
   const notes = (view.notes || TL_EMPTY).filter((note) => note.part_id === part.id)
-  const canClip = CLIP_KINDS.has(part.kind)
+  const canClip = hasClipSlot(part)
   const brief = [
     `Screening Room · ${view.code} · ${part.label} "${part.title}" (${fmtSeconds(part.start_s)}–${fmtSeconds(end)})`,
     view.cut
@@ -3032,10 +3091,7 @@ function PartInspector({ view, part, pinned, duration, clipRev, onUnpin, onPlayP
                     {
                       type: 'button',
                       className: 'sr-row',
-                      onClick: () => {
-                        onSeek(note.time_s)
-                        onSelectNote(note)
-                      },
+                      onClick: () => onSelectNote(note),
                       children: [
                         jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(note.decision) }),
                         jsx('span', { className: 'sr-row-meta', children: fmtSeconds(note.time_s) }),
@@ -3053,7 +3109,7 @@ function PartInspector({ view, part, pinned, duration, clipRev, onUnpin, onPlayP
   })
 }
 
-function NotesInspector({ view, composer, activeNoteId, onSeek, onSelectNote }) {
+function NotesInspector({ view, composer, activeNoteId, onSelectNote }) {
   const notes = view.notes || TL_EMPTY
   const general = view.general_notes || TL_EMPTY
   const parts = view.parts || TL_EMPTY
@@ -3092,11 +3148,9 @@ function NotesInspector({ view, composer, activeNoteId, onSeek, onSelectNote }) 
                           jsx(Button, {
                             variant: 'chip',
                             size: 'xs',
-                            title: 'Jump to this moment',
-                            onClick: () => {
-                              onSeek(note.time_s)
-                              onSelectNote(note)
-                            },
+                            title: noteWhere(note),
+                            disabled: !canOpenNote(note),
+                            onClick: () => onSelectNote(note),
                             children: fmtSeconds(note.time_s),
                           }),
                           part ? jsx(PartChip, { part }) : null,
@@ -3297,6 +3351,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   const controlsRef = useRef(null)
   const seekRequestRef = useRef(null)
   const revealRef = useRef(false)
+  const stopRef = useRef(null) // { start, end, entered } while one part plays on its own
   const [playing, setPlaying] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [mediaDuration, setMediaDuration] = useState(0)
@@ -3310,16 +3365,17 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   const [filmOn, setFilmOn] = useState(() => Boolean(_ctx?.storage?.get('filmstrip', !isTouch())))
   const [dockHeight, setDockHeight] = useState(() => Number(_ctx?.storage?.get('dockHeight', DOCK_DEFAULT_PX)) || DOCK_DEFAULT_PX)
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
-  const [note, setNote] = useState('')
-  const [stamp, setStamp] = useState(null)
   const [formError, setFormError] = useState('')
-  const [saved, setSaved] = useState(false)
+  const [savedKey, setSavedKey] = useState(null)
   // The file the review on screen is about: { video_id, version }.
   const [subject, setSubject] = useState(null)
 
   const parts = view?.parts || TL_EMPTY
   const cut = view?.cut || null
   const cutKey = cut ? `${cut.video_id}:${cut.version}` : ''
+  const draft = useDraft(cut ? `${cut.video_id}:${subject?.video_id === cut.video_id ? subject.version : cut.version}` : '')
+  const { note, stamp, setNote, setStamp } = draft
+  useEffect(() => setFormError(''), [draft.key])
   const cutRev = useMemo(
     () =>
       cut
@@ -3364,11 +3420,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   }, [cut, cutVideoId, isFetching, stamp, note, pendingSeek])
   useEffect(() => {
     if (!cut || subject?.video_id === cut.video_id) return
-    if (subject) {
-      // Both are moments in the other file.
-      setStamp(null)
-      $clock.set(0)
-    }
+    if (subject) $clock.set(0) // a moment in the other file
     setMediaDuration(0)
     setSubject({ video_id: cut.video_id, version: cut.version })
   }, [cut?.video_id])
@@ -3392,14 +3444,25 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
       if (el && el.readyState >= 1) {
         const local = Number.isFinite(el.currentTime) ? el.currentTime : 0
         let time = local
-        if (state.clipPart) time = Math.min(partEnd(state.clipPart, state.duration), state.clipPart.start_s + local)
+        // A clip can outlast its slot; the playhead waits inside the slot.
+        if (state.clipPart) time = Math.min(Math.max(state.clipPart.start_s, partEnd(state.clipPart, state.duration) - PART_END_SLACK), state.clipPart.start_s + local)
         else {
           const target = state.loopPart && !el.paused ? state.loopTarget : null
           if (target) {
             const end = partEnd(target, state.duration)
-            if (time >= end - 0.04 || time < target.start_s - 0.25) {
+            if (time >= end - PART_END_SLACK || time < target.start_s - 0.25) {
               el.currentTime = target.start_s
               time = target.start_s
+            }
+          }
+          const stop = stopRef.current
+          if (stop && !el.paused) {
+            const past = time - (stop.end - PART_END_SLACK)
+            if (past < 0 && time >= stop.start - 0.25) stop.entered = true
+            else if (stop.entered) {
+              stopRef.current = null
+              // Further off than playback gets between two looks: someone moved the playhead.
+              if (!target && past >= 0 && past < 1) el.pause()
             }
           }
           if (Number.isFinite(el.duration) && el.duration > 0 && el.duration !== state.mediaDuration) {
@@ -3438,14 +3501,15 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
     const state = live.current
     const target = clamp(Number(time) || 0, 0, state.duration || Number(time) || 0)
     if (!opts.scrub) revealRef.current = true
+    stopRef.current = null
     const el = mediaRef.current
     if (state.clipPart) {
       const start = state.clipPart.start_s
-      if (target >= start && target < partEnd(state.clipPart, state.duration) && el && el.readyState >= 1) {
+      if (!opts.onCut && target >= start && target < partEnd(state.clipPart, state.duration) && el && el.readyState >= 1) {
         controlsRef.current?.seekExact(target - start)
         if (opts.play) el.play?.().catch?.(() => {})
       } else {
-        // Outside this clip's slot: the cut is the only thing that has that moment.
+        // Only the cut has that moment.
         if (state.cutKey) seekRequestRef.current = { key: state.cutKey, time: target, play: Boolean(opts.play) }
         setClipSource(null)
       }
@@ -3481,7 +3545,8 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
 
   const playPart = useCallback((part) => {
     setSelectedPartId(part.id)
-    seek(part.start_s, { play: true })
+    seek(part.start_s, { play: true, onCut: true })
+    stopRef.current = { start: part.start_s, end: partEnd(part, live.current.duration), entered: false }
   }, [seek])
 
   const openClip = useCallback((part, revId) => {
@@ -3526,17 +3591,21 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   }
   const startNote = useCallback(() => {
     mediaRef.current?.pause?.()
-    setStamp(Math.round($clock.get() * 100) / 100)
+    if (live.current.clipPart) backToCut()
+    setStamp(stampOf($clock.get()))
     setTab('notes')
-    setSaved(false)
+    setSavedKey(null)
     focusNote()
-  }, [$clock])
+  }, [$clock, backToCut, setStamp])
 
   const selectNote = useCallback((item) => {
+    if (!canOpenNote(item)) return
     setActiveNoteId(item.id)
     setTab('notes')
-    seek(item.time_s)
-  }, [seek])
+    // The same second of another revision is other footage.
+    if (item.on_cut) seek(item.time_s, { onCut: true })
+    else $timelineSeek.set({ project: episode.project_id, episode: episode.episode_id, time: item.time_s, video: item.video_id })
+  }, [seek, episode.project_id, episode.episode_id])
 
   // A chat card or command asked for a moment in this episode.
   useEffect(() => {
@@ -3556,7 +3625,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
     }
     if (pendingSeek.video && cut?.video_id !== pendingSeek.video) return // still loading
     $timelineSeek.set(null)
-    if (Number.isFinite(pendingSeek.time)) seek(pendingSeek.time)
+    if (Number.isFinite(pendingSeek.time)) seek(pendingSeek.time, { onCut: true })
   }, [pendingSeek, view, isError, cutVideoId, episode.project_id, episode.episode_id, seek])
 
   // The episode changed under us: forget what belonged to the old data.
@@ -3604,30 +3673,37 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
 
   const submit = useMutation({
     mutationFn: ({ body }) => api('/reviews', { method: 'POST', body }),
-    onSuccess: () => {
+    // Another cut may be open by the time a save returns.
+    onSuccess: (_data, { body, draftKey, assetId }) => {
       haptic('success')
-      setNote('')
-      setStamp(null)
-      setFormError('')
-      setSaved(true)
+      draft.saved(draftKey, { note: body.note, stamp: body.time_s })
+      if (draft.isOpen(draftKey)) setFormError('')
+      setSavedKey(draftKey)
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')
       queryClient.invalidateQueries({ queryKey: ['plugin', PLUGIN_ID, 'timeline'] })
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
-      if (cut) queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(cut.asset_id) })
+      queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(assetId) })
       onMutated?.()
     },
-    onError: (e) => setFormError(String(e?.message || e || 'Failed to save the note')),
+    onError: (e, { draftKey, revision }) => {
+      const message = String(e?.message || e || 'Failed to save the note')
+      if (draft.isOpen(draftKey)) setFormError(message)
+      else host.notify?.({ kind: 'error', message: `The note on ${revision} was not saved: ${message}` })
+    },
   })
 
   const send = (decision) => {
-    if (!cut || replaced) return
+    if (!cut || replaced || clipRev) return
     if (decision === 'feedback' && !note.trim()) {
       setFormError('Write the note first.')
       return
     }
     setFormError('')
-    setSaved(false)
+    setSavedKey(null)
     submit.mutate({
+      draftKey: draft.key,
+      assetId: cut.asset_id,
+      revision: cut.revision,
       body: {
         video_id: cut.video_id,
         version: cut.version,
@@ -3701,7 +3777,22 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   }
 
   const stampPart = stamp !== null ? parts[tlPartIndexAt(parts, stamp)] : null
-  const composer = cut
+  const composer = clipRev && cut
+    ? jsxs('div', {
+        className: 'sr-composer',
+        children: [
+          jsx('h4', { className: 'sr-sec-title', children: `Watching ${clipPart.label} · clip ${clipRev.revision}` }),
+          jsx('p', { className: 'sr-muted', children: `Notes here are about the cut, so they wait until it is back on screen.${note ? ' Your draft is kept.' : ''}` }),
+          jsxs('div', {
+            className: 'grid grid-cols-2 gap-2',
+            children: [
+              jsx(Button, { type: 'button', variant: 'secondary', onClick: startNote, children: 'Note on the cut' }),
+              jsx(Button, { type: 'button', variant: 'outline', onClick: () => onOpenAsset(clipPart.clip.asset_id, clipRev.id), children: 'Review this clip' }),
+            ],
+          }),
+        ],
+      })
+    : cut
     ? jsxs('div', {
         className: 'sr-composer',
         children: [
@@ -3717,7 +3808,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
                     size: 'xs',
                     type: 'button',
                     title: 'Pin this note to the playhead position',
-                    onClick: () => setStamp(Math.round($clock.get() * 100) / 100),
+                    onClick: () => setStamp(stampOf($clock.get())),
                     children: [
                       jsx(Codicon, { name: 'watch', size: '0.7rem' }),
                       jsx('span', { children: stamp !== null ? `${fmtSeconds(stamp)}${stampPart ? ` · ${stampPart.label}` : ''}` : t('stampTime') }),
@@ -3734,9 +3825,9 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
             'data-sr-note-input': true,
             onChange: (ev) => {
               // The first word typed is about what was on screen just then.
-              if (!note && stamp === null) setStamp(Math.round($clock.get() * 100) / 100)
+              if (!note && stamp === null) setStamp(stampOf($clock.get()))
               setNote(ev.target.value)
-              setSaved(false)
+              setSavedKey(null)
             },
             placeholder: 'What should change at this moment?',
             className: 'text-xs',
@@ -3754,7 +3845,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
                     size: 'xs',
                     type: 'button',
                     onClick: () => {
-                      setStamp(null)
+                      draft.carryTo(cutKey)
                       setSubject({ video_id: cut.video_id, version: cut.version })
                     },
                     children: 'Review the new file',
@@ -3762,7 +3853,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
                 ],
               })
             : null,
-          saved ? jsx('div', { className: 'sr-muted', role: 'status', children: 'Saved.' }) : null,
+          savedKey === draft.key ? jsx('div', { className: 'sr-muted', role: 'status', children: 'Saved.' }) : null,
           jsxs('div', {
             className: 'grid grid-cols-2 gap-2',
             children: [
@@ -3874,7 +3965,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
                 'data-tab': tab,
                 children:
                   tab === 'notes'
-                    ? jsx(NotesInspector, { view, composer, activeNoteId, onSeek: seek, onSelectNote: (item) => setActiveNoteId(item.id) })
+                    ? jsx(NotesInspector, { view, composer, activeNoteId, onSelectNote: selectNote })
                     : tab === 'cut'
                       ? jsx(CutInspector, { view, duration, cutRev, onPickCut: pickCut, onOpenAsset })
                       : jsx(PartInspector, {
@@ -3891,7 +3982,6 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
                           onOpenClip: openClip,
                           onBackToCut: backToCut,
                           onOpenAsset,
-                          onSeek: seek,
                           onSelectNote: selectNote,
                           loopPart: loopPart && Boolean(selectedPart) && selectedPart.id === inspected?.id,
                           onToggleLoop: toggleLoop,
@@ -3985,23 +4075,16 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   const seekRequestRef = useRef(null)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
-  const [note, setNote] = useState('')
-  const [stampedTime, setStampedTime] = useState(null)
+  const draft = useDraft(activeRev ? `${asset.asset_id}:${activeRev.id}:${subject?.id === activeRev.id ? subject.version : activeRev.version}` : '')
+  const { note, stamp: stampedTime, setNote, setStamp: setStampedTime } = draft
   const [formError, setFormError] = useState('')
   const mediaRef = useRef(null)
   const swipeRef = useRef(null)
   const pageRef = useRef(null)
-  const [savedFor, setSavedFor] = useState(null)
-
-  // A note typed against one asset must never be filed against another.
-  useEffect(() => {
-    setNote('')
-    setSavedFor(null)
-  }, [asset.asset_id])
+  const [savedKey, setSavedKey] = useState(null)
 
   useEffect(() => {
     setFallbackKey(null)
-    setStampedTime(null)
     setFormError('')
     if (seekRequestRef.current?.key !== mediaKey) seekRequestRef.current = null
   }, [mediaKey])
@@ -4064,24 +4147,22 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
 
   const submitReview = useMutation({
     mutationFn: ({ body }) => api('/reviews', { method: 'POST', body }),
-    // The reviewer may have moved on before the save returns: `asset` is then
-    // the new one, and its form must be left alone.
-    onSuccess: (_data, { assetId }) => {
+    // The reviewer may have moved on before the save returns: the form is then
+    // about another file and must be left alone.
+    onSuccess: (_data, { assetId, draftKey, body }) => {
       haptic('success')
-      if (assetId === asset.asset_id) {
-        setNote('')
-        setStampedTime(null)
-        setFormError('')
-        setSavedFor(assetId)
-      }
+      draft.saved(draftKey, { note: body.note, stamp: body.time_s })
+      if (draft.isOpen(draftKey)) setFormError('')
+      setSavedKey(draftKey)
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')
       queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(assetId) })
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
       onMutated?.()
     },
-    onError: (e, { assetId }) => {
-      if (assetId !== asset.asset_id) return host.notify?.({ kind: 'error', message: 'A review failed to save.' })
-      setFormError(String(e?.message || e || 'Failed to save review'))
+    onError: (e, { draftKey, title }) => {
+      const message = String(e?.message || e || 'Failed to save review')
+      if (draft.isOpen(draftKey)) setFormError(message)
+      else host.notify?.({ kind: 'error', message: `The review of ${title} was not saved: ${message}` })
     },
   })
 
@@ -4092,7 +4173,8 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
       return
     }
     setFormError('')
-    submitReview.mutate({ assetId: asset.asset_id, body: {
+    setSavedKey(null)
+    submitReview.mutate({ assetId: asset.asset_id, title: `${asset.title} ${activeRev.revision}`, draftKey: draft.key, body: {
       video_id: activeRev.id,
       version: activeRev.version,
       decision,
@@ -4106,7 +4188,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   const stampCurrentTime = () => {
     const el = mediaRef.current
     if (el && Number.isFinite(el.currentTime)) {
-      setStampedTime(Math.round(el.currentTime * 100) / 100)
+      setStampedTime(stampOf(el.currentTime))
     }
   }
 
@@ -4446,13 +4528,16 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                               variant: 'secondary',
                               size: 'xs',
                               type: 'button',
-                              onClick: () => setSubject({ id: activeRev.id, version: activeRev.version }),
+                              onClick: () => {
+                                draft.carryTo(`${asset.asset_id}:${mediaKey}`)
+                                setSubject({ id: activeRev.id, version: activeRev.version })
+                              },
                               children: 'Review the new file',
                             }),
                           ],
                         })
                       : null,
-                    savedFor === asset.asset_id
+                    savedKey === draft.key
                       ? jsxs('div', {
                           role: 'status',
                           className: 'flex flex-wrap items-center justify-between gap-2 text-xs text-(--ui-text-secondary)',
@@ -4710,22 +4795,29 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
   const queryClient = useQueryClient()
   const tabPref = useValue($episodeTab)
   const [assetFilter, setAssetFilter] = useState('all')
-  const [gateNote, setGateNote] = useState('')
+  const gate = useDraft(`${episode.project_id}/${episode.episode_id}`)
+  const { note: gateNote, setNote: setGateNote } = gate
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
   const [gateErr, setGateErr] = useState('')
   const [showAllCards, setShowAllCards] = useState(false)
 
+  useEffect(() => setGateErr(''), [gate.key])
+
   const gateMut = useMutation({
-    mutationFn: (payload) => api('/episode-reviews', { method: 'POST', body: payload }),
-    onSuccess: () => {
+    mutationFn: ({ body }) => api('/episode-reviews', { method: 'POST', body }),
+    onSuccess: (_data, { body, draftKey }) => {
       haptic('success')
-      setGateNote('')
-      setGateErr('')
+      gate.saved(draftKey, { note: body.note, stamp: null })
+      if (gate.isOpen(draftKey)) setGateErr('')
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
       onMutated?.()
     },
-    onError: (e) => setGateErr(String(e?.message || e || 'Failed to save episode decision')),
+    onError: (e, { draftKey, title }) => {
+      const message = String(e?.message || e || 'Failed to save episode decision')
+      if (gate.isOpen(draftKey)) setGateErr(message)
+      else host.notify?.({ kind: 'error', message: `The decision on ${title} was not saved: ${message}` })
+    },
   })
 
   const submitGate = (decision) => {
@@ -4735,12 +4827,16 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
     }
     setGateErr('')
     gateMut.mutate({
-      project_id: episode.project_id,
-      episode_id: episode.episode_id,
-      decision,
-      note: gateNote.trim(),
-      reviewer: reviewer.trim() || defaultReviewer || 'owner',
-      source: 'hermes-desktop',
+      draftKey: gate.key,
+      title: episode.title,
+      body: {
+        project_id: episode.project_id,
+        episode_id: episode.episode_id,
+        decision,
+        note: gateNote.trim(),
+        reviewer: reviewer.trim() || defaultReviewer || 'owner',
+        source: 'hermes-desktop',
+      },
     })
   }
 
@@ -5100,10 +5196,7 @@ function ScreeningRoomPage() {
     onSuccess: (res) => {
       haptic('light')
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
-      host.notify?.({
-        kind: 'info',
-        message: res?.synced ? `Synced ${res.synced} episode folder(s) from Kanban.` : 'Kanban boards are up to date.',
-      })
+      host.notify?.(syncNotice(res))
     },
     onError: (e) => {
       host.notify?.({ kind: 'error', message: String(e?.message || 'Kanban sync failed') })
@@ -5795,10 +5888,7 @@ const plugin = {
               api('/sync-kanban', { method: 'POST', body: {} })
                 .then((res) => {
                   invalidateAll()
-                  host.notify?.({
-                    kind: 'info',
-                    message: res?.synced ? `Synced ${res.synced} episode(s).` : 'Kanban boards up to date.',
-                  })
+                  host.notify?.(syncNotice(res))
                 })
                 .catch((e) => host.notify?.({ kind: 'error', message: String(e?.message || 'Sync failed') }))
             },

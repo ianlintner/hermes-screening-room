@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -487,7 +488,7 @@ class TimelineTests(_Cell):
         self.assertEqual(view["cut"]["revision"], "v2")
         self.assertEqual(
             [(n["time_s"], n["part_id"], n["decision"], n["on_cut"], n["revision"]) for n in view["notes"]],
-            [(3.0, "scene_01", "feedback", False, "v1"), (21.0, "ch_02", "feedback", True, "v2"),
+            [(3.0, None, "feedback", False, "v1"), (21.0, "ch_02", "feedback", True, "v2"),
              (22.0, "scene_02", "approved", True, "v2"), (60.0, "outro", "feedback", True, "v2")],
         )
         self.assertEqual([n["note"] for n in view["general_notes"]], ["ship it"])
@@ -511,7 +512,11 @@ class TimelineTests(_Cell):
         reviews.add_review(self.cfg.reviews_db, video_id=cut["video_id"], version=cut["version"],
                            decision="feedback", note="here", time_s=20.333, reviewer="ian")
         (note,) = self.timeline()["notes"]
-        self.assertEqual((note["time_s"], note["part_id"]), (20.33, "ch_02"))
+        self.assertEqual((note["time_s"], note["part_id"]), (20.333, "ch_02"))
+        # Kept in hundredths, as reviews used to be.
+        with sqlite3.connect(self.cfg.reviews_db) as conn:
+            conn.execute("UPDATE reviews SET time_s = 20.33")
+        self.assertEqual(self.timeline()["notes"][0]["part_id"], "ch_02")
 
     def test_a_part_clip_is_never_the_cut(self) -> None:
         self.declare()

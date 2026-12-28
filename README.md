@@ -92,7 +92,7 @@ Supported media formats:
 | `screening_list_reviews` | Read timestamped asset feedback or episode gate decisions from SQLite. |
 | `screening_publish_asset` | Atomically copy a media file as the next revision (`v1`, `v2`, …) and return a `::screening{...}` chat card directive. `part` binds the asset to one part of the cut, as that part's clip. |
 | `screening_create_episode` | Create or update an episode drop folder and `episode.json` manifest. |
-| `screening_sync_kanban` | Trigger an immediate read-only scan of linked Hermes Kanban boards. |
+| `screening_sync_kanban` | Trigger an immediate read-only scan of linked Hermes Kanban boards. A board that could not be read is listed under `failed`. |
 
 When an agent publishes a new revision with `screening_publish_asset`, it returns an inline directive:
 
@@ -230,6 +230,7 @@ Approval and gate semantics remain in the native review UI. See
 
 - **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.
 - **Strict containment**: Media scanning and streaming reject symlinks and paths resolving outside `library_root`. Review submissions verify the revision version hash (`409 Conflict` if a file changed on disk).
+- **A review belongs to one file**: a file that takes the place of a reviewed one is a new version without that review, even when its size and date are the same. The ledger keeps a fingerprint (samples of the content) of every reviewed file to tell them apart.
 - **Read-only Kanban access**: Kanban SQLite databases are opened strictly with `?mode=ro` and only for explicitly declared board slugs.
 - **SDK-clean Desktop surface**: Zero raw `window.hermesDesktop` bridge access, zero `eval`/script injection, zero app-internal DOM scraping.
 

@@ -74,7 +74,9 @@ def _cfg_from_ctx(ctx: Any):
     return load_screening_config(overrides)
 
 
-def _sync_boards(ctx: Any, board: str | None = None, *, force: bool = False) -> list[dict[str, Any]]:
+def _sync_boards(
+    ctx: Any, board: str | None = None, *, force: bool = False, failed: list[dict[str, str]] | None = None
+) -> list[dict[str, Any]]:
     cfg = _cfg_from_ctx(ctx)
     if not force and not cfg.auto_sync_kanban:
         return []
@@ -85,12 +87,15 @@ def _sync_boards(ctx: Any, board: str | None = None, *, force: bool = False) -> 
             state_path=cfg.kanban_sync_state,
             board_filter=board,
             force=force,
+            failed=failed,
         )
         if actions:
             _emit_desktop_update("updated", {"reason": "kanban_sync", "count": len(actions)})
         return actions
-    except Exception:
+    except Exception as exc:
         log.debug("screening-room: kanban sync failed", exc_info=True)
+        if failed is not None:
+            failed.append({"board": board or "", "error": str(exc)[:200]})
         return []
 
 
@@ -253,8 +258,9 @@ def register(ctx: Any) -> None:
 
     def _tool_sync_kanban(args: dict[str, Any], **kwargs: Any) -> str:
         board = str(args.get("board") or "").strip() or None
-        actions = _sync_boards(ctx, board=board, force=True)
-        return json.dumps({"synced": len(actions), "actions": actions}, indent=2)
+        failed: list[dict[str, str]] = []
+        actions = _sync_boards(ctx, board=board, force=True, failed=failed)
+        return json.dumps({"synced": len(actions), "actions": actions, "failed": failed}, indent=2)
 
     ctx.register_tool(
         name="screening_list_projects",

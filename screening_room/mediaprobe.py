@@ -10,8 +10,10 @@ Other containers (WebM, Matroska, MP3, WAV, ...) are intentionally not parsed.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
+import stat as stat_mode
 import struct
 import threading
 from typing import Any
@@ -23,8 +25,16 @@ _MAX_CHILD_BOXES = 512
 _MAX_TRACKS = 16
 _CACHE_LIMIT = 4096
 
-_cache: dict[tuple[str, int, int], dict[str, Any]] = {}
+_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+_prints: dict[tuple[Any, ...], str] = {}
+_PRINT_SAMPLES = 16
+_PRINT_SAMPLE_BYTES = 16384
 _cache_lock = threading.Lock()
+
+
+def _identity(path: Path, info: os.stat_result) -> tuple[Any, ...]:
+    """Changes whenever the file is replaced, even by one of the same size and date."""
+    return (str(path), info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
 
 
 class _Reader:
@@ -197,23 +207,28 @@ def probe_media(path: Path, stat: os.stat_result | None = None) -> dict[str, Any
     duration_s, width, height, fps, frames, has_video, has_audio.
 
     Pass the ``stat`` the caller already holds to answer a repeat scan from
-    the cache without opening the file.
+    the cache without opening the file. It also names the file that was
+    checked: another one in its place is not read.
     """
     if path.suffix.lower() not in PROBE_SUFFIXES:
         return {}
     if stat is not None:
         with _cache_lock:
-            cached = _cache.get((str(path), stat.st_mtime_ns, stat.st_size))
+            cached = _cache.get(_identity(path, stat))
         if cached is not None:
             return dict(cached)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, name, 0)
     try:
         fd = os.open(path, flags)
     except OSError:
         return {}
     try:
         info = os.fstat(fd)
-        key = (str(path), info.st_mtime_ns, info.st_size)
+        if not stat_mode.S_ISREG(info.st_mode) or (stat is not None and not os.path.samestat(info, stat)):
+            return {}
+        key = _identity(path, info)
         with _cache_lock:
             cached = _cache.get(key)
         if cached is not None:
@@ -231,3 +246,41 @@ def probe_media(path: Path, stat: os.stat_result | None = None) -> dict[str, Any
             _cache.clear()
         _cache[key] = result
     return dict(result)
+
+
+def fingerprint(path: Path, stat: os.stat_result) -> str:
+    """Identify what a file holds from evenly spaced samples of it, or ``""``.
+
+    Tells two files of the same size and date apart without reading either in
+    full. A small file is read whole. ``stat`` names the file that was checked:
+    another one in its place is not read.
+    """
+    key = _identity(path, stat)
+    with _cache_lock:
+        cached = _prints.get(key)
+    if cached is not None:
+        return cached
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+        flags |= getattr(os, name, 0)
+    try:
+        with open(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat_mode.S_ISREG(info.st_mode) or _identity(path, info) != key:
+                return ""
+            digest = hashlib.sha256(str(info.st_size).encode("ascii"))
+            if info.st_size <= _PRINT_SAMPLES * _PRINT_SAMPLE_BYTES:
+                digest.update(handle.read(_PRINT_SAMPLES * _PRINT_SAMPLE_BYTES))
+            else:
+                last = info.st_size - _PRINT_SAMPLE_BYTES
+                for i in range(_PRINT_SAMPLES):
+                    handle.seek(last * i // (_PRINT_SAMPLES - 1))
+                    digest.update(handle.read(_PRINT_SAMPLE_BYTES))
+    except OSError:
+        return ""
+    result = digest.hexdigest()[:32]
+    with _cache_lock:
+        if len(_prints) >= _CACHE_LIMIT:
+            _prints.clear()
+        _prints[key] = result
+    return result
