@@ -1,7 +1,7 @@
 """Review closes when an episode is approved or public, without faking approvals."""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -64,6 +64,21 @@ class ReleaseInfoTests(unittest.TestCase):
         )
         self.assertEqual(info["url"], "https://youtu.be/old")
 
+    def test_offset_release_date_is_read_in_the_host_zone(self) -> None:
+        """An offset that crosses local midnight must not shift the cutoff a day."""
+        # 23:30 at +02:00 is 21:30 UTC on the same day; 00:30 at +02:00 is
+        # 22:30 UTC the day before. The cutoff is the end of that local day.
+        for stamp, day in (
+            ("2026-01-05T23:30:00+02:00", "2026-01-05"),
+            ("2026-01-05T00:30:00+02:00", "2026-01-04"),
+        ):
+            info = closure.release_info({"privacy": "public", "video_id": "abc", "published_at": stamp})
+            self.assertEqual(info["date"], day, stamp)
+            expected = datetime.fromisoformat(stamp).astimezone().replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ) + timedelta(days=1)
+            self.assertEqual(info["covers_until"], expected.timestamp(), stamp)
+
 
 class ReleaseDetectionTests(unittest.TestCase):
     def test_youtube_sidecar_is_not_masked_by_editorial_meta(self) -> None:
@@ -87,6 +102,7 @@ class ReleaseDetectionTests(unittest.TestCase):
                     "privacy": "public",
                     "video_id": "abc",
                     "published_at": "2026-01-05T10:00:00Z",
+                    "status": "PUBLISHED",
                 }
             )
         )
@@ -103,6 +119,9 @@ class ReleaseDetectionTests(unittest.TestCase):
         )
         self.assertEqual(pkg["title"], "Editorial title")
         self.assertEqual(pkg["release"]["date"], "2026-01-05")
+        # The status agrees with the release it sits beside: the YouTube sidecar
+        # that records the release supplies it, not the stale editorial file.
+        self.assertEqual(pkg["packaging_status"], "PUBLISHED")
         path = assets / "cut.mp4"
         path.write_bytes(b"x")
         os.utime(path, (local("2026-01-05T09:00:00"),) * 2)
@@ -126,6 +145,36 @@ class ReleaseDetectionTests(unittest.TestCase):
                 {"privacy": "public", "video_id": "old", "status": {"published": "2026-01-05"}}
             )["date"]
         )
+
+    def test_packaging_status_comes_from_the_file_that_records_the_release(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        meta = Path(tmp.name) / "packaging"
+        meta.mkdir()
+        project = {"project_id": "show", "meta_dir": str(meta)}
+        (meta / "ep01_meta.json").write_text(
+            json.dumps({"title": "T", "status": "IN PROGRESS"})
+        )
+        # A YouTube sidecar with a release wins the status, even if editorial says otherwise.
+        (meta / "ep01_youtube_meta.json").write_text(
+            json.dumps({"privacy": "public", "video_id": "abc", "status": "PUBLISHED"})
+        )
+        pkg = kanban_sync.enrich_episode_packaging(project, "ep01")
+        self.assertEqual(pkg["packaging_status"], "PUBLISHED")
+        self.assertIsNotNone(pkg["release"])
+        # No YouTube release: the editorial status stays, beside no release.
+        (meta / "ep01_youtube_meta.json").write_text(json.dumps({"privacy": "private"}))
+        (meta / "ep01_meta.json").write_text(json.dumps({"title": "T", "status": "IN PROGRESS"}))
+        pkg = kanban_sync.enrich_episode_packaging(project, "ep01")
+        self.assertEqual(pkg["packaging_status"], "IN PROGRESS")
+        self.assertIsNone(pkg["release"])
+        # A YouTube release with no status of its own falls back to the editorial text.
+        (meta / "ep01_youtube_meta.json").write_text(
+            json.dumps({"privacy": "public", "video_id": "abc", "published_at": "2026-01-05"})
+        )
+        pkg = kanban_sync.enrich_episode_packaging(project, "ep01")
+        self.assertEqual(pkg["packaging_status"], "IN PROGRESS")
+        self.assertEqual(pkg["release"]["date"], "2026-01-05")
 
 
 class CutoffPrecisionTests(unittest.TestCase):

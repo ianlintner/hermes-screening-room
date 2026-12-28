@@ -311,3 +311,41 @@ test('desktop/plugin.js registers all expected desktop areas and cleans up on di
   // Cleanly dispose
   for (const d of disposers) d()
 })
+
+// revisionState / isClosed / reviewState hold the same closure-only-on-latest
+// rule in both bundles. Extract the real helper bodies and exercise them.
+test('revisionState closure-only-on-latest holds in both desktop and dashboard bundles', () => {
+  const read = (file, start, end) => {
+    const src = readFileSync(resolve(REPO, file), 'utf8')
+    const from = src.indexOf(start)
+    const to = src.indexOf(end, from)
+    assert.ok(from > 0 && to > from, `${file}: ${start} not found`)
+    return src.slice(from, to)
+  }
+  const desktopBody =
+    read('desktop/plugin.js', 'function reviewState(asset)', 'function closedNote(') +
+    '\nglobalThis.__rs = { reviewState, isClosed, revisionState }'
+  const dashBody =
+    read('dashboard/dist/index.js', 'function reviewState(asset)', 'function gateFeedbackOpen(') +
+    '\n;globalThis.__rs = { reviewState, isClosed, revisionState }'
+  for (const [name, body] of [['desktop', desktopBody], ['dashboard', dashBody]]) {
+    const box = {}
+    vm.runInNewContext(body, box)
+    const { reviewState, isClosed, revisionState } = box.__rs
+    const closed = { latest_id: 'v2', review_state: 'published', latest_review: 'feedback' }
+    assert.equal(reviewState(closed), 'published', name)
+    assert.equal(isClosed(closed), true, name)
+    // Closure lands only on the latest revision.
+    assert.equal(revisionState(closed, { id: 'v2', is_latest: true, review: 'feedback' }), 'published', name)
+    // An older revision with its own verdict keeps that verdict.
+    assert.equal(revisionState(closed, { id: 'v1', is_latest: false, review: 'feedback' }), 'feedback', name)
+    assert.equal(revisionState(closed, { id: 'v1', is_latest: false, review: null }), 'open', name)
+    // An unreviewed alternate is open, never inheriting the latest closure.
+    const alt = { latest_id: 'a2', review_state: 'open', latest_review: null }
+    assert.equal(revisionState(alt, { id: 'a2', is_latest: true, review: null }), 'open', name)
+    assert.equal(isClosed(alt), false, name)
+    assert.equal(revisionState(closed, { id: 'v9', review_state: 'approved' }), 'approved', name)
+    // Legacy payload with no review_state falls back to its raw verdict.
+    assert.equal(reviewState({ latest_review: 'approved' }), 'approved', name)
+  }
+})

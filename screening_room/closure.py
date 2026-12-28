@@ -68,7 +68,11 @@ def release_info(packaging: dict[str, Any]) -> dict[str, Any] | None:
     covers_until = 0.0
     if when is not None:
         # Most records carry only a date, so a release covers that whole local day.
-        next_day = when.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        # ``when`` is already in the host's zone (naive values were read as local);
+        # an offset in the file is converted, so the cutoff is the end of the day
+        # the release went public here, not on the offset's wall clock.
+        local_when = when.astimezone() if when.tzinfo is not None else when
+        next_day = local_when.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         covers_until = next_day.timestamp()
     url = packaging.get("url")
     shown_id = video_id or replacement

@@ -656,3 +656,41 @@ test('a draft is still there after leaving the timeline, and is kept apart from 
   closed.container.remove()
   assert.equal((await gate()).value, 'not yet')
 })
+
+test('the timeline reads the closure-aware review_state, not the raw verdict', async () => {
+  // The cut's ledger verdict is feedback, but the episode went public after it:
+  // the timeline badge and the revision dots must agree with the asset list.
+  const base = timeline()
+  const view = timeline({
+    cut: { ...base.cut, review: 'feedback', review_state: 'published' },
+    cuts: [{
+      asset_id: 'a1', title: 'Main cut', media_type: 'video', latest_id: 'cut1', latest_revision: 'v2',
+      latest_review: 'feedback', review_state: 'published', revision_count: 2, duration_s: 100,
+      revisions: [
+        { ...revision('cut1', 'v2'), review: 'feedback', review_state: 'published', is_latest: true },
+        { ...revision('cut0', 'v1'), review: null, review_state: 'open', is_latest: false },
+      ],
+    }],
+    parts: [
+      part('scene_01', 0, 0, 50),
+      part('scene_02', 1, 50, 100, {
+        clip: {
+          asset_id: 'c1', title: 'Scene two clip', media_type: 'video', latest_id: 'clip1', latest_revision: 'v1',
+          latest_review: 'feedback', review_state: 'published', revision_count: 1, duration_s: 50,
+          revisions: [{ ...revision('clip1', 'v1', { duration_s: 50 }), review: 'feedback', review_state: 'published' }],
+        },
+      }),
+    ],
+  })
+  const m = await mount(view)
+  await m.load()
+  const cut = m.$('.sr-tl-clip')
+  assert.ok(cut)
+  assert.notEqual(cut.getAttribute('data-review'), 'feedback')
+  // Open the Cut tab in the inspector: the badge comes from the payload's
+  // closure-aware review_state, not the raw ledger verdict (which is feedback).
+  const cutTab = m.buttonNamed(/^Cut$/)
+  assert.ok(cutTab)
+  await m.click(cutTab)
+  assert.match(m.container.textContent, /Published, not approved/)
+})

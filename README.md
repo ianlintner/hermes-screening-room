@@ -18,6 +18,7 @@ Assets nobody approved leave the review queue once their episode no longer needs
 - The release date comes from `published_at`, `publish.published_at` or the first date in `status`. With no date the episode shows as published, but nothing is closed.
 - Only what existed at the time is closed, going by when the file was modified (`screening_publish_asset` stamps its arrival): up to the end of the release day, or the moment of the episode approval. A later cut, or later feedback with a note, stays in the queue.
 - `latest_review` still holds the file's own last verdict. `closed_assets` counts both closed states.
+- The timeline payload (`/timeline`, `screening_get_timeline`) carries the same `review_state` on each cut, clip and revision, so a timeline view agrees with the asset list about what still needs a verdict.
 
 ## Highlights
 

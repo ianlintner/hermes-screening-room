@@ -352,7 +352,6 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
                 "note": ameta["note"],
                 "pinned": pinned,
                 "size": s.st_size,
-                "modified_ns": s.st_mtime_ns,
                 "modified": int(s.st_mtime),
                 "version": _version(s, fingerprint, known.get((key, base_version))),
                 "fingerprint": fingerprint,

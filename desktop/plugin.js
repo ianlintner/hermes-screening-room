@@ -283,6 +283,14 @@ function reviewState(asset) {
   return asset?.review_state || asset?.latest_review || 'open'
 }
 
+// A timeline clip / asset row / revision: prefer the closure-aware
+// review_state over the raw ledger verdict so published and episode_approved
+// read the same on every surface.
+function decisionState(item) {
+  if (!item) return 'open'
+  return item.review_state || item.latest_review || item.review || 'open'
+}
+
 function isClosed(asset) {
   return ['published', 'episode_approved'].includes(reviewState(asset))
 }
@@ -2827,10 +2835,10 @@ function TimelineDock({
                             'data-tl-item': 'clip',
                             'data-kind': part.kind,
                             'data-state': 'loaded',
-                            'data-review': decisionTone(part.clip.latest_review),
+                            'data-review': decisionTone(decisionState(part.clip)),
                             'data-active': part.id === clipPartId,
                             className: 'sr-tl-clip',
-                            title: `${part.clip.title} · ${part.clip.latest_revision} · ${decisionLabel(part.clip.latest_review)}\nClick to play this clip in the monitor`,
+                            title: `${part.clip.title} · ${part.clip.latest_revision} · ${decisionLabel(decisionState(part.clip))}\nClick to play this clip in the monitor`,
                             'aria-label': `Clip for ${part.label}: ${part.clip.title} ${part.clip.latest_revision}`,
                             style,
                             onClick: () => onOpenClip(part),
@@ -2945,7 +2953,7 @@ function AssetRow({ asset, icon, hint, onOpen }) {
       jsx(Codicon, { name: icon, size: '0.8rem', className: 'shrink-0 text-(--ui-text-tertiary)' }),
       jsx('span', { className: 'min-w-0 flex-1 truncate', children: asset.title }),
       jsx('span', { className: 'sr-row-meta', children: hint || asset.latest_revision }),
-      jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(asset.latest_review) }),
+      jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(decisionState(asset)) }),
     ],
   })
 }
@@ -3029,7 +3037,7 @@ function PartInspector({ view, part, pinned, duration, clipRev, onUnpin, onPlayP
                             className: 'flex items-center justify-between gap-2',
                             children: [
                               jsx('span', { className: 'min-w-0 truncate text-xs font-medium text-(--ui-text-primary)', children: part.clip.title }),
-                              jsx(Badge, { variant: decisionVariant(part.clip.latest_review), size: 'xs', children: decisionLabel(part.clip.latest_review) }),
+                              jsx(Badge, { variant: decisionVariant(decisionState(part.clip)), size: 'xs', children: decisionLabel(decisionState(part.clip)) }),
                             ],
                           }),
                           jsx('div', {
@@ -3265,7 +3273,7 @@ function CutInspector({ view, duration, cutRev, onPickCut, onOpenAsset }) {
             className: 'flex items-center justify-between gap-2',
             children: [
               jsx('h3', { className: 'sr-ed-title', children: cut.asset_title }),
-              jsx(Badge, { variant: decisionVariant(cut.review), size: 'xs', children: decisionLabel(cut.review) }),
+              jsx(Badge, { variant: decisionVariant(decisionState(cut)), size: 'xs', children: decisionLabel(decisionState(cut)) }),
             ],
           }),
           cut.note && cut.note !== 'Ready for review.'
@@ -3303,7 +3311,7 @@ function CutInspector({ view, duration, cutRev, onPickCut, onOpenAsset }) {
                       onClick: () => onPickCut(rev.id),
                       children: [
                         jsx('span', { children: rev.revision }),
-                        rev.review ? jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(rev.review) }) : null,
+                        rev.review || rev.review_state ? jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(decisionState(rev)) }) : null,
                       ],
                     },
                     rev.id
@@ -4828,7 +4836,7 @@ function EpisodeCard({ episode, onOpen }) {
                       jsxs('span', {
                         className: 'flex min-w-0 items-center gap-1',
                         children: [
-                          jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(cut.review) }),
+                          jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(decisionState(cut)) }),
                           jsx('span', { className: 'truncate', children: `${cut.title} · ${cut.revision}` }),
                         ],
                       }),

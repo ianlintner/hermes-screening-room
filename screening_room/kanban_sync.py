@@ -446,7 +446,14 @@ def enrich_episode_packaging(project: dict[str, Any], episode_id: str) -> dict[s
         out["episode_question"] = data["episode_question"].strip()
     if isinstance(data.get("primary_keyword"), str) and data["primary_keyword"].strip():
         out["primary_keyword"] = data["primary_keyword"].strip()
-    status = data.get("status")
+    # The status that goes with the release must come from the same file: the
+    # YouTube sidecar when it records a release, so a stale editorial "IN
+    # PROGRESS" cannot sit beside a release date, and a "PUBLISHED" editorial
+    # status cannot hide a YouTube sidecar that is still private.
+    release_source = youtube if closure.release_info(youtube) else editorial
+    status = release_source.get("status") if isinstance(release_source, dict) else None
+    if not (isinstance(status, str) and status.strip()):
+        status = data.get("status")
     if isinstance(status, str) and status.strip():
         out["packaging_status"] = status.strip()
     out["release"] = closure.release_info(youtube) or closure.release_info(editorial)
