@@ -603,7 +603,7 @@ class ReviewEventTests(unittest.TestCase):
         )
         db.execute(
             "INSERT INTO task_events VALUES (1, 't_cut', 'blocked', ?)",
-            (json.dumps({"reason": f"parked for review of {self.video_id}"}),),
+            (json.dumps({"reason": self.events._review_reason(self.video_id)}),),
         )
         db.commit()
         self.addCleanup(db.close)
@@ -619,6 +619,43 @@ class ReviewEventTests(unittest.TestCase):
         self.events.process(self.cfg)
         self.assertEqual(self.kb.tasks["t_cut"].status, "blocked")
 
+
+    def test_resume_cas_writes_comment_inside_real_transaction(self) -> None:
+        """Regression: host add_comment opens its own txn and must not be used here."""
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT, current_run_id INTEGER, scheduled_until TEXT, consecutive_failures INTEGER, last_failure_error TEXT);"
+            "CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);"
+            "CREATE TABLE task_comments (id INTEGER PRIMARY KEY, task_id TEXT, author TEXT, body TEXT, created_at INTEGER);"
+        )
+        db.execute("INSERT INTO tasks (id, title, status) VALUES ('t_cut', 'Cut', 'blocked')")
+        db.execute(
+            "INSERT INTO task_events VALUES (1, 't_cut', 'blocked', ?)",
+            (json.dumps({"reason": self.events._review_reason(self.video_id)}),),
+        )
+        db.commit()
+        self.addCleanup(db.close)
+
+        class HostLikeKanban:
+            def _insert_comment(self, conn, task_id, author, body, created_at):
+                conn.execute(
+                    "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)",
+                    (task_id, author, body, created_at),
+                )
+
+            def add_comment(self, conn, task_id, author, body):
+                raise AssertionError("add_comment opens a nested transaction")
+
+        kb = HostLikeKanban()
+        self.assertTrue(
+            self.events._resume_cas(db, "t_cut", self.video_id, kb, "verdict note")
+        )
+        self.assertEqual(
+            db.execute("SELECT status FROM tasks WHERE id='t_cut'").fetchone()["status"], "ready"
+        )
+        comments = db.execute("SELECT body FROM task_comments").fetchall()
+        self.assertEqual([c["body"] for c in comments], ["verdict note"])
 
     def test_aba_retry_keeps_the_original_action(self) -> None:
         self.review(decision="approved", client_key="same")

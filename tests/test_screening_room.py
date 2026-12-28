@@ -338,6 +338,25 @@ class ScreeningRoomTests(unittest.TestCase):
         request.state.hosted_http_authenticated = False
         request.state.native_http_principal = {"capabilities": ["http:owner"]}
         self.assertTrue(plugin_api._owner_admitted(request))
+        request.state.native_http_principal = {"capabilities": ["http:read"]}
+        self.assertFalse(plugin_api._owner_admitted(request))
+
+    def test_loopback_session_token_is_refused_on_gated_deployment(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        app_state = types.SimpleNamespace(auth_required=True)
+        request = types.SimpleNamespace(
+            state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state)
+        )
+        with mock.patch(
+            "hermes_cli.web_server._has_valid_session_token", return_value=True, create=True
+        ):
+            self.assertFalse(plugin_api._owner_admitted(request))
+        app_state.auth_required = False
+        with mock.patch(
+            "hermes_cli.web_server._has_valid_session_token", return_value=True, create=True
+        ):
+            self.assertTrue(plugin_api._owner_admitted(request))
 
     def test_http_review_without_host_state_is_not_owner_admitted(self) -> None:
         """The HTTP edge is the only place that can set host admission."""

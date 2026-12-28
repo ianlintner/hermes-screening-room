@@ -111,12 +111,25 @@ def _owner_admitted(request: Request) -> bool:
     state = getattr(request, "state", None)
     if state is None:
         return False
-    if (
-        getattr(state, "hosted_http_authenticated", False)
-        or getattr(state, "native_http_principal", None)
-        or getattr(state, "session", None) is not None
-    ):
+    if getattr(state, "hosted_http_authenticated", False):
         return True
+    principal = getattr(state, "native_http_principal", None)
+    if principal is not None:
+        caps = getattr(principal, "capabilities", None)
+        if caps is None and isinstance(principal, dict):
+            caps = principal.get("capabilities")
+        if caps is None or "http:owner" in set(caps):
+            return True
+    if getattr(state, "session", None) is not None:
+        # The host sets request.state.session only after middleware has
+        # verified the gated (OAuth) session.
+        return True
+    # A loopback session token is only meaningful in loopback mode. The host
+    # deliberately refuses it on gated/public deployments, so never admit a
+    # privileged review there on the strength of this static token alone.
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    if app_state is not None and getattr(app_state, "auth_required", False):
+        return False
     try:
         from hermes_cli.web_server import _has_valid_session_token  # type: ignore
 

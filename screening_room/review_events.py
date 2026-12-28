@@ -98,10 +98,19 @@ def _read_strict(path: Path) -> dict[str, Any] | None:
     """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except OSError:
+    except FileNotFoundError:
         return {}
+    except OSError as exc:
+        log.error("screening-room: cannot read review event state at %s: %s", path, exc)
+        return None
     except ValueError:
-        log.warning("screening-room: unreadable review event state at %s", path)
+        log.error("screening-room: unreadable review event state at %s", path)
+        try:
+            quarantine = path.with_name(f"{path.name}.corrupt-{int(time.time())}")
+            path.replace(quarantine)
+            log.error("screening-room: quarantined corrupt state at %s", quarantine)
+        except OSError:
+            pass
         return None
     return data if isinstance(data, dict) else None
 
@@ -388,6 +397,24 @@ def _waits_for(kb: Any, conn: Any, task: Any, video_id: str) -> bool:
     ) and "owner hold" not in str(task.title).lower()
 
 
+def _comment_in_txn(conn: Any, kb: Any, task_id: str, body: str) -> None:
+    """Insert a verdict comment inside the caller's BEGIN IMMEDIATE.
+
+    ``kanban_db.add_comment`` opens its own transaction and cannot be used
+    here; the host exposes ``_insert_comment`` precisely for callers that are
+    already in a write txn. Keep a savepoint fallback for connectors that do
+    not provide that private helper.
+    """
+    insert = getattr(kb, "_insert_comment", None)
+    if callable(insert):
+        insert(conn, task_id, AUTHOR, body, int(time.time()))
+        return
+    conn.execute(
+        "INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+        (task_id, AUTHOR, body, int(time.time())),
+    )
+
+
 def _resume_cas(
     conn: Any,
     task_id: str,
@@ -431,7 +458,7 @@ def _resume_cas(
             conn.rollback()
             return False
         if comment and kb is not None:
-            kb.add_comment(conn, task_id, AUTHOR, comment)
+            _comment_in_txn(conn, kb, task_id, comment)
         _host_resume_status(conn, task_id, row["status"], kb)
         conn.commit()
         return True
