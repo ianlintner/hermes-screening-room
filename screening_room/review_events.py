@@ -53,7 +53,7 @@ LIMITS = (
 # only by the authenticated request path; provenance strings like peer_ip and
 # reviewer are untrusted display data and never gate work.
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
-MARKDOWN_CHARS = re.compile(r"([\\`*_\[\]<>#|])")
+MARKDOWN_CHARS = re.compile(r"([\\`*_!\[\]<>#|])")
 
 
 def _safe_text(value: Any, limit: int = 400) -> str:
@@ -145,6 +145,48 @@ def ensure_cursor(cfg: Any) -> None:
             kanban_sync.atomic_write_json(_state_path(cfg), _initial_state(cfg))
 
 
+NOTIFY_STR_KEYS = ("platform", "chat_id", "thread_id", "user_id", "user_id_alt", "chat_type", "notifier_profile")
+NOTIFY_MODES = ("notify", "notify+wake", "wake")
+
+
+def _clean_notify(raw: Any) -> dict[str, Any] | None:
+    """Keep only the known notify-sub keys, bounded and coerced to strings.
+
+    The origin file is replayed into ``kanban_db_notify.add_notify_sub(**notify)``
+    on a later tick; an unexpected key or an unbounded value stored there
+    must never be able to wedge verdict processing for that row.
+    """
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in NOTIFY_STR_KEYS:
+        value = raw.get(key)
+        if value is None:
+            continue
+        text = " ".join(str(value).split())[:256]
+        if text:
+            out[key] = text
+    if not out.get("platform") or not out.get("chat_id"):
+        return None
+    mode = str(raw.get("delivery_mode") or "").strip()
+    if mode in NOTIFY_MODES:
+        out["delivery_mode"] = mode
+    meta = raw.get("delivery_metadata")
+    if isinstance(meta, dict) and meta:
+        clean_meta: dict[str, Any] = {}
+        for key, value in list(meta.items())[:20]:
+            name = str(key).strip()[:64]
+            if not name:
+                continue
+            if isinstance(value, bool) or isinstance(value, (int, float)):
+                clean_meta[name] = value
+            elif isinstance(value, str):
+                clean_meta[name] = value[:256]
+        if clean_meta:
+            out["delivery_metadata"] = clean_meta
+    return out
+
+
 def record_origin(
     cfg: Any,
     video_id: str,
@@ -154,7 +196,10 @@ def record_origin(
     notify: dict[str, Any] | None = None,
 ) -> None:
     """Remember who published a revision, so its verdict can go back to them."""
-    origin = {"board": board, "task_id": task_id, "notify": notify}
+    clean_notify = _clean_notify(notify)
+    clean_board = str(board).strip()[:64] if board else None
+    clean_task = str(task_id).strip()[:128] if task_id else None
+    origin = {"board": clean_board or None, "task_id": clean_task or None, "notify": clean_notify}
     if not any(origin.values()):
         return
     with _locked(cfg):
@@ -786,9 +831,15 @@ def _handle(
                 # transaction; a failed comment rolls the resume back.
                 payload = None if said else comment
                 resumed = _resume_cas(conn, source.id, video_id, kb, payload or "")
-                if not resumed and getattr(conn, "execute", None) is None:
+                if (
+                    not resumed
+                    and getattr(conn, "execute", None) is None
+                    and not getattr(conn, "in_transaction", False)
+                ):
                     # Compatible connectors without raw SQL: re-check the live
                     # card immediately before the host's own guarded unblock.
+                    # Never call the host's transaction-opening helpers while
+                    # the connector reports an open transaction.
                     live = kb.get_task(conn, source.id)
                     if _waits_for(kb, conn, live, video_id) and not payload:
                         kb.add_comment(conn, source.id, AUTHOR, comment)
@@ -811,13 +862,19 @@ def _handle(
             board=board,
         )
         # The card exists from here on; notices are extras and must not repeat it.
-        notify = origin.get("notify")
+        # A subscription is an extra: a bad or rejected notify payload must not
+        # keep the verdict (and the cursor) stuck behind this row forever.
+        notify = _clean_notify(origin.get("notify"))
         if notify:
-            from hermes_cli import kanban_db_notify  # type: ignore
+            try:
+                from hermes_cli import kanban_db_notify  # type: ignore
 
-            # Do not consume the verdict until the publisher is subscribed:
-            # a failure here raises and the row is retried idempotently.
-            kanban_db_notify.add_notify_sub(conn, task_id=task_id, **notify)
+                kanban_db_notify.add_notify_sub(conn, task_id=task_id, **notify)
+            except Exception:
+                log.warning(
+                    "screening-room: could not subscribe %s to notifications for %s",
+                    task_id, origin.get("board"), exc_info=True,
+                )
         for other in {gate_id, source_id} - {"", task_id}:
             target = kb.get_task(conn, other)
             if target is None:

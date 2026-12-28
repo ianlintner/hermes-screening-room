@@ -394,7 +394,8 @@ class ScreeningRoomTests(unittest.TestCase):
         plugin_api = sys.modules["hermes_screening_room_api"]
         app_state = types.SimpleNamespace(auth_required=True)
         request = types.SimpleNamespace(
-            state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state)
+            state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state),
+            client=types.SimpleNamespace(host="127.0.0.1"),
         )
         # CI has no host package installed: stub the module rather than import it.
         fake_host = types.ModuleType("hermes_cli.web_server")
@@ -403,6 +404,60 @@ class ScreeningRoomTests(unittest.TestCase):
             self.assertFalse(plugin_api._owner_admitted(request))
             app_state.auth_required = False
             self.assertTrue(plugin_api._owner_admitted(request))
+
+    def test_ungated_remote_session_peek_is_not_owner_admission(self) -> None:
+        """A `session` value on an ungated deployment is a peek, not proof of the owner."""
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        app_state = types.SimpleNamespace(auth_required=False)
+        # Remote peer presenting a session value on an ungated bind: refused.
+        remote = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=app_state),
+            client=types.SimpleNamespace(host="192.168.50.20"),
+        )
+        self.assertFalse(plugin_api._owner_admitted(remote))
+        # Same session from a loopback peer is the local owner.
+        loopback = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=app_state),
+            client=types.SimpleNamespace(host="127.0.0.1"),
+        )
+        self.assertTrue(plugin_api._owner_admitted(loopback))
+        # No client at all (in-process / test harness) is never assumed to be local.
+        anonymous = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=app_state),
+        )
+        self.assertFalse(plugin_api._owner_admitted(anonymous))
+
+    def test_loopback_token_requires_a_loopback_peer(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        fake_host = types.ModuleType("hermes_cli.web_server")
+        fake_host._has_valid_session_token = lambda req: True
+        app_state = types.SimpleNamespace(auth_required=False)
+        with mock.patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.web_server": fake_host}):
+            remote = types.SimpleNamespace(
+                state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state),
+                client=types.SimpleNamespace(host="10.0.0.5"),
+            )
+            self.assertFalse(plugin_api._owner_admitted(remote))
+            loopback = types.SimpleNamespace(
+                state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state),
+                client=types.SimpleNamespace(host="::1"),
+            )
+            self.assertTrue(plugin_api._owner_admitted(loopback))
+
+    def test_gated_verified_session_is_admitted_even_off_loopback(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        request = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=types.SimpleNamespace(auth_required=True)),
+            client=types.SimpleNamespace(host="192.168.50.20"),
+        )
+        self.assertTrue(plugin_api._owner_admitted(request))
 
     def test_http_review_without_host_state_is_not_owner_admitted(self) -> None:
         """The HTTP edge is the only place that can set host admission."""

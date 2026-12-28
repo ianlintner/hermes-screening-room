@@ -506,23 +506,82 @@ class ReviewEventTests(unittest.TestCase):
         self.review()
         self.assertEqual(len(self.events.process(self.cfg)), 1)
 
-    def test_notify_failure_does_not_consume_the_verdict(self) -> None:
+    def test_notify_failure_does_not_strand_the_verdict(self) -> None:
+        """The follow-up card is the work; a bad notify sub is an extra, not a poison pill."""
         self.events.record_origin(
             self.cfg, self.video_id, board="board", task_id="", notify={"platform": "telegram", "chat_id": "c"}
         )
         self.kb.sub_broken = True
         self.review()
+        with self.assertLogs(self.events.log) as logs:
+            actions = self.events.process(self.cfg)
+        (action,) = actions
+        self.assertEqual(action["action"], "created")
+        self.assertEqual(len(self.kb.tasks), 1)
+        self.assertEqual(len(self.kb.subs), 0)
+        self.assertTrue(any("could not subscribe" in line for line in logs.output))
+        # The cursor advanced past the row: no further retry, no second card.
+        self.assertEqual(self.events.process(self.cfg), [])
+        self.assertEqual(len(self.kb.tasks), 1)
+
+    def test_bad_stored_notify_origin_is_dropped_not_replayed(self) -> None:
+        """A hand-edited or legacy origin file cannot wedge the row forever."""
+        origin_path = self.cfg.data_dir / "review_origins.json"
+        origin_path.parent.mkdir(parents=True, exist_ok=True)
+        origin_path.write_text(
+            json.dumps({self.video_id: {"board": "board", "task_id": "", "notify": {"bogus_key": "x", "platform": "telegram"}}}),
+            encoding="utf-8",
+        )
+        self.review()
+        (action,) = self.events.process(self.cfg)
+        self.assertEqual(action["action"], "created")
+        self.assertEqual(len(self.kb.subs), 0)
+        self.assertEqual(self.events.process(self.cfg), [])
+
+    def test_record_origin_filters_and_bounds_notify(self) -> None:
+        self.events.record_origin(
+            self.cfg, self.video_id, board="board", task_id="t_pub",
+            notify={
+                "platform": "telegram", "chat_id": "c" * 1000, "evil": "x",
+                "delivery_mode": "bogus", "delivery_metadata": {"scope_id": "s", "bad": object()},
+            },
+        )
+        stored = json.loads((self.cfg.data_dir / "review_origins.json").read_text(encoding="utf-8"))[self.video_id]
+        self.assertEqual(set(stored["notify"]), {"platform", "chat_id", "delivery_metadata"})
+        self.assertEqual(len(stored["notify"]["chat_id"]), 256)
+        self.assertEqual(stored["notify"]["delivery_metadata"], {"scope_id": "s"})
+
+    def test_persistent_failure_keeps_the_cursor_and_still_processes_later_rows(self) -> None:
+        """A failing row stays pending and is retried; unrelated later verdicts still run."""
+        self.review()  # row 1: fails on the first attempts
+        self.review(decision="feedback", note="later", client_key="later")  # row 2
+        real_handle = self.events._handle
+
+        def flaky(cfg, table, row, context, skipped):
+            if row["id"] == 1:
+                raise RuntimeError("board unavailable")
+            return real_handle(cfg, table, row, context, skipped)
+
         base = time.time()
-        with self.assertLogs(self.events.log):
-            self.assertEqual(self.events.process(self.cfg), [])
-        self.kb.sub_broken = False
-        with mock.patch.object(self.events.time, "time", return_value=base):
-            self.assertEqual(self.events.process(self.cfg), [])
+        with mock.patch.object(self.events, "_handle", side_effect=flaky), mock.patch.object(
+            self.events.time, "time", return_value=base
+        ):
+            actions = self.events.process(self.cfg)
+            self.assertEqual([a["review_id"] for a in actions], [2])
+            state = self.events._read(self.events._state_path(self.cfg))
+            self.assertIn("reviews:1", state["pending"])
+            self.assertEqual(state["reviews"], 0)  # cursor stays behind the failed row
+            # Within the retry window the failed row is not hammered.
+            with mock.patch.object(self.events, "_handle", side_effect=flaky) as handle:
+                self.events.process(self.cfg)
+                handle.assert_not_called()
         with mock.patch.object(self.events.time, "time", return_value=base + 31):
             (action,) = self.events.process(self.cfg)
-        self.assertEqual(action["action"], "created")
-        self.assertEqual(len(self.kb.subs), 1)
-        self.assertEqual(len(self.kb.tasks), 1)
+        self.assertEqual(action["review_id"], 1)
+        state = self.events._read(self.events._state_path(self.cfg))
+        self.assertEqual(state["pending"], {})
+        self.assertEqual(state["reviews"], 2)
+        self.assertEqual(len(self.kb.tasks), 2)
 
     def test_result_is_visible_to_a_concurrent_request(self) -> None:
         self.review()

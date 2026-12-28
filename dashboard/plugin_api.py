@@ -20,6 +20,7 @@ import asyncio
 import base64
 import importlib
 import importlib.util
+import ipaddress
 import logging
 import os
 from pathlib import Path
@@ -103,6 +104,18 @@ async def _follow_up(events: Any, cfg: Any, table: str, review_id: int) -> dict[
         return None
 
 
+def _is_loopback_peer(request: Request) -> bool:
+    """True only for a connection directly from a loopback address."""
+    client = getattr(request, "client", None)
+    host = str(getattr(client, "host", "") or "")
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _owner_admitted(request: Request) -> bool:
     """Only host-computed authentication can authorize privileged follow-up.
 
@@ -123,15 +136,20 @@ def _owner_admitted(request: Request) -> bool:
             caps = principal.get("capabilities")
         if caps is None or "http:owner" in set(caps):
             return True
-    if getattr(state, "session", None) is not None:
-        # The host sets request.state.session only after middleware has
-        # verified the gated (OAuth) session.
-        return True
-    # A loopback session token is only meaningful in loopback mode. The host
-    # deliberately refuses it on gated/public deployments, so never admit a
-    # privileged review there on the strength of this static token alone.
     app_state = getattr(getattr(request, "app", None), "state", None)
-    if app_state is not None and getattr(app_state, "auth_required", False):
+    gated = bool(app_state is not None and getattr(app_state, "auth_required", False))
+    if getattr(state, "session", None) is not None:
+        # In gated mode the host's middleware verified the session. On an
+        # ungated deployment a session value is only a "signed in" peek and a
+        # deployment can be bound to a non-loopback interface; require an
+        # owner principal (already handled above) or a loopback peer.
+        return gated or _is_loopback_peer(request)
+    if gated:
+        return False
+    # A loopback session token is only meaningful in loopback mode and only
+    # from a loopback peer: the host refuses it on gated deployments, and a
+    # remote client on an ungated deployment must not be treated as the owner.
+    if not _is_loopback_peer(request):
         return False
     try:
         from hermes_cli.web_server import _has_valid_session_token  # type: ignore
