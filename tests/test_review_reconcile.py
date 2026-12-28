@@ -123,6 +123,7 @@ class SqlKanban(types.ModuleType):
             (task_id, kwargs.get("title"), kwargs.get("body"), "ready", kwargs.get("assignee"),
              key, kwargs.get("created_by"), 1),
         )
+        conn.commit()  # real host create_task commits; keep card creation durable
         return task_id
 
     def kanban_home(self):
@@ -175,6 +176,24 @@ class ReconcileTests(_ReconcileBase):
                 (task_id, title, status),
             )
             conn.commit()
+
+    def test_shared_note_comment_is_committed_before_the_cursor_advances(self) -> None:
+        """A connector that leaves INSERTs uncommitted must not lose the note.
+
+        The fake connector's add_comment only appends to a list, so this uses
+        the SQL-backed connector with sqlite's default isolation and verifies
+        the comment survives the connection close that follows _handle.
+        """
+        self.review("feedback", "first note", time_s=1)
+        (first,) = self.events.process(self.cfg)
+        self.assertEqual(first["action"], "created")
+        self.review("feedback", "second note", time_s=2)
+        (second,) = self.events.process(self.cfg)
+        self.assertEqual(second["action"], "commented")
+        self.assertEqual(second["task_id"], first["task_id"])
+        comments = self.sql("SELECT body FROM task_comments WHERE task_id = ?", (first["task_id"],))
+        self.assertTrue(any("second note" in row[0] for row in comments), comments)
+        self.assertEqual(self.events.process(self.cfg), [])
 
     def test_a_verdict_handled_before_the_park_resumes_on_the_next_tick(self) -> None:
         self.make_card("t_pub", status="running")

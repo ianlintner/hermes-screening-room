@@ -731,6 +731,19 @@ def _waits_for(kb: Any, conn: Any, task: Any, video_id: str) -> bool:
     ) and "owner hold" not in str(task.title).lower()
 
 
+def _commit_pending(conn: Any) -> None:
+    """Make board writes durable before the review cursor advances.
+
+    Host ``kanban_db`` helpers commit their own write transactions, but
+    compatible connectors may leave a plain INSERT open under Python's
+    default sqlite isolation. Closing such a connection rolls the write back;
+    since ``process`` advances the cursor immediately after ``_handle``, that
+    would silently lose a comment with no retry.
+    """
+    if conn is not None and callable(getattr(conn, "commit", None)) and getattr(conn, "in_transaction", False):
+        conn.commit()
+
+
 def _comment_in_txn(conn: Any, kb: Any, task_id: str, body: str) -> None:
     """Insert a verdict comment inside the caller's BEGIN IMMEDIATE.
 
@@ -1169,6 +1182,7 @@ def _handle(
                 c.author == AUTHOR and note_marker in c.body for c in kb.list_comments(conn, existing)
             ):
                 kb.add_comment(conn, existing, AUTHOR, note_body)
+                _commit_pending(conn)
             return {**done, "task_id": existing, "action": "commented"}
 
         task_id = kb.create_task(
