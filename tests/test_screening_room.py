@@ -352,14 +352,12 @@ class ScreeningRoomTests(unittest.TestCase):
         request = types.SimpleNamespace(
             state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state)
         )
-        with mock.patch(
-            "hermes_cli.web_server._has_valid_session_token", return_value=True, create=True
-        ):
+        # CI has no host package installed: stub the module rather than import it.
+        fake_host = types.ModuleType("hermes_cli.web_server")
+        fake_host._has_valid_session_token = lambda req: True
+        with mock.patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.web_server": fake_host}):
             self.assertFalse(plugin_api._owner_admitted(request))
-        app_state.auth_required = False
-        with mock.patch(
-            "hermes_cli.web_server._has_valid_session_token", return_value=True, create=True
-        ):
+            app_state.auth_required = False
             self.assertTrue(plugin_api._owner_admitted(request))
 
     def test_http_review_without_host_state_is_not_owner_admitted(self) -> None:
@@ -378,11 +376,17 @@ class ScreeningRoomTests(unittest.TestCase):
         app = FastAPI()
         app.include_router(api.router, prefix="/api/plugins/screening-room")
         client = TestClient(app)
+        from screening_room import catalog as catalog_mod
+
+        (_, (_, meta)), = [
+            item for item in catalog_mod.scan_catalog(cfg).items() if item[0] == published["video_id"]
+        ]
         with mock.patch.object(api, "_cfg", return_value=cfg), mock.patch.object(api, "_owner_admitted", return_value=False):
             response = client.post(
                 "/api/plugins/screening-room/reviews",
                 json={
                     "video_id": published["video_id"], "version": published["version"],
+                    "fingerprint": meta["fingerprint"],
                     "decision": "approved", "reviewer": "random viewer",
                 },
             )

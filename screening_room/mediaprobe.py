@@ -245,17 +245,20 @@ def probe_fd(fd: int, path: Path, info: os.stat_result) -> dict[str, Any]:
     return dict(result)
 
 
-def fingerprint_fd(fd: int, path: Path, info: os.stat_result) -> str:
+def fingerprint_fd(fd: int, path: Path, info: os.stat_result, *, fresh: bool = False) -> str:
     """Identify what an open file holds from evenly spaced samples of it, or ``""``.
 
     Tells two files of the same size and date apart without reading either in
-    full. A small file is read whole.
+    full. A small file is read whole. ``fresh=True`` skips the cache: the scan
+    cached this identity's fingerprint, a later re-check must see new bytes
+    written in place under the same inode, size and date.
     """
     key = _identity(path, info)
-    with _cache_lock:
-        cached = _prints.get(key)
-    if cached is not None:
-        return cached
+    if not fresh:
+        with _cache_lock:
+            cached = _prints.get(key)
+        if cached is not None:
+            return cached
     size = info.st_size
     digest = hashlib.sha256(str(size).encode("ascii"))
     if size <= _PRINT_SAMPLES * _PRINT_SAMPLE_BYTES:

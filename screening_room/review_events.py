@@ -29,7 +29,7 @@ import sqlite3
 import time
 from typing import Any, Iterator
 
-from . import catalog, kanban_sync, reviews
+from . import catalog, kanban_sync, mediaprobe, reviews
 
 try:  # POSIX only; elsewhere the card idempotency key still prevents duplicates.
     import fcntl
@@ -588,6 +588,29 @@ def _mentions_project(title: str, body: str, key: str, project_id: str) -> bool:
     return any(needle in str(text).lower() for text in (key, body, title))
 
 
+def _reviewed_on_disk(path: Path, root: Path, meta: dict[str, Any]) -> bool:
+    """Re-hash the file now: a verdict only ever covers the bytes it named.
+
+    The batch catalog's ``fingerprint`` is a sample digest cached by inode, so
+    a same-size/same-mtime replacement *before* the scan would look identical
+    (main carries ``reviewed_files`` for that case). A file changed *after*
+    the scan, or replaced by a different inode, must not inherit a verdict
+    either, so this reads the descriptor freshly.
+    """
+    fd = kanban_sync.open_contained(path, root)
+    if fd is None:
+        return False
+    try:
+        info = os.fstat(fd)
+        now = mediaprobe.fingerprint_fd(fd, path, info, fresh=True)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    expected = str(meta.get("fingerprint") or "")
+    return bool(now and expected and now == expected)
+
+
 def _handle(
     cfg: Any, table: str, row: dict[str, Any], context: dict[str, Any], skipped: list[str]
 ) -> dict[str, Any] | None:
@@ -604,11 +627,13 @@ def _handle(
         if media is None:
             raise RuntimeError(f"asset {video_id} cannot be resolved yet")  # retry, do not consume
         path, meta = media
-        # Re-read the bytes now: a file can change after the batch scan, and a
-        # same-size/mtime-preserving replacement must never inherit a verdict.
-        actual = catalog._content_version(path)
-        if actual != str(meta.get("version") or "") or actual != str(row.get("version") or ""):
+        # The verdict must name the exact revision the reviewer saw. A file
+        # replaced since (even with the same size and date) gets a new version
+        # from the catalog; a verdict on the old bytes never activates it.
+        if str(meta.get("version") or "") != str(row.get("version") or ""):
             return None  # the verdict does not cover the bytes on disk
+        if not _reviewed_on_disk(path, cfg.library_root, meta):
+            return None  # bytes changed after the scan; do not activate
         project_id, episode_id = meta["project_id"], meta["episode_id"]
     else:
         project_id, episode_id = row["project_id"], row["episode_id"]

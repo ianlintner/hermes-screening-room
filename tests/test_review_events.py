@@ -118,6 +118,7 @@ class ReviewEventTests(unittest.TestCase):
         )
         (self.video_id, (_, meta)), = catalog.scan_catalog(self.cfg).items()
         self.version = meta["version"]
+        self.fingerprint = meta["fingerprint"]
         self.meta = meta
         self.kb = FakeKanban()
         self.kb._home = str(root)
@@ -271,6 +272,7 @@ class ReviewEventTests(unittest.TestCase):
                 "/api/plugins/screening-room/reviews",
                 json={
                     "video_id": self.video_id, "version": self.version,
+                    "fingerprint": self.fingerprint,
                     "decision": "approved", "reviewer": "anyone",
                     "source": "owner-admitted",  # forged provenance, not a credential
                 },
