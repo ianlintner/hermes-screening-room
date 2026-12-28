@@ -316,6 +316,38 @@ class ReviewEventTests(unittest.TestCase):
         self.review(note="Another", reviewer="someone else")
         self.assertEqual(len(self.events.process(self.cfg)), 1)
 
+    def test_timeline_notes_on_one_revision_share_a_card(self) -> None:
+        self.review("feedback", "Tighten the open", time_s=12)
+        (first,) = self.events.process(self.cfg)
+        self.assertEqual(first["action"], "created")
+        self.review("feedback", "Hold the last beat", time_s=34)
+        (second,) = self.events.process(self.cfg)
+        self.assertEqual(second["action"], "commented")
+        self.assertEqual(second["task_id"], first["task_id"])
+        self.assertEqual(len(self.kb.tasks), 1)
+        comments = self.kb.list_comments(None, first["task_id"])
+        self.assertTrue(any("Hold the last beat" in c.body for c in comments))
+        self.assertIn("Tighten the open", self.kb.tasks[first["task_id"]].body)
+
+        # A note on another revision is a different subject: its own card.
+        from screening_room import catalog
+
+        (self.cfg.library_root / "projects/show/episodes/ep1/assets/second.mp4").write_bytes(b"y" * 2048)
+        scanned = catalog.scan_catalog(self.cfg)
+        other_id, (_, other_meta) = next(item for item in scanned.items() if item[0] != self.video_id)
+        self.reviews.add_review(
+            self.cfg.reviews_db, video_id=other_id, version=other_meta["version"],
+            decision="feedback", note="New cut", reviewer="owner", time_s=5,
+            source="hermes-ui", host_admitted=True,
+        )
+        (other,) = self.events.process(self.cfg)
+        self.assertEqual(other["action"], "created")
+        self.assertNotEqual(other["task_id"], first["task_id"])
+        self.assertEqual(len(self.kb.tasks), 2)
+        # Replays do not duplicate the note on the shared card.
+        self.assertEqual(self.events.process(self.cfg), [])
+        self.assertEqual(len(self.kb.list_comments(None, first["task_id"])), 1)
+
     def publisher(self, reason: str, title: str = "Cut", status: str = "scheduled", cfg=None) -> str:
         self.kb.card("t_pub", status, title=title)
         self.kb.reasons["t_pub"] = reason

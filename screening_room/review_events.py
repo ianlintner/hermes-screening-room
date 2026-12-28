@@ -302,6 +302,45 @@ def _key(cfg: Any, table: str, row: dict[str, Any]) -> str:
     return f"{table}:{row['id']}"
 
 
+def _note_card_key(cfg: Any, table: str, row: dict[str, Any], board: str) -> str:
+    """The shared follow-up card key for timeline notes on one revision.
+
+    A note saved from the timeline is a review row with note text; its
+    timecode is optional (the playhead may be at zero or unset). Several of
+    them on the same cut revision must be collected on one card, not one card
+    per keystroke; a different revision (another video id or another version)
+    is a different subject and gets its own card. Rows without note text are
+    plain verdicts and keep their own per-verdict card.
+    """
+    if table != "reviews" or str(row.get("decision") or "") != "feedback" or not str(row.get("note") or "").strip():
+        return ""
+    video_id = str(row.get("video_id") or "").strip()
+    version = str(row.get("version") or "").strip()
+    if not video_id or not version:
+        return ""
+    return f"screening:{_namespace(cfg)}:{board}:notes:{video_id}:{version}"
+
+
+def _card_by_key(conn: Any, kb: Any, key: str) -> str:
+    """Find the live follow-up card already carrying this idempotency key."""
+    if callable(getattr(conn, "execute", None)):
+        try:
+            row = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ? AND status != 'archived' "
+                "ORDER BY created_at DESC LIMIT 1", (key,),
+            ).fetchone()
+            return str(row["id"]) if row is not None else ""
+        except sqlite3.Error:
+            return ""
+    for task in getattr(kb, "tasks", {}).values():
+        if (
+            str(getattr(task, "idempotency_key", "") or "") == key
+            and str(getattr(task, "status", "") or "").lower() != "archived"
+        ):
+            return str(getattr(task, "id", "") or "")
+    return ""
+
+
 def _remember(state: dict[str, Any], key: str, action: dict[str, Any] | None) -> None:
     """Persist a verdict's outcome forever; never re-emit an action on replay.
 
@@ -386,7 +425,7 @@ def process(cfg: Any) -> list[dict[str, Any]]:
                     # twice; only a not-yet-reported action may be returned.
                     handled = state.get("handled") if isinstance(state.get("handled"), dict) else {}
                     action = handled.get(key) if isinstance(handled.get(key), dict) else None
-                    if action and action.get("action") in ("created", "resumed"):
+                    if action and action.get("action") in ("created", "commented", "resumed"):
                         stale = False
                         if action.get("action") == "resumed" and action.get("task_id"):
                             # A replayed resume is only news while the card is
@@ -503,7 +542,7 @@ def _reconcile_waits(
         latest_key: str | None = None
         latest_row: dict[str, Any] | None = None
         for key, action in handled.items():
-            if not isinstance(action, dict) or action.get("action") != "created":
+            if not isinstance(action, dict) or action.get("action") not in ("created", "commented"):
                 continue
             if action.get("table") != "reviews" or action.get("board") != board:
                 continue
@@ -1117,6 +1156,21 @@ def _handle(
                 if resumed:
                     return {**done, "task_id": source.id, "action": "resumed"}
 
+        note_key = _note_card_key(cfg, table, row, board)
+        card_key = note_key or f"screening:{_namespace(cfg)}:{table}:{row['id']}"
+        existing = _card_by_key(conn, kb, card_key)
+        if existing:
+            # Notes on this revision already have a card: append this note there
+            # instead of opening a second one. The marker is per ledger row, so a
+            # replay cannot add the same note twice.
+            note_marker = f"Timeline note ({key}) added to this card."
+            note_body = f"{facts}\n\n{LIMITS}\n{note_marker}"
+            if not any(
+                c.author == AUTHOR and note_marker in c.body for c in kb.list_comments(conn, existing)
+            ):
+                kb.add_comment(conn, existing, AUTHOR, note_body)
+            return {**done, "task_id": existing, "action": "commented"}
+
         task_id = kb.create_task(
             conn,
             title=_safe_text(f"[{episode_id.upper()}] {verdict}: {label}", 200),
@@ -1125,7 +1179,7 @@ def _handle(
             created_by=AUTHOR,
             # Namespaced so two ledgers cannot reuse a card; the legacy key is
             # still checked by the host when it deduplicates submissions.
-            idempotency_key=f"screening:{_namespace(cfg)}:{table}:{row['id']}",
+            idempotency_key=card_key,
             board=board,
             # Inherit the publisher card's durable session and notification
             # subscriptions inside the host's create transaction.

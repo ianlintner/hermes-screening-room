@@ -9,6 +9,7 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 from typing import Any, Callable, Iterator
 
 from . import catalog, kanban_sync
@@ -27,6 +28,80 @@ def _safe_stem(raw: str) -> str:
 
 LOCK_NAME = ".publish.lock"
 LOCK_WAIT_S = 30.0
+RECLAIM_NAME = ".publish.reclaim"
+LOCK_MAX_BYTES = 4096
+
+
+def _pid_alive(pid: Any) -> bool:
+    """Whether the process recorded in a lock file still exists."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False  # unreadable/unknown owner: never trusted as live
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # another user's process exists but may not be signalled
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _read_lock(lock: Path) -> tuple[str, dict[str, Any]]:
+    """Return (raw text, parsed owner) for a lock file, tolerating corruption."""
+    try:
+        raw = lock.read_bytes()[:LOCK_MAX_BYTES].decode("utf-8", "replace")
+    except OSError:
+        return "", {}
+    try:
+        owner = json.loads(raw)
+    except ValueError:
+        owner = {}
+    return raw, owner if isinstance(owner, dict) else {}
+
+
+def _create_lock(lock: Path, payload: str) -> bool:
+    """Atomically claim the lock file; never overwrite another publisher's claim."""
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except (FileExistsError, PermissionError):
+        return False
+    try:
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
+
+
+def _claim_reclaim(directory: Path) -> Path | None:
+    """Only one publisher may reclaim a stale lock at a time."""
+    claim = directory / RECLAIM_NAME
+    payload = f"{os.getpid()} {uuid.uuid4().hex}\n"
+    try:
+        fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except (FileExistsError, PermissionError):
+        # A dead reclaimer must not wedge the folder forever either.
+        stale, _ = _read_lock(claim)
+        parts = stale.split()
+        if not parts or _pid_alive(parts[0]):
+            return None
+        try:
+            os.unlink(claim)
+        except OSError:
+            return None
+        try:
+            fd = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except (FileExistsError, PermissionError):
+            return None
+    try:
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        os.close(fd)
+    return claim
 
 
 @contextmanager
@@ -36,6 +111,13 @@ def _one_at_a_time(directory: Path) -> Iterator[None]:
     The folder itself is locked, so nothing is left behind. Where folders
     cannot be locked (Windows, some network drives) a lock file takes its
     place; publishing never goes on without one of the two.
+
+    The fallback lock records its owning pid and a unique token. A live owner
+    is waited for; a dead one is reclaimed under an exclusive reclaim claim,
+    with an atomic O_EXCL create as the final lock acquisition. A crash can
+    therefore never leave a lock that waits 30 s on every later publish, and
+    two publishers can never both hold the lock — even if both see a stale
+    file and race to replace it.
     """
     fd = -1
     try:
@@ -55,21 +137,58 @@ def _one_at_a_time(directory: Path) -> Iterator[None]:
         return
 
     lock = directory / LOCK_NAME
+    token = uuid.uuid4().hex
+    payload = json.dumps({"pid": os.getpid(), "token": token}) + "\n"
     deadline = time.monotonic() + LOCK_WAIT_S
     while True:
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        if _create_lock(lock, payload):
             break
-        except (FileExistsError, PermissionError) as exc:  # Windows: also while it is being deleted
+        raw, owner = _read_lock(lock)
+        if _pid_alive(owner.get("pid")):
             if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"Another publish holds {lock}. If none is running, delete that file and try again."
-                ) from exc
+                )
             time.sleep(0.05)
+            continue
+        # The recorded owner is gone (or the file is corrupt). Reclaim under
+        # a second atomic claim so only one publisher can remove the old file.
+        claim = _claim_reclaim(directory)
+        if claim is None:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Another publisher is reclaiming {lock}. Try again shortly."
+                )
+            time.sleep(0.05)
+            continue
+        try:
+            current, current_owner = _read_lock(lock)
+            if current != raw or _pid_alive(current_owner.get("pid")):
+                continue  # another publisher took over; re-check from the top
+            try:
+                lock.unlink()
+            except FileNotFoundError:
+                pass
+            if _create_lock(lock, payload):
+                break
+        finally:
+            try:
+                claim.unlink()
+            except OSError:
+                pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Another publish holds {lock}. If none is running, delete that file and try again."
+            )
     try:
         yield
     finally:
-        os.unlink(lock)
+        current, owner = _read_lock(lock)
+        if owner.get("token") == token and owner.get("pid") == os.getpid():
+            try:
+                lock.unlink()
+            except FileNotFoundError:
+                pass
 
 
 def _record(root: Path, dest_dir: Path, dest_name: str, changes: dict[str, str]) -> Callable[[], None]:

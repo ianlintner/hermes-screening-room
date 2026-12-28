@@ -17,8 +17,6 @@ import struct
 import threading
 from typing import Any
 
-from . import kanban_sync
-
 PROBE_SUFFIXES = frozenset((".mp4", ".m4v", ".mov", ".m4a"))
 
 _MAX_TOP_LEVEL_BOXES = 4096
@@ -203,19 +201,6 @@ def _parse(reader: _Reader) -> dict[str, Any]:
     result["has_video"] = has_video
     result["has_audio"] = has_audio
     return result
-
-
-def probe_media(path: Path) -> dict[str, Any]:
-    """``probe_fd`` for one file by name, wherever it is."""
-    fd = kanban_sync.open_contained(path, path.parent)
-    if fd is None:
-        return {}
-    try:
-        return probe_fd(fd, path, os.fstat(fd))
-    except OSError:
-        return {}
-    finally:
-        os.close(fd)
 
 
 def probe_fd(fd: int, path: Path, info: os.stat_result) -> dict[str, Any]:
