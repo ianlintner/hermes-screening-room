@@ -283,12 +283,12 @@
   function useMediaUrl(rev) {
     const [state, setState] = useState({ key: null, url: null, error: "" });
     const [allowed, setAllowed] = useState([]); // the large files that were asked for
-    const key = rev ? rev.id + ":" + (rev.version || "") : null;
+    const key = rev ? fileKey(rev) : null;
     const waiting = Boolean(rev) && needsHeader() && !allowed.includes(key) && (rev.size || 0) > AUTO_LOAD_BYTES;
     useEffect(() => {
       if (!rev || waiting) return undefined;
       const base = window.__HERMES_BASE_PATH__ || "";
-      const path = withProfile(API_BASE + "/media/" + encodeURIComponent(rev.id) + "?rev=" + encodeURIComponent(rev.version || ""));
+      const path = mediaPath(rev);
       if (!needsHeader()) {
         setState({ key: key, url: base + path, error: "" });
         return undefined;
@@ -318,36 +318,46 @@
     return { url: own.url, error: own.error, load: waiting ? () => setAllowed((keys) => keys.concat(key)) : null };
   }
 
+  // One revision as one file on disk. Date and size (the version) can survive a
+  // file being replaced; the fingerprint of its content does not.
+  const fileKey = (rev) => (rev ? rev.id + ":" + (rev.version || "") + ":" + (rev.fingerprint || "") : "");
+  const mediaPath = (rev) => withProfile(API_BASE + "/media/" + encodeURIComponent(rev.id) + "?rev=" + encodeURIComponent(rev.version || "") + "&file=" + encodeURIComponent(rev.fingerprint || ""));
+
   const NO_DRAFT = { note: "", stamp: null };
-  const stampOf = (seconds) => Math.round(seconds * 1000) / 1000;
+  // Never later than the moment itself, so a stamp cannot slip into the next part.
+  const stampOf = (seconds) => Math.floor(seconds * 1000 + 0.01) / 1000;
 
   // Unsaved text and its time stamp, kept with the file (or episode) they are
-  // about: a draft waits there while another one is open, and a save clears
-  // only the draft it sent, not what was typed since.
+  // about. Outside the page, so a draft is still there after visiting another tab.
+  let drafts = {};
   function useDraft(key) {
-    const [drafts, setDrafts] = useState({});
+    const redraw = useState(0)[1];
     const open = useRef(key);
     open.current = key;
-    const edit = (change) => setDrafts((all) => Object.assign({}, all, { [key]: Object.assign({}, all[key] || NO_DRAFT, change) }));
+    const put = (at, draft) => {
+      const next = Object.assign({}, drafts);
+      if (draft && (draft.note || draft.stamp !== null)) next[at] = draft;
+      else delete next[at];
+      drafts = next;
+      redraw((n) => n + 1);
+    };
+    const edit = (change) => put(key, Object.assign({}, drafts[key] || NO_DRAFT, change));
     return Object.assign({}, drafts[key] || NO_DRAFT, {
       key: key,
       isOpen: (at) => open.current === at,
       setNote: (note) => edit({ note: note }),
       setStamp: (stamp) => edit({ stamp: stamp }),
-      saved: (at, sent) => setDrafts((all) => {
-        const now = all[at];
-        if (!now || now.note.trim() !== sent.note || now.stamp !== sent.stamp) return all;
-        const next = Object.assign({}, all);
-        delete next[at];
-        return next;
-      }),
+      // A save clears only the draft it sent, not what was typed since.
+      saved: (at, sent) => {
+        const now = drafts[at];
+        if (now && now.note.trim() === sent.note && now.stamp === sent.stamp) put(at, null);
+      },
       // The words may still apply to the file that took this one's place; the moment does not.
-      carryTo: (to) => setDrafts((all) => {
-        const next = Object.assign({}, all);
-        delete next[key];
-        if (all[key] && all[key].note) next[to] = { note: all[key].note, stamp: null };
-        return next;
-      }),
+      carryTo: (to) => {
+        const draft = drafts[key];
+        put(key, null);
+        if (draft && draft.note) put(to, { note: draft.note, stamp: null });
+      },
     });
   }
 
@@ -363,7 +373,7 @@
           : media.error ? "Could not load this file: " + media.error : "Loading media…"
       );
     }
-    const common = { key: rev.id + ":" + rev.version, ref: props.mediaRef, src: media.url, controls: true, preload: "metadata", onTimeUpdate: props.onTime, onSeeked: props.onTime };
+    const common = { key: fileKey(rev), ref: props.mediaRef, src: media.url, controls: true, preload: "metadata", onTimeUpdate: props.onTime, onSeeked: props.onTime };
     return e(
       "div",
       { className: "hsr-media-stage", "data-media": rev.media_type },
@@ -377,7 +387,7 @@
 
   // Behind a sign-in the browser downloads the link itself; on loopback the bytes are fetched first.
   async function saveFile(rev) {
-    const path = withProfile(API_BASE + "/media/" + encodeURIComponent(rev.id) + "?rev=" + encodeURIComponent(rev.version || ""));
+    const path = mediaPath(rev);
     const link = document.createElement("a");
     link.download = rev.filename;
     if (!needsHeader()) {
@@ -409,7 +419,10 @@
     const pendingSeek = useRef(null);
     const scope = props.projectId + "/" + props.episodeId;
     const shown = useRef(null);
-    const wanted = useRef(null);
+    const turn = useRef(0); // moves on with every switch, so an answer asked for before one is dropped
+    const lastClipTime = useRef(null);
+    const [slotEnded, setSlotEnded] = useState(false);
+    const cutKey = (view) => (view && view.cut ? fileKey({ id: view.cut.video_id, version: view.cut.version, fingerprint: view.cut.fingerprint }) : "");
 
     const read = (video) => apiFetch(
       "/timeline?project=" + encodeURIComponent(props.projectId) + "&episode=" + encodeURIComponent(props.episodeId) +
@@ -424,44 +437,49 @@
       setOffer(main && next.cut && main.video_id !== next.cut.video_id
         ? { label: main.title + " " + main.revision + " is the current cut.", action: "Open " + main.revision, video: main.video_id }
         : null);
-      const same = before && before.scope === scope && before.cut && next.cut && before.cut.video_id === next.cut.video_id && before.cut.version === next.cut.version;
-      if (same) return;
+      if (before && before.scope === scope && cutKey(before) === cutKey(next)) return;
+      turn.current += 1;
       setClip(null);
       setTime(0);
       setLength(0);
       pendingSeek.current = null;
     };
     const accept = () => {
+      turn.current += 1;
       if (offer.view) return show(offer.view);
-      const at = scope;
-      read(offer.video).then((view) => { if (wanted.current === at) show(view); }).catch(() => {});
+      const mine = turn.current;
+      read(offer.video).then((view) => { if (turn.current === mine) show(view); }).catch(() => {});
     };
 
     // The player stays on the file it opened. Another one is offered, never swapped in.
     useEffect(() => {
-      let live = true;
-      wanted.current = scope;
-      const held = shown.current && shown.current.scope === scope ? shown.current.cut : null;
+      let mounted = true;
+      const mine = turn.current;
+      const current = () => mounted && turn.current === mine;
+      const heldView = shown.current && shown.current.scope === scope ? shown.current : null;
+      const held = heldView && heldView.cut;
       read(held && held.video_id)
         .then((view) => {
-          if (!live) return;
-          if (held && view.cut && view.cut.version !== held.version) {
+          if (!current()) return;
+          if (held && view.cut && cutKey(view) !== cutKey(heldView)) {
             setOffer({ label: held.revision + " was replaced on disk.", action: "Load the new file", view: view });
           } else show(view);
         })
         .catch(async () => {
-          if (!live) return;
+          if (!current()) return;
           if (!held) { if (!shown.current || shown.current.scope !== scope) show({ parts: [] }); return; }
           // A failed refresh keeps the player that is on screen. If the revision itself is gone, say so.
           try {
             const view = await read();
-            if (live && view.cut && view.cut.video_id !== held.video_id) {
+            if (current() && view.cut && view.cut.video_id !== held.video_id) {
               setOffer({ label: held.revision + " is no longer in the library.", action: "Open " + view.cut.revision, view: view });
             }
           } catch { /* the next refresh tries again */ }
         });
-      return () => { live = false; };
+      return () => { mounted = false; };
     }, [scope, props.refreshKey]);
+    // Another episode: whatever was asked for this one is no longer wanted.
+    useEffect(() => () => { turn.current += 1; }, [scope]);
 
     if (!data || data.scope !== scope || !data.cut) return null;
     const total = data.duration_s || length;
@@ -480,7 +498,21 @@
     };
     const playClip = (part) => {
       if (mediaRef.current) mediaRef.current.pause();
+      lastClipTime.current = null;
+      setSlotEnded(false);
       setClip(part);
+    };
+    // The cut leaves a clip at the end of its slot, so playback stops there. Playing on shows the rest.
+    const onClipTime = (ev) => {
+      const el = ev.currentTarget;
+      const slot = endOf(clip) - clip.start_s;
+      const last = lastClipTime.current;
+      lastClipTime.current = el.currentTime;
+      if (el.currentTime < slot) return setSlotEnded(false);
+      if (el.paused || el.duration <= slot + 0.2) return;
+      const reached = last !== null && last < slot && el.currentTime - last < 1;
+      if (reached) el.pause();
+      setSlotEnded(reached);
     };
     const onTime = (ev) => { if (!clip) setTime(ev.currentTarget.currentTime); };
     const onReady = (ev) => {
@@ -491,7 +523,7 @@
         pendingSeek.current = null;
       }
     };
-    const cutRev = { id: data.cut.video_id, version: data.cut.version, media_type: data.cut.media_type, size: data.cut.size, filename: data.cut.filename };
+    const cutRev = { id: data.cut.video_id, version: data.cut.version, fingerprint: data.cut.fingerprint, media_type: data.cut.media_type, size: data.cut.size, filename: data.cut.filename };
     const clipRev = clip ? clip.clip.revisions.find((rev) => rev.is_latest) || clip.clip.revisions[0] : null;
 
     return e(
@@ -510,7 +542,8 @@
         : null,
       // The cut stays loaded behind a clip: it can be hundreds of megabytes.
       e("div", { hidden: Boolean(clip) }, e(MediaStage, { rev: cutRev, mediaRef: mediaRef, onTime: onTime, onReady: onReady })),
-      clipRev ? e(MediaStage, { rev: clipRev, onReady: startPlaying }) : null,
+      clipRev ? e(MediaStage, { rev: clipRev, onReady: startPlaying, onTime: onClipTime }) : null,
+      clip && slotEnded ? e("div", { className: "hsr-meta-row", role: "status" }, "The cut leaves this clip here. Play on for the rest.") : null,
       // Without a length there is no axis to draw on; the player supplies one once it loads.
       total ? e(
         "div",
@@ -967,7 +1000,7 @@
     const reviewerTouched = useRef(false);
     const reviewsFor = useRef(null);
     const pendingJump = useRef(null); // { key, time }: a history stamp on a file still loading
-    // The file the review form is about: { id, version }.
+    // The file the review form is about: { id, file }.
     const [subject, setSubject] = useState(null);
 
     // Stable on purpose: depending on the reviewer re-read the whole library on every keystroke.
@@ -1098,9 +1131,9 @@
       if (activeAsset) loadReviews(activeAsset);
     }, [activeAsset, loadReviews]);
 
-    const revKey = activeRev ? activeRev.id + ":" + activeRev.version : "";
+    const revKey = fileKey(activeRev);
     const draft = useDraft(
-      activeRev ? activeRev.id + ":" + (subject && subject.id === activeRev.id ? subject.version : activeRev.version)
+      activeRev ? (subject && subject.id === activeRev.id ? subject.file : revKey)
         : activeEpisode ? "episode:" + activeEpisode.project_id + "/" + activeEpisode.episode_id : ""
     );
     const note = draft.note;
@@ -1110,10 +1143,10 @@
 
     useEffect(() => {
       if (!activeRev || (subject && subject.id === activeRev.id)) return;
-      setSubject({ id: activeRev.id, version: activeRev.version });
+      setSubject({ id: activeRev.id, file: revKey });
     }, [activeRev, subject]);
     // The same revision was overwritten on disk since it was opened.
-    const replaced = Boolean(activeRev && subject && subject.id === activeRev.id && subject.version !== activeRev.version);
+    const replaced = Boolean(activeRev && subject && subject.id === activeRev.id && subject.file !== revKey);
 
     // A stamp is a moment in the file it was made on, not in whichever revision is open.
     const reviewedRev = (row) => ((activeAsset && activeAsset.revisions) || []).find((rev) => rev.id === row.video_id && rev.version === row.version) || null;
@@ -1128,7 +1161,7 @@
         playFrom(mediaRef.current, Number(row.time_s));
         return;
       }
-      pendingJump.current = { key: rev.id + ":" + rev.version, time: Number(row.time_s) };
+      pendingJump.current = { key: fileKey(rev), time: Number(row.time_s) };
       setSelectedVideoId(rev.id);
     };
     const onReviewMediaReady = (ev) => {
@@ -1154,6 +1187,7 @@
           body: {
             video_id: activeRev.id,
             version: activeRev.version,
+            fingerprint: activeRev.fingerprint,
             decision: decision,
             note: sent.note,
             time_s: sent.stamp,
@@ -1351,7 +1385,7 @@
                     "div",
                     { className: "hsr-form-error", role: "alert" },
                     activeRev.revision + " was replaced on disk after you opened it. Watch the new file before you review it. ",
-                    e("button", { type: "button", className: "hsr-link", onClick: () => { draft.carryTo(revKey); setSubject({ id: activeRev.id, version: activeRev.version }); } }, "Review the new file")
+                    e("button", { type: "button", className: "hsr-link", onClick: () => { draft.carryTo(revKey); setSubject({ id: activeRev.id, file: revKey }); } }, "Review the new file")
                   )
                 : null,
               e(

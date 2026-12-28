@@ -19,13 +19,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import logging
+import os
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024
@@ -92,6 +94,7 @@ class _EventHub:
 
 _hub = _EventHub()
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _CHUNK_SIZE = 1024 * 256
@@ -386,6 +389,7 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     cfg = _cfg()
     video_id = str(body.get("video_id") or "").strip()
     version = str(body.get("version") or "").strip()
+    fingerprint = str(body.get("fingerprint") or "").strip()
     if not video_id:
         raise HTTPException(status_code=400, detail="video_id is required")
 
@@ -394,11 +398,14 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if not item:
         raise HTTPException(status_code=404, detail="Media asset revision not found")
     _, meta = item
-    if version and version != meta["version"]:
+    if (version and version != meta["version"]) or (fingerprint and fingerprint != meta["fingerprint"]):
         raise HTTPException(
             status_code=409,
             detail="Media file changed on disk; reload before submitting review.",
         )
+    # Another file can have the same date and size, so both have to be named.
+    if not version or not fingerprint:
+        raise HTTPException(status_code=400, detail="version and fingerprint of the watched file are required; reload Screening Room")
 
     try:
         reviews_mod.validate_review_payload(
@@ -516,10 +523,14 @@ async def get_media_data_url(
         raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
     if meta["media_type"] != "image":
         raise HTTPException(status_code=400, detail="media-data endpoint is for image assets only")
-    size = path.stat().st_size
-    if size > MAX_IMAGE_DATA_URL_BYTES:
+    if meta["size"] > MAX_IMAGE_DATA_URL_BYTES:
         raise HTTPException(status_code=413, detail="Image exceeds 16 MB inline preview limit")
-    raw = await asyncio.to_thread(path.read_bytes)
+
+    def read() -> bytes:
+        with _open_media(cfg, path, meta) as handle:
+            return handle.read(MAX_IMAGE_DATA_URL_BYTES)
+
+    raw = await asyncio.to_thread(read)
     b64 = base64.b64encode(raw).decode("ascii")
     return {
         "video_id": video_id,
@@ -528,11 +539,26 @@ async def get_media_data_url(
     }
 
 
+def _open_media(cfg: Any, path: Path, meta: dict[str, Any]) -> BinaryIO:
+    """Open the exact file the catalog described, wherever its name points by now."""
+    _, _, kanban_mod, catalog_mod = _load_core()
+    fd = kanban_mod.open_contained(path, cfg.library_root)
+    if fd is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    if catalog_mod.mediaprobe.fingerprint_fd(fd, path, os.fstat(fd)) != meta["fingerprint"]:
+        os.close(fd)
+        raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
+    handle = os.fdopen(fd, "rb")
+    handle.seek(0)
+    return handle
+
+
 @router.get("/media/{video_id}")
 async def stream_media(
     video_id: str,
     request: Request,
     rev: str | None = Query(default=None),
+    file: str | None = Query(default=None),
     download: bool = Query(default=False),
 ):
     """Stream media with HTTP 206 Range support for video/audio scrubbing in Web UI."""
@@ -543,26 +569,30 @@ async def stream_media(
     if not item:
         raise HTTPException(status_code=404, detail="Media not found")
     path, meta = item
-    if rev and rev != meta["version"]:
+    if (rev and rev != meta["version"]) or (file and file != meta["fingerprint"]):
         raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
 
     mime = meta["mime_type"]
     disposition = _content_disposition(
         meta["filename"], "attachment" if download else "inline"
     )
-    file_size = path.stat().st_size
-    range_header = request.headers.get("range")
+    file_size = meta["size"]
 
+    def send(handle: BinaryIO, start: int, length: int) -> Iterator[bytes]:
+        with handle:
+            handle.seek(start)
+            while length > 0:
+                chunk = handle.read(min(_CHUNK_SIZE, length))
+                if not chunk:
+                    break
+                length -= len(chunk)
+                yield chunk
+
+    headers = {"Accept-Ranges": "bytes", "Content-Disposition": disposition, "Cache-Control": "no-store"}
+    range_header = request.headers.get("range")
     if not range_header:
-        return FileResponse(
-            path,
-            media_type=mime,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Disposition": disposition,
-                "Cache-Control": "no-store",
-            },
-        )
+        handle = await asyncio.to_thread(_open_media, cfg, path, meta)
+        return StreamingResponse(send(handle, 0, file_size), media_type=mime, headers={**headers, "Content-Length": str(file_size)})
 
     m = _RANGE_RE.match(range_header.strip())
     if not m:
@@ -589,28 +619,12 @@ async def stream_media(
     end = min(end, file_size - 1)
     content_length = end - start + 1
 
-    def _iter_file():
-        with open(path, "rb") as fh:
-            fh.seek(start)
-            remaining = content_length
-            while remaining > 0:
-                chunk = fh.read(min(_CHUNK_SIZE, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-
+    handle = await asyncio.to_thread(_open_media, cfg, path, meta)
     return StreamingResponse(
-        _iter_file(),
+        send(handle, start, content_length),
         status_code=206,
         media_type=mime,
-        headers={
-            "Accept-Ranges": "bytes",
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Content-Length": str(content_length),
-            "Content-Disposition": disposition,
-            "Cache-Control": "no-store",
-        },
+        headers={**headers, "Content-Range": f"bytes {start}-{end}/{file_size}", "Content-Length": str(content_length)},
     )
 
 
@@ -731,14 +745,16 @@ def _socket_authorized(websocket: WebSocket) -> bool:
     """The host's own check of a socket's credential, the one its core sockets use.
 
     The host's plugin gate does not make it on a loopback dashboard, where the
-    HTTP routes do ask for the session token. Outside a Hermes host there is
-    nothing to check against.
+    HTTP routes do ask for the session token. Without that check the socket
+    stays closed, and the pages fall back to refreshing on a timer.
     """
     try:
         from hermes_cli.web_server_chat import _ws_auth_ok  # type: ignore
-    except ImportError:
-        return True
-    return bool(_ws_auth_ok(websocket))
+
+        return bool(_ws_auth_ok(websocket))
+    except Exception:
+        log.warning("screening-room: event socket refused, the host's credential check failed", exc_info=True)
+        return False
 
 
 @router.websocket("/events")

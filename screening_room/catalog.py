@@ -247,43 +247,29 @@ def _next_revision_label(revisions: list[dict[str, Any]]) -> str:
     return f"{prefix}{max(max_num + 1, 2)}"
 
 
-def _version(path: Path, stat: os.stat_result, key: str, known: Mapping[tuple[str, str], str]) -> str:
+def _version(info: os.stat_result, fingerprint: str, reviewed: str | None) -> str:
     """The version a review of this file is saved under: its date and size.
 
-    A file put in the place of a reviewed one with the same date and size gets
-    a version of its own, so it never inherits that review.
+    ``reviewed`` is the fingerprint of the file last reviewed under that
+    version. Another file in its place, of the same date and size, gets a
+    version of its own, so it never inherits that review.
     """
-    version = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
-    reviewed = known.get((key, version))
-    if reviewed:
-        current = mediaprobe.fingerprint(path, stat)
-        if current and current != reviewed:
-            return f"{version}-{current[:12]}"
-    return version
+    changed = bool(reviewed and fingerprint and fingerprint != reviewed)
+    return f"{info.st_mtime_ns:x}{fingerprint[:12] if changed else ''}-{info.st_size:x}"
 
 
 def remember_reviewed_files(cfg: ScreeningConfig, cat: Mapping[str, tuple[Path, dict[str, Any]]], video_id: str) -> None:
-    """Record what the file about to be reviewed holds.
+    """Record what the file about to be reviewed holds, as this scan saw it.
 
     Files reviewed before this was recorded are caught up with on the way.
     """
     known = reviews.reviewed_files(cfg.reviews_db)
     decided = reviews.latest_asset_decisions(cfg.reviews_db)
-    found: dict[tuple[str, str], str] = {}
-    for key, (path, meta) in cat.items():
-        entry = (key, meta["version"])
-        if entry in known or (key != video_id and entry not in decided):
-            continue
-        try:
-            stat = path.stat()
-        except OSError:
-            continue
-        # Only the file the catalog saw, not one that has since taken its place.
-        if meta["version"].startswith(f"{stat.st_mtime_ns:x}-{stat.st_size:x}"):
-            fingerprint = mediaprobe.fingerprint(path, stat)
-            if fingerprint:
-                found[entry] = fingerprint
-    reviews.record_files(cfg.reviews_db, found)
+    reviews.record_files(cfg.reviews_db, {
+        (key, meta["version"]): meta["fingerprint"]
+        for key, (_, meta) in cat.items()
+        if meta["fingerprint"] and (key, meta["version"]) not in known and (key == video_id or (key, meta["version"]) in decided)
+    })
 
 
 def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]:
@@ -323,9 +309,22 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
         if p.name.startswith(".") or any(tok in p.name.lower() for tok in IGNORED_NAME_TOKENS):
             return
         seen.add(p)
-        s = p.stat()
+        # Everything known about the file comes from this one descriptor.
+        fd = kanban_sync.open_contained(p, root)
+        if fd is None:
+            return
+        try:
+            s = os.fstat(fd)
+            m_kind, mime = media_kind_and_mime(p)
+            probe = mediaprobe.probe_fd(fd, p, s) if m_kind in ("video", "audio") else {}
+            fingerprint = mediaprobe.fingerprint_fd(fd, p, s)
+        except OSError:
+            return
+        finally:
+            os.close(fd)
         rel = str(p.relative_to(root))
         key = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16]
+        base_version = _version(s, "", None)
         sidecar = get_sidecar(p.parent)
         ameta = _parse_asset_meta(
             p,
@@ -336,8 +335,6 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
             explicit_group=explicit_group,
             default_project=fallback_proj,
         )
-        m_kind, mime = media_kind_and_mime(p)
-        probe = mediaprobe.probe_media(p, s) if m_kind in ("video", "audio") else {}
         sub_label = explicit_group or (p.parents[1].name if len(p.parents) > 1 else p.parent.name)
         display_title = f"{p.stem.replace('-', ' ')} · {sub_label}"
         result[key] = (
@@ -355,7 +352,8 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
                 "pinned": pinned,
                 "size": s.st_size,
                 "modified": int(s.st_mtime),
-                "version": _version(p, s, key, known),
+                "version": _version(s, fingerprint, known.get((key, base_version))),
+                "fingerprint": fingerprint,
                 "duration_s": probe.get("duration_s"),
                 "width": probe.get("width"),
                 "height": probe.get("height"),
@@ -468,6 +466,7 @@ def build_views(
                 "part": next((r["part"] for r in revs if r["part"]), None),
                 "latest_id": latest_row["id"],
                 "latest_version": latest_row["version"],
+                "latest_fingerprint": latest_row["fingerprint"],
                 "latest_revision": latest_row["revision"],
                 "latest_review": latest_row["review"],
                 "latest_modified": latest_row["modified"],
@@ -490,6 +489,7 @@ def build_views(
                         "revision": r["revision"],
                         "revision_num": r["revision_num"],
                         "version": r["version"],
+                        "fingerprint": r["fingerprint"],
                         "size": r["size"],
                         "modified": r["modified"],
                         "duration_s": r["duration_s"],

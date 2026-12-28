@@ -195,9 +195,9 @@ class MediaProbeTests(_Cell):
         from screening_room import mediaprobe
 
         path = self.media("clip.mp4", 4.0)
-        self.assertEqual(mediaprobe.probe_media(path, path.stat())["duration_s"], 4.0)
+        self.assertEqual(mediaprobe.probe_media(path)["duration_s"], 4.0)
         path.write_bytes(make_mp4(9.0, padding=512))
-        self.assertEqual(mediaprobe.probe_media(path, path.stat())["duration_s"], 9.0)
+        self.assertEqual(mediaprobe.probe_media(path)["duration_s"], 9.0)
         # The caller's result is a copy: changing it must not poison the cache.
         mediaprobe.probe_media(path)["duration_s"] = 1.0
         self.assertEqual(mediaprobe.probe_media(path)["duration_s"], 9.0)
@@ -513,9 +513,10 @@ class TimelineTests(_Cell):
                            decision="feedback", note="here", time_s=20.333, reviewer="ian")
         (note,) = self.timeline()["notes"]
         self.assertEqual((note["time_s"], note["part_id"]), (20.333, "ch_02"))
-        # Kept in hundredths, as reviews used to be.
+        # From when reviews were kept in hundredths.
         with sqlite3.connect(self.cfg.reviews_db) as conn:
             conn.execute("UPDATE reviews SET time_s = 20.33")
+            conn.execute("UPDATE ledger_marks SET value = 2")
         self.assertEqual(self.timeline()["notes"][0]["part_id"], "ch_02")
 
     def test_a_part_clip_is_never_the_cut(self) -> None:

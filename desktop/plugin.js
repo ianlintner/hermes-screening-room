@@ -189,9 +189,13 @@ function formatRelative(value) {
   return ms === null ? '' : relativeTime(ms)
 }
 
+// One revision as one file on disk. Date and size (the version) can survive a
+// file being replaced; the fingerprint of its content does not.
+const fileKey = (rev) => (rev ? `${rev.id}:${rev.version || ''}:${rev.fingerprint || ''}` : '')
+
 function mediaStreamSrc(rev, connectionId, profile, useHttpFallback) {
   if (!rev) return ''
-  const httpUrl = `/api/plugins/${PLUGIN_ID}/media/${encodeURIComponent(rev.id)}?rev=${encodeURIComponent(rev.version || '')}`
+  const httpUrl = `/api/plugins/${PLUGIN_ID}/media/${encodeURIComponent(rev.id)}?rev=${encodeURIComponent(rev.version || '')}&file=${encodeURIComponent(rev.fingerprint || '')}`
   if (useHttpFallback) return httpUrl
   const filePath = rev.file_path || ''
   if (!filePath) return httpUrl
@@ -200,47 +204,49 @@ function mediaStreamSrc(rev, connectionId, profile, useHttpFallback) {
     const params = new URLSearchParams()
     params.set('connectionId', conn)
     if (profile) params.set('profile', profile)
-    params.set('v', rev.version || '')
+    params.set('v', fileKey(rev))
     return `hermes-media://remote/${encodeURIComponent(filePath)}?${params.toString()}`
   }
-  // The host reads only the path; the version keeps an overwritten file from
-  // being answered out of the media cache.
-  return `hermes-media://stream/${encodeURIComponent(filePath)}?v=${encodeURIComponent(rev.version || '')}`
+  // The host reads only the path; the rest keeps an overwritten file from being
+  // answered out of the media cache.
+  return `hermes-media://stream/${encodeURIComponent(filePath)}?v=${encodeURIComponent(fileKey(rev))}`
 }
 
-const stampOf = (seconds) => Math.round(seconds * 1000) / 1000
+// Never later than the moment itself, so a stamp cannot slip into the next part.
+const stampOf = (seconds) => Math.floor(seconds * 1000 + 0.01) / 1000
 
 const NO_DRAFT = { note: '', stamp: null }
-
 // Unsaved text and its time stamp, kept with the file (or episode) they are
-// about: a draft waits there while another one is open, and a save clears only
-// the draft it sent, not what was typed since.
+// about. Outside the components, so a draft is still there after its editor was
+// closed, and the timeline and the review page of one file share it.
+const $drafts = atom({})
+const reviewDraftKey = (assetId, file) => `review:${assetId}:${file}`
+
 function useDraft(key) {
-  const [drafts, setDrafts] = useState({})
+  const drafts = useValue($drafts)
   const keyRef = useRef(key)
   keyRef.current = key
   const actions = useMemo(() => {
-    const edit = (change) => {
-      const at = keyRef.current
-      setDrafts((all) => ({ ...all, [at]: { ...(all[at] || NO_DRAFT), ...change } }))
+    const put = (at, draft) => {
+      const { [at]: _old, ...rest } = $drafts.get()
+      $drafts.set(draft && (draft.note || draft.stamp !== null) ? { ...rest, [at]: draft } : rest)
     }
+    const edit = (change) => put(keyRef.current, { ...($drafts.get()[keyRef.current] || NO_DRAFT), ...change })
     return {
       isOpen: (at) => keyRef.current === at,
       setNote: (note) => edit({ note }),
       setStamp: (stamp) => edit({ stamp }),
-      saved: (at, sent) =>
-        setDrafts((all) => {
-          const now = all[at]
-          if (!now || now.note.trim() !== sent.note || now.stamp !== sent.stamp) return all
-          const { [at]: _done, ...rest } = all
-          return rest
-        }),
+      // A save clears only the draft it sent, not what was typed since.
+      saved: (at, sent) => {
+        const now = $drafts.get()[at]
+        if (now && now.note.trim() === sent.note && now.stamp === sent.stamp) put(at, null)
+      },
       // The words may still apply to the file that took this one's place; the moment does not.
-      carryTo: (next) =>
-        setDrafts((all) => {
-          const { [keyRef.current]: draft, ...rest } = all
-          return draft?.note ? { ...rest, [next]: { note: draft.note, stamp: null } } : rest
-        }),
+      carryTo: (next) => {
+        const draft = $drafts.get()[keyRef.current]
+        put(keyRef.current, null)
+        if (draft?.note) put(next, { note: draft.note, stamp: null })
+      },
     }
   }, [])
   return { key, ...(drafts[key] || NO_DRAFT), ...actions }
@@ -363,7 +369,7 @@ function ProgressStrip({ approved, feedback, open, total }) {
 
 function ImageAssetStage({ rev }) {
   const { data, isLoading, isError } = useQuery({
-    queryKey: IMAGE_DATA_KEY(rev.id, rev.version),
+    queryKey: IMAGE_DATA_KEY(rev.id, fileKey(rev)),
     queryFn: () => api(`/media-data/${encodeURIComponent(rev.id)}?rev=${encodeURIComponent(rev.version || '')}`),
     staleTime: 60_000,
   })
@@ -876,7 +882,7 @@ function ScreeningVideoPlayer({
   const frameTimeRef = useRef(null)
   const frameDurationRef = useRef(null)
   const forwardStepRef = useRef(null)
-  const mediaKey = `${rev.id}:${rev.version}`
+  const mediaKey = fileKey(rev)
 
   const [playing, setPlaying] = useState(false)
   const [waiting, setWaiting] = useState(false)
@@ -1484,7 +1490,7 @@ function ScreeningVideoPlayer({
                 setControlsVisible(true)
               }
             },
-          }, `${rev.id}:${rev.version}:${useHttpFallback ? 'http' : 'media'}:${reloadTick}`),
+          }, `${mediaKey}:${useHttpFallback ? 'http' : 'media'}:${reloadTick}`),
 
           // Buffering spinner
           waiting
@@ -1949,13 +1955,12 @@ function tlTicks(from, to, pps, fps) {
   return { major, minor, ticks }
 }
 
-// Index of the part on screen at `time`; -1 before the first part. Reviews keep
-// hundredths of a second and parts start on thousandths, so a note made exactly
-// at a part's start is stored up to half a hundredth before it.
+// Index of the part on screen at `time`; -1 before the first part. Stamps and
+// part starts are both in thousandths of a second; the rest is float noise.
 function tlPartIndexAt(parts, time) {
   let index = -1
   for (let i = 0; i < parts.length; i += 1) {
-    if (parts[i].start_s <= time + 0.006) index = i
+    if (parts[i].start_s <= time + 0.0001) index = i
     else break
   }
   return index
@@ -3352,6 +3357,8 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   const seekRequestRef = useRef(null)
   const revealRef = useRef(false)
   const stopRef = useRef(null) // { start, end, entered } while one part plays on its own
+  const clipTimeRef = useRef(null) // { key, time } where the clip on the monitor was a moment ago
+  const [slotEnded, setSlotEnded] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [mediaDuration, setMediaDuration] = useState(0)
@@ -3367,13 +3374,13 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
   const [formError, setFormError] = useState('')
   const [savedKey, setSavedKey] = useState(null)
-  // The file the review on screen is about: { video_id, version }.
+  // The file the review on screen is about: { video_id, file }.
   const [subject, setSubject] = useState(null)
 
   const parts = view?.parts || TL_EMPTY
   const cut = view?.cut || null
-  const cutKey = cut ? `${cut.video_id}:${cut.version}` : ''
-  const draft = useDraft(cut ? `${cut.video_id}:${subject?.video_id === cut.video_id ? subject.version : cut.version}` : '')
+  const cutKey = cut ? fileKey({ id: cut.video_id, version: cut.version, fingerprint: cut.fingerprint }) : ''
+  const draft = useDraft(cut ? reviewDraftKey(cut.asset_id, subject?.video_id === cut.video_id ? subject.file : cutKey) : '')
   const { note, stamp, setNote, setStamp } = draft
   useEffect(() => setFormError(''), [draft.key])
   const cutRev = useMemo(
@@ -3382,6 +3389,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
         ? {
             id: cut.video_id,
             version: cut.version,
+            fingerprint: cut.fingerprint,
             revision: cut.revision,
             title: cut.asset_title,
             filename: cut.filename,
@@ -3399,7 +3407,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   const clipPart = clipSource ? parts.find((part) => part.id === clipSource.partId && part.clip) || null : null
   const clipRev = clipPart ? clipPart.clip.revisions.find((rev) => rev.id === clipSource.revId) || clipPart.clip.revisions[0] : null
   const monitorRev = clipRev || cutRev
-  const mediaKey = monitorRev ? `${monitorRev.id}:${monitorRev.version}` : ''
+  const mediaKey = fileKey(monitorRev)
   const useHttpFallback = fallbackKey !== null && fallbackKey === mediaKey
   const src = monitorRev ? mediaStreamSrc(monitorRev, connectionId, profile, useHttpFallback) : ''
   const duration = view?.duration_s || mediaDuration || 0
@@ -3422,10 +3430,10 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
     if (!cut || subject?.video_id === cut.video_id) return
     if (subject) $clock.set(0) // a moment in the other file
     setMediaDuration(0)
-    setSubject({ video_id: cut.video_id, version: cut.version })
+    setSubject({ video_id: cut.video_id, file: cutKey })
   }, [cut?.video_id])
   // The same revision was overwritten on disk since it was opened.
-  const replaced = Boolean(cut && subject && subject.video_id === cut.video_id && subject.version !== cut.version)
+  const replaced = Boolean(cut && subject && subject.video_id === cut.video_id && subject.file !== cutKey)
   const newer = view?.main && cut && view.main.video_id !== cut.video_id ? view.main : null
 
   // One clock for the whole workspace, read from whichever element the
@@ -3444,8 +3452,19 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
       if (el && el.readyState >= 1) {
         const local = Number.isFinite(el.currentTime) ? el.currentTime : 0
         let time = local
-        // A clip can outlast its slot; the playhead waits inside the slot.
-        if (state.clipPart) time = Math.min(Math.max(state.clipPart.start_s, partEnd(state.clipPart, state.duration) - PART_END_SLACK), state.clipPart.start_s + local)
+        if (state.clipPart) {
+          // The cut leaves this clip at the end of its slot, so playback stops
+          // there. Playing on shows the rest; the playhead waits in the slot.
+          const slot = Math.max(0, partEnd(state.clipPart, state.duration) - state.clipPart.start_s - PART_END_SLACK)
+          const last = clipTimeRef.current?.key === state.clipKey ? clipTimeRef.current.time : null
+          clipTimeRef.current = { key: state.clipKey, time: local }
+          if (!el.paused && local >= slot && el.duration > slot + 4 * PART_END_SLACK) {
+            const reached = last !== null && last < slot && local - last < 1
+            if (reached) el.pause()
+            setSlotEnded(reached)
+          } else if (local < slot) setSlotEnded(false)
+          time = state.clipPart.start_s + Math.min(slot, local)
+        }
         else {
           const target = state.loopPart && !el.paused ? state.loopTarget : null
           if (target) {
@@ -3555,12 +3574,12 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
     setSelectedPartId(part.id)
     setTab('part')
     setLoopPart(false)
-    if (live.current.clipKey === `${rev.id}:${rev.version}`) {
+    if (live.current.clipKey === fileKey(rev)) {
       // Already on the monitor: carry on from where it stopped.
       mediaRef.current?.play?.().catch?.(() => {})
       return
     }
-    seekRequestRef.current = { key: `${rev.id}:${rev.version}`, time: 0, play: true }
+    seekRequestRef.current = { key: fileKey(rev), time: 0, play: true }
     setClipSource({ partId: part.id, revId: rev.id })
     $clock.set(part.start_s)
   }, [$clock])
@@ -3707,6 +3726,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
       body: {
         video_id: cut.video_id,
         version: cut.version,
+        fingerprint: cut.fingerprint,
         decision,
         note: note.trim(),
         time_s: stamp,
@@ -3845,8 +3865,8 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
                     size: 'xs',
                     type: 'button',
                     onClick: () => {
-                      draft.carryTo(cutKey)
-                      setSubject({ video_id: cut.video_id, version: cut.version })
+                      draft.carryTo(reviewDraftKey(cut.asset_id, cutKey))
+                      setSubject({ video_id: cut.video_id, file: cutKey })
                     },
                     children: 'Review the new file',
                   }),
@@ -3890,6 +3910,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
                         children: [
                           jsx(PartChip, { part: clipPart }),
                           jsx('span', { className: 'min-w-0 truncate', children: `${clipPart.clip.title} · ${clipRev.revision}` }),
+                          slotEnded ? jsx('span', { className: 'shrink-0', role: 'status', children: 'The cut leaves here. Play on for the rest.' }) : null,
                           jsx(Button, { variant: 'text', size: 'xs', onClick: backToCut, title: 'Back to the cut (Esc)', children: 'Back to the cut' }),
                         ],
                       })
@@ -4064,18 +4085,18 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   // while its note is being written; the verdict must not land on the new one.
   const [subject, setSubject] = useState(null)
   useEffect(() => {
-    if (activeRev) setSubject({ id: activeRev.id, version: activeRev.version })
+    if (activeRev) setSubject({ id: activeRev.id, file: fileKey(activeRev) })
   }, [activeRev?.id])
-  const replaced = Boolean(activeRev && subject && subject.id === activeRev.id && subject.version !== activeRev.version)
+  const replaced = Boolean(activeRev && subject && subject.id === activeRev.id && subject.file !== fileKey(activeRev))
 
   // The fallback is keyed to one file, so a new revision never starts on it.
-  const mediaKey = activeRev ? `${activeRev.id}:${activeRev.version}` : ''
+  const mediaKey = fileKey(activeRev)
   const [fallbackKey, setFallbackKey] = useState(null)
   const useHttpFallback = fallbackKey !== null && fallbackKey === mediaKey
   const seekRequestRef = useRef(null)
   const [playbackRate, setPlaybackRate] = useState(1)
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
-  const draft = useDraft(activeRev ? `${asset.asset_id}:${activeRev.id}:${subject?.id === activeRev.id ? subject.version : activeRev.version}` : '')
+  const draft = useDraft(activeRev ? reviewDraftKey(asset.asset_id, subject?.id === activeRev.id ? subject.file : mediaKey) : '')
   const { note, stamp: stampedTime, setNote, setStamp: setStampedTime } = draft
   const [formError, setFormError] = useState('')
   const mediaRef = useRef(null)
@@ -4177,6 +4198,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     submitReview.mutate({ assetId: asset.asset_id, title: `${asset.title} ${activeRev.revision}`, draftKey: draft.key, body: {
       video_id: activeRev.id,
       version: activeRev.version,
+      fingerprint: activeRev.fingerprint,
       decision,
       note: note.trim(),
       time_s: stampedTime,
@@ -4210,7 +4232,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
       return
     }
     // Apply once the right file has loaded, never to the outgoing element.
-    seekRequestRef.current = { key: `${target.id}:${target.version}`, time }
+    seekRequestRef.current = { key: fileKey(target), time }
     $selectedVideoId.set(target.id)
   }
 
@@ -4393,7 +4415,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                               ev.currentTarget.currentTime = clampToEnd(request.time, duration)
                               ev.currentTarget.play?.().catch?.(() => {})
                             },
-                          }, `${activeRev.id}:${activeRev.version}:${useHttpFallback ? 'http' : 'media'}`),
+                          }, `${mediaKey}:${useHttpFallback ? 'http' : 'media'}`),
                         ],
                       })
                     : activeRev?.media_type === 'image'
@@ -4529,8 +4551,8 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                               size: 'xs',
                               type: 'button',
                               onClick: () => {
-                                draft.carryTo(`${asset.asset_id}:${mediaKey}`)
-                                setSubject({ id: activeRev.id, version: activeRev.version })
+                                draft.carryTo(reviewDraftKey(asset.asset_id, mediaKey))
+                                setSubject({ id: activeRev.id, file: mediaKey })
                               },
                               children: 'Review the new file',
                             }),
@@ -4795,7 +4817,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
   const queryClient = useQueryClient()
   const tabPref = useValue($episodeTab)
   const [assetFilter, setAssetFilter] = useState('all')
-  const gate = useDraft(`${episode.project_id}/${episode.episode_id}`)
+  const gate = useDraft(`gate:${episode.project_id}/${episode.episode_id}`)
   const { note: gateNote, setNote: setGateNote } = gate
   const [reviewer, setReviewer] = useState(() => _ctx?.storage?.get('reviewer', defaultReviewer || 'owner') || defaultReviewer || 'owner')
   const [gateErr, setGateErr] = useState('')
@@ -5740,6 +5762,7 @@ const plugin = {
     ctx.i18n.register(LOCALES)
     ctx.onDispose(bindRuntime(ctx))
     ctx.onDispose(installStyles())
+    ctx.onDispose(() => $drafts.set({}))
 
     const invalidateAll = () => {
       try {

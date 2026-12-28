@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
+import itertools
 import json
 import os
 from pathlib import Path
@@ -43,6 +44,11 @@ class _LibraryCell(_Cell):
         app.include_router(mod.router, prefix=API)
         return mod, TestClient(app)
 
+    def watched(self, video_id: str) -> dict:
+        """What a page sends to say which file was on screen."""
+        rev = self.revision(video_id)
+        return {"video_id": video_id, "version": rev["version"], "fingerprint": rev["fingerprint"]}
+
     def revision(self, video_id: str) -> dict:
         from screening_room import catalog
 
@@ -73,7 +79,7 @@ class ReviewedFileTests(_LibraryCell):
                 keep = self.tmp / f"keep{padding}.mp4"
                 shutil.copy2(pub["file_path"], keep)
                 opened = self.revision(pub["video_id"])
-                body = {"video_id": pub["video_id"], "version": opened["version"], "decision": "approved"}
+                body = {**self.watched(pub["video_id"]), "decision": "approved"}
                 self.assertEqual(client.post(f"{API}/reviews", json=body).status_code, 200)
                 self.assertEqual(self.revision(pub["video_id"])["review"], "approved")
 
@@ -83,12 +89,83 @@ class ReviewedFileTests(_LibraryCell):
                 self.assertNotEqual(replaced["version"], opened["version"])
                 # A form still open on the old file cannot review the new one.
                 self.assertEqual(client.post(f"{API}/reviews", json=body).status_code, 409)
-                self.assertEqual(client.post(f"{API}/reviews", json={**body, "version": replaced["version"], "decision": "feedback", "note": "no"}).status_code, 200)
+                self.assertEqual(client.post(f"{API}/reviews", json={**self.watched(pub["video_id"]), "decision": "feedback", "note": "no"}).status_code, 200)
                 self.assertEqual(self.revision(pub["video_id"])["review"], "feedback")
 
                 # The file that was approved is still approved, from a backup too.
                 shutil.copy2(keep, pub["file_path"])
                 self.assertEqual(self.revision(pub["video_id"])["review"], "approved")
+
+    def test_a_first_review_cannot_land_on_a_file_that_was_swapped_in(self) -> None:
+        from screening_room import catalog, reviews
+
+        mod, client = self.api()
+        pub = self.publish(self.media("a.mp4", 60.0))
+        opened = self.watched(pub["video_id"])
+        self.replace_in_place(pub["file_path"])
+        # Same date, same size, never reviewed: only the content tells them apart.
+        self.assertEqual(self.revision(pub["video_id"])["version"], opened["version"])
+        self.assertEqual(client.post(f"{API}/reviews", json={**opened, "decision": "approved"}).status_code, 409)
+        for missing in ("version", "fingerprint"):
+            body = {k: v for k, v in self.watched(pub["video_id"]).items() if k != missing}
+            self.assertEqual(client.post(f"{API}/reviews", json={**body, "decision": "approved"}).status_code, 400)
+        self.assertEqual((reviews.reviewed_files(self.cfg.reviews_db), reviews.list_reviews(self.cfg.reviews_db)), ({}, []))
+        self.assertEqual(client.post(f"{API}/reviews", json={**self.watched(pub["video_id"]), "decision": "approved"}).status_code, 200)
+
+        # Swapped between the check and the save: the review stays with the file that was checked.
+        late = self.publish(self.media("b.mp4", 50.0), asset_slug="late")
+        body = {**self.watched(late["video_id"]), "decision": "approved"}
+        core = sys.modules[mod._load_core()[3].__name__]
+        remember = core.remember_reviewed_files
+
+        def swap_then_remember(*args):
+            self.replace_in_place(late["file_path"])
+            remember(*args)
+
+        with mock.patch.object(core, "remember_reviewed_files", swap_then_remember):
+            self.assertEqual(client.post(f"{API}/reviews", json=body).status_code, 200)
+        self.assertIsNone(self.revision(late["video_id"])["review"])
+        self.assertIsNotNone(catalog)
+
+    def test_a_replaced_file_can_still_be_pinned_in_an_assembly(self) -> None:
+        from screening_room import assembly_contract
+
+        _, client = self.api()
+        pub = self.publish(self.media("a.mp4", 60.0))
+        client.post(f"{API}/reviews", json={**self.watched(pub["video_id"]), "decision": "approved"})
+        before = self.revision(pub["video_id"])["version"]
+        self.replace_in_place(pub["file_path"])
+        version = self.revision(pub["video_id"])["version"]
+        self.assertNotEqual(version, before)
+        assembly_contract._check_pin({
+            "project_id": "show", "episode_id": "ep01", "asset_id": pub["asset_id"], "video_id": pub["video_id"],
+            "revision": "v1", "version": version, "sha256": "0" * 64, "role": "source",
+        }, "pin")
+        schema = json.loads((REPO_ROOT / "schema/assembly.schema.json").read_text())
+        self.assertRegex(version, schema["$defs"]["pin"]["properties"]["version"]["pattern"])
+
+    def test_only_the_file_that_was_listed_is_served(self) -> None:
+        mod, client = self.api()
+        pub = self.publish(self.media("a.mp4", 60.0))
+        rev = self.revision(pub["video_id"])
+        url = f"{API}/media/{pub['video_id']}?rev={rev['version']}&file={rev['fingerprint']}"
+        data = Path(pub["file_path"]).read_bytes()
+        self.assertEqual(client.get(url).content, data)
+        self.assertEqual(client.get(url, headers={"Range": "bytes=5-14"}).content, data[5:15])
+        self.assertEqual(client.get(url, headers={"Range": f"bytes={len(data)}-"}).status_code, 416)
+        core = mod._load_core()[3]
+        scan = core.scan_catalog
+
+        def scan_then_swap(cfg):
+            found = scan(cfg)
+            self.replace_in_place(pub["file_path"])
+            return found
+
+        for headers in ({}, {"Range": "bytes=0-9"}):
+            with mock.patch.object(core, "scan_catalog", scan_then_swap):
+                self.assertEqual(client.get(f"{API}/media/{pub['video_id']}", headers=headers).status_code, 410)
+        self.replace_in_place(pub["file_path"], change_at=-9)
+        self.assertEqual(client.get(url).status_code, 410)
 
     def test_reviews_from_before_files_were_recorded_keep_working_and_are_caught_up(self) -> None:
         from screening_room import reviews
@@ -101,7 +178,7 @@ class ReviewedFileTests(_LibraryCell):
         self.assertEqual(self.revision(old["video_id"])["review"], "approved")
 
         _, client = self.api()
-        client.post(f"{API}/reviews", json={"video_id": other["video_id"], "decision": "approved"})
+        client.post(f"{API}/reviews", json={**self.watched(other["video_id"]), "decision": "approved"})
         self.assertEqual({key[0] for key in reviews.reviewed_files(self.cfg.reviews_db)}, {old["video_id"], other["video_id"]})
         self.replace_in_place(old["file_path"])
         self.assertIsNone(self.revision(old["video_id"])["review"])
@@ -112,7 +189,7 @@ class ReviewedFileTests(_LibraryCell):
 
         pub = self.publish(self.media("a.mp4", 60.0))
         _, client = self.api()
-        self.assertEqual(client.post(f"{API}/reviews", json={"video_id": pub["video_id"], "decision": "feedback"}).status_code, 400)
+        self.assertEqual(client.post(f"{API}/reviews", json={**self.watched(pub["video_id"]), "decision": "feedback"}).status_code, 400)
         self.assertEqual(reviews.reviewed_files(self.cfg.reviews_db), {})
 
     def test_a_note_belongs_to_the_footage_it_was_made_on(self) -> None:
@@ -127,13 +204,14 @@ class ReviewedFileTests(_LibraryCell):
                                decision="feedback", note=text, time_s=time_s)
 
         note(old, "old", 30.0)
-        note(cut, "just before", 20.331)
+        note(cut, "well before", 20.33)
+        note(cut, "just before", 20.332)
         note(cut, "at the start", 20.333)
         note(cut, "last frame", 60.02)
         note(cut, "nowhere", 75.0)
         placed = {n["note"]: (n["part_id"], n["on_cut"], n["playable"]) for n in self.timeline()["notes"]}
         self.assertEqual(placed, {
-            "old": (None, False, True), "just before": ("scene_01", True, True), "at the start": ("scene_02", True, True),
+            "old": (None, False, True), "well before": ("scene_01", True, True), "just before": ("scene_01", True, True), "at the start": ("scene_02", True, True),
             "last frame": ("scene_02", True, True), "nowhere": (None, True, True),
         })
         Path(old["file_path"]).write_bytes(make_mp4(91.0))
@@ -219,6 +297,42 @@ class PublishTests(_LibraryCell):
                 self.assertEqual(path.read_text(), text)
                 self.assertEqual(sorted(p.name for p in self.assets.iterdir()), names)
 
+    def test_a_publish_that_fails_at_the_last_step_leaves_no_trace(self) -> None:
+        from screening_room import publisher
+
+        replace = os.replace
+
+        def fail(source, target, *args, **kwargs):
+            if str(target).endswith(".mp4"):
+                raise OSError("disk full")
+            return replace(source, target, *args, **kwargs)
+
+        def attempt() -> None:
+            with mock.patch.object(publisher.os, "replace", fail), self.assertRaises(OSError):
+                self.publish(self.media("n.mp4", 5.0), asset_slug="next", title="Stale title", part="scene_01")
+
+        attempt()
+        self.assertEqual(list(self.assets.iterdir()), [])
+        self.fill(3)
+        before = (self.assets / "asset.json").read_bytes()
+        attempt()
+        self.assertEqual((self.assets / "asset.json").read_bytes(), before)
+        self.publish(self.media("n.mp4", 5.0), asset_slug="next")
+        view = self.timeline()
+        self.assertEqual([c["title"] for c in view["cuts"] if "tale" in c["title"]], [])
+
+    def test_without_folder_locks_a_lock_file_does_the_same(self) -> None:
+        from screening_room import publisher
+
+        with mock.patch("fcntl.flock", side_effect=OSError("not supported")):
+            self.test_publishing_at_once_loses_no_file_and_no_entry()
+            before = sorted(p.name for p in self.assets.iterdir())
+            (self.assets / publisher.LOCK_NAME).touch()
+            with mock.patch.object(publisher, "LOCK_WAIT_S", 0.1), self.assertRaisesRegex(RuntimeError, "delete that file"):
+                self.publish(self.media("late.mp4", 5.0), asset_slug="late", title="Late")
+            (self.assets / publisher.LOCK_NAME).unlink()
+            self.assertEqual(sorted(p.name for p in self.assets.iterdir()), before)
+
     def test_publishing_at_once_loses_no_file_and_no_entry(self) -> None:
         sources = [self.media(f"s{i}.mp4", 5.0 + i) for i in range(12)]
         ready = threading.Barrier(len(sources))
@@ -254,11 +368,11 @@ class CheckedReadTests(_LibraryCell):
         done: list = []
         worker = threading.Thread(daemon=True, target=lambda: done.extend([
             kanban_sync.read_safe_json(root / "pipe.json", root), mediaprobe.probe_media(root / "pipe.mp4"),
-            mediaprobe.fingerprint(root / "pipe.mp4", (root / "pipe.mp4").stat()),
+            kanban_sync.open_contained(root / "pipe.mp4", root),
         ]))
         worker.start()
         worker.join(5)
-        self.assertEqual(done, [{}, {}, ""])
+        self.assertEqual(done, [{}, {}, None])
 
     def test_a_folder_swapped_for_a_link_is_not_followed(self) -> None:
         from screening_room import kanban_sync
@@ -273,14 +387,73 @@ class CheckedReadTests(_LibraryCell):
         self.assertEqual(kanban_sync.read_safe_json(path, root), {"in": 1})
         real_open = os.open
 
-        def swapped(target, flags, *args, **kwargs):
-            if str(target).endswith("a.json"):
-                (root / "real").rename(root / "moved")
-                (root / "real").symlink_to(outside)
-            return real_open(target, flags, *args, **kwargs)
+        def swap() -> None:
+            (root / "real").rename(root / "moved")
+            (root / "real").symlink_to(outside)
 
-        with mock.patch.object(os, "open", swapped):
-            self.assertEqual(kanban_sync.read_safe_json(path, root), {})
+        def restore() -> None:
+            (root / "real").unlink()
+            (root / "moved").rename(root / "real")
+
+        # Swapped before the folder is opened, before the file in it is, and
+        # swapped only for the moment of either: never the file outside.
+        for from_folder, name, back in itertools.product({False, kanban_sync.OPENS_FROM_FOLDER}, ("real", "a.json"), (False, True)):
+            hits = []
+
+            def opened(target, flags, *args, **kwargs):
+                if Path(target).name != name or hits:
+                    return real_open(target, flags, *args, **kwargs)
+                hits.append(name)
+                swap()
+                try:
+                    return real_open(target, flags, *args, **kwargs)
+                finally:
+                    if back:
+                        restore()
+
+            with self.subTest(from_folder=from_folder, at=name, back=back):
+                with mock.patch.object(kanban_sync, "OPENS_FROM_FOLDER", from_folder), mock.patch.object(os, "open", opened):
+                    self.assertIn(kanban_sync.read_safe_json(path, root), ({}, {"in": 1}))
+                # Without that support the folder is not opened by itself.
+                self.assertEqual(bool(hits), from_folder or name == "a.json")
+                if hits and not back:
+                    restore()
+        self.assertEqual(kanban_sync.read_safe_json(path, root), {"in": 1})
+
+    def test_the_catalog_never_lists_a_file_from_outside(self) -> None:
+        from screening_room import catalog, kanban_sync
+
+        pub = self.publish(self.media("a.mp4", 60.0))
+        assets = Path(pub["file_path"]).parent
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / Path(pub["file_path"]).name).write_bytes(make_mp4(33.0))
+        real = kanban_sync.open_contained
+
+        def swapped(path, root):
+            assets.rename(assets.with_name("moved"))
+            assets.symlink_to(outside)
+            try:
+                return real(path, root)
+            finally:
+                assets.unlink()
+                assets.with_name("moved").rename(assets)
+
+        with mock.patch.object(kanban_sync, "open_contained", swapped):
+            self.assertEqual(catalog.scan_catalog(self.cfg), {})
+        self.assertEqual([m["duration_s"] for _, m in catalog.scan_catalog(self.cfg).values()], [60.0])
+
+    def test_a_system_without_positional_reads_finds_the_same(self) -> None:
+        from screening_room import catalog, mediaprobe
+
+        self.publish(self.media("a.mp4", 60.0, padding=2_000_000))
+        facts = ("version", "fingerprint", "duration_s", "fps")
+        expected = [[m[k] for k in facts] for _, m in catalog.scan_catalog(self.cfg).values()]
+        mediaprobe._cache.clear()
+        mediaprobe._prints.clear()
+        with mock.patch.object(mediaprobe, "os", types.SimpleNamespace(**{k: getattr(os, k) for k in dir(os) if k != "pread"})):
+            self.assertEqual([[m[k] for k in facts] for _, m in catalog.scan_catalog(self.cfg).values()], expected)
+        self.assertEqual(expected[0][2], 60.0)
 
     def test_a_file_that_grows_after_the_check_is_not_read_past_the_limit(self) -> None:
         from screening_room import kanban_sync
@@ -296,17 +469,6 @@ class CheckedReadTests(_LibraryCell):
 
         with mock.patch.object(os, "fdopen", grown):
             self.assertIsNone(kanban_sync.read_contained(path, root, 100))
-
-    def test_only_the_file_that_was_checked_is_probed(self) -> None:
-        from screening_room import mediaprobe
-
-        path = self.media("a.mp4", 60.0)
-        checked = path.stat()
-        other = self.media("b.mp4", 30.0)
-        os.replace(other, path)
-        self.assertEqual(mediaprobe.probe_media(path, checked), {})
-        self.assertEqual(mediaprobe.fingerprint(path, checked), "")
-        self.assertEqual(mediaprobe.probe_media(path, path.stat())["duration_s"], 30.0)
 
 
 class SyncTests(_LibraryCell):
@@ -358,8 +520,20 @@ class SocketTests(_LibraryCell):
             self.assertEqual(mod._hub._clients, set())
             pub = self.publish(self.media("a.mp4", 60.0))
             with client.websocket_connect(f"{API}/events?token=good") as socket:
-                client.post(f"{API}/reviews", json={"video_id": pub["video_id"], "decision": "approved"})
+                self.assertEqual(client.post(f"{API}/reviews", json={**self.watched(pub["video_id"]), "decision": "approved"}).status_code, 200)
                 self.assertEqual(socket.receive_json()["event"], "review.created")
+
+    def test_the_event_socket_stays_closed_when_the_host_cannot_be_asked(self) -> None:
+        _, client = self.api()
+
+        def broken(ws):
+            raise AttributeError("moved in a newer host")
+
+        absent = mock.patch.dict(sys.modules, {"hermes_cli": None, "hermes_cli.web_server_chat": None})
+        for label, patch in (("absent", absent), ("broken", self.host(broken))):
+            with self.subTest(label), patch, self.assertRaises(WebSocketDisconnect):
+                with client.websocket_connect(f"{API}/events?token=good"):
+                    pass
 
 
 if __name__ == "__main__":

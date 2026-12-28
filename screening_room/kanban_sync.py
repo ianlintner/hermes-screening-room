@@ -42,36 +42,63 @@ def valid_slug(s: Any) -> bool:
     return isinstance(s, str) and bool(SLUG_RE.match(s))
 
 
-def read_contained(path: Path, root: Path, max_bytes: int) -> bytes | None:
-    """The bytes of a regular file inside ``root``, or None.
+OPENS_FROM_FOLDER = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
 
-    Type and size are checked on the file that is then read, not on its name,
-    and opening it never follows a link or waits on a pipe.
+
+def open_contained(path: Path, root: Path) -> int | None:
+    """Open a regular file inside ``root`` for reading and return its descriptor, or None.
+
+    Each folder on the way is opened from the one above it, starting at
+    ``root``, and none may be a link. So the file that is opened is inside
+    ``root`` whatever happens to the names meanwhile. Never waits on a pipe.
+    Check and read the descriptor, not the path.
     """
     flags = os.O_RDONLY
-    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_BINARY"):
         flags |= getattr(os, name, 0)
     fd = -1
     try:
+        base = root.resolve(strict=True)
+        if path.is_symlink():
+            return None
         resolved = path.resolve(strict=True)
-        if path.is_symlink() or not resolved.is_relative_to(root.resolve()):
+        parts = resolved.relative_to(base).parts
+        if not parts:
             return None
-        fd = os.open(resolved, flags)
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= max_bytes:
-            return None
-        # A folder on the way may have been swapped for a link meanwhile.
-        if path.resolve(strict=True) != resolved or not os.path.samestat(os.lstat(resolved), info):
-            return None
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            data = handle.read(max_bytes + 1)
-        return data if len(data) <= max_bytes else None
+        if OPENS_FROM_FOLDER:
+            fd = os.open(base, flags | os.O_DIRECTORY)
+            for i, name in enumerate(parts):
+                below = os.open(name, flags if i == len(parts) - 1 else flags | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = below
+        else:  # Windows: names cannot be opened from a folder, so look again afterwards
+            fd = os.open(resolved, flags)
+            if path.resolve(strict=True) != resolved or not os.path.samestat(os.lstat(resolved), os.fstat(fd)):
+                raise OSError("replaced while it was opened")
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            opened, fd = fd, -1
+            return opened
+        return None
     except (OSError, RuntimeError, ValueError):
         return None
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def read_contained(path: Path, root: Path, max_bytes: int) -> bytes | None:
+    """The bytes of a non-empty regular file inside ``root``, or None. Never more than ``max_bytes``."""
+    fd = open_contained(path, root)
+    if fd is None:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            if not 0 < os.fstat(handle.fileno()).st_size <= max_bytes:
+                return None
+            data = handle.read(max_bytes + 1)
+        return data if len(data) <= max_bytes else None
+    except OSError:
+        return None
 
 
 def read_safe_json(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
@@ -102,12 +129,15 @@ def read_json_for_update(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=False)
-            f.write("\n")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
         os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except Exception:

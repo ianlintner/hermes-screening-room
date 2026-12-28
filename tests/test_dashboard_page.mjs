@@ -9,7 +9,7 @@ import { window, React, createRoot, act } from './desktop_harness.mjs'
 const SOURCE = readFileSync(new URL('../dashboard/dist/index.js', import.meta.url), 'utf8')
 const MB = 1024 * 1024
 
-const rev = (id, size = 10) => ({ id, version: `${id}-ver`, revision: 'v1', filename: `${id}.mp4`, file_path: `/lib/${id}.mp4`, media_type: 'video', size, is_latest: true, review: null, note: '' })
+const rev = (id, size = 10) => ({ id, version: `${id}-ver`, fingerprint: `${id}-print`, revision: 'v1', filename: `${id}.mp4`, file_path: `/lib/${id}.mp4`, media_type: 'video', size, is_latest: true, review: null, note: '' })
 const asset = (id, episode, review, size) => ({
   asset_id: id, project_id: 'p', episode_id: episode, title: `Asset ${id}`, note: `sha256 ${'a1'.repeat(32)}`, latest_id: `${id}-rev`, latest_revision: 'v1', latest_review: review, latest_size: 10, revisions: [rev(`${id}-rev`, size)],
 })
@@ -62,10 +62,20 @@ async function mount({ size, authRequired = false, answer, sdk = {}, globals = {
     URL: { createObjectURL: () => 'blob:held', revokeObjectURL: () => {} },
   })
   const container = window.document.body.appendChild(window.document.createElement('div'))
-  const root = createRoot(container)
-  mounted.push({ root, container })
-  await act(async () => root.render(React.createElement(pages['screening-room'])))
-  await settle()
+  let entry = null
+  const show = async () => {
+    entry = { root: createRoot(container), container }
+    mounted.push(entry)
+    await act(async () => entry.root.render(React.createElement(pages['screening-room'])))
+    await settle()
+  }
+  await show()
+  // The host unmounts the page when another tab is opened.
+  const remount = async () => {
+    mounted.splice(mounted.indexOf(entry), 1)
+    await act(async () => entry.root.unmount())
+    await show()
+  }
   const $ = (selector) => container.querySelector(selector)
   const cards = () => [...container.querySelectorAll('.hsr-card')]
   const click = async (target) => {
@@ -82,7 +92,7 @@ async function mount({ size, authRequired = false, answer, sdk = {}, globals = {
     await click(cards().find((item) => item.textContent.startsWith(code)))
     await click($('.hsr-grid .hsr-card'))
   }
-  return { container, $, cards, click, button, type, calls, openAsset }
+  return { container, $, cards, click, button, type, calls, openAsset, remount }
 }
 
 test('every request goes through the host\'s authenticated fetch', async () => {
@@ -125,7 +135,7 @@ test('on loopback a large file waits for a click; behind a sign-in it streams', 
 
   const signedIn = await mount({ size: 400 * MB, authRequired: true })
   await signedIn.openAsset('EP1')
-  assert.match(signedIn.$('video').getAttribute('src'), /\/media\/ep1a-rev\?rev=ep1a-rev-ver$/)
+  assert.match(signedIn.$('video').getAttribute('src'), /\/media\/ep1a-rev\?rev=ep1a-rev-ver&file=ep1a-rev-print$/)
 })
 
 test('a slow history answer never lands on the asset opened after it', async () => {
@@ -425,7 +435,7 @@ test('Play clip plays', async () => {
 
 test('the timeline player offers a newer or replaced file and never swaps it in', async () => {
   let state = 'one'
-  const cut = (id, version, revision) => ({ ...withTimeline().cut, video_id: id, version, revision })
+  const cut = (id, fingerprint, revision) => ({ ...withTimeline().cut, video_id: id, version: 'same', fingerprint, revision })
   const main = (id, revision) => ({ asset_id: 'ep1a', video_id: id, revision, title: 'Main cut' })
   const asked = []
   const page = await timelinePage((url) => {
@@ -439,27 +449,27 @@ test('the timeline player offers a newer or replaced file and never swaps it in'
   })
   const media = () => page.calls.filter((call) => call.url.includes('/media/')).map((call) => call.url.match(/media\/(.*)$/)[1])
   const player = shownVideo(page)
-  assert.deepEqual([asked, media()], [[null], ['a?rev=1']])
+  assert.deepEqual([asked, media()], [[null], ['a?rev=same&file=1']])
 
   state = 'two'
   await poll()
   assert.equal(asked.at(-1), 'a')
   assert.ok(shownVideo(page) === player)
   await page.click(page.button('Open v2'))
-  assert.equal(media().at(-1), 'b?rev=1')
+  assert.equal(media().at(-1), 'b?rev=same&file=1')
 
   state = 'replaced'
   await poll()
-  assert.equal(media().at(-1), 'b?rev=1')
+  assert.equal(media().at(-1), 'b?rev=same&file=1')
   assert.match(page.container.textContent, /v2 was replaced on disk/)
   await page.click(page.button('Load the new file'))
-  assert.equal(media().at(-1), 'b?rev=2')
+  assert.equal(media().at(-1), 'b?rev=same&file=2')
 
   state = 'gone'
   await poll()
-  assert.equal(media().at(-1), 'b?rev=2')
+  assert.equal(media().at(-1), 'b?rev=same&file=2')
   await page.click(page.button('Open v3'))
-  assert.equal(media().at(-1), 'c?rev=1')
+  assert.equal(media().at(-1), 'c?rev=same&file=1')
   assert.ok(!page.button('Open v3'))
 })
 
@@ -537,4 +547,84 @@ test('a draft waits with its own file or episode, and a late save clears only wh
   assert.equal(field().value, '')
   await page.click(page.button('v1 (latest)'))
   assert.equal(field().value, 'about v1, and more')
+})
+
+test('an answer asked for before a switch cannot undo it', async () => {
+  const cut = (id, revision) => ({ ...withTimeline().cut, video_id: id, version: id, revision })
+  const main = { asset_id: 'ep1a', video_id: 'b', revision: 'v2', title: 'Main cut' }
+  const waiting = []
+  let slow = false
+  const page = await timelinePage((url) => {
+    if (!url.includes('/timeline')) return null
+    const id = new URL(url, 'http://x').searchParams.get('video') || 'a'
+    const answer = [withTimeline({ cut: cut(id, id === 'a' ? 'v1' : 'v2'), main })]
+    return slow ? new Promise((resolve) => waiting.push(() => resolve(answer))) : answer
+  })
+  const playing = () => shownVideo(page).closest('.hsr-cut').textContent.match(/Main cut · (v\d)/)[1]
+  assert.equal(playing(), 'v1')
+  slow = true
+  await poll() // asks for v1 again
+  await page.click(page.button('Open v2'))
+  assert.equal(waiting.length, 2)
+  waiting[1]()
+  await settle()
+  assert.equal(playing(), 'v2')
+  waiting[0]()
+  await settle()
+  assert.equal(playing(), 'v2')
+
+  // The other way round: the refresh answers first, the switch still happens.
+  slow = false
+  const again = await timelinePage((url) => {
+    if (!url.includes('/timeline')) return null
+    const id = new URL(url, 'http://x').searchParams.get('video') || 'a'
+    const answer = [withTimeline({ cut: cut(id, id === 'a' ? 'v1' : 'v2'), main })]
+    return slow ? new Promise((resolve) => waiting.push(() => resolve(answer))) : answer
+  })
+  waiting.length = 0
+  slow = true
+  await poll()
+  await again.click(again.button('Open v2'))
+  waiting.forEach((answer) => answer())
+  await settle()
+  assert.match(again.$('.hsr-cut').textContent, /Main cut · v2/)
+})
+
+test('a clip stops where the cut leaves it, and plays on when asked', async () => {
+  const page = await timelinePage((url) => {
+    if (!url.includes('/timeline')) return null
+    const view = withTimeline()
+    view.parts = [
+      { id: 's1', kind: 'scene', label: 'S01', title: 'One', start_s: 0, end_s: 20, duration_s: 20, clip: { title: 'Clip one', latest_revision: 'v1', revisions: [rev('clip1')] } },
+      { id: 's2', kind: 'scene', label: 'S02', title: 'Two', start_s: 20, end_s: 60, duration_s: 40, clip: null },
+    ]
+    return [view]
+  })
+  await page.click(page.button('Play clip v1'))
+  const clip = shownVideo(page)
+  await loaded(clip, 30)
+  Object.defineProperty(clip, 'paused', { get: () => clip.dataset.playing !== 'yes', configurable: true })
+  const reach = async (time) => {
+    clip.currentTime = time
+    await act(async () => void clip.dispatchEvent(new window.Event('timeupdate', { bubbles: true })))
+  }
+  await reach(19.8)
+  assert.equal(clip.paused, false)
+  await reach(20.05)
+  assert.equal(clip.paused, true)
+  assert.match(page.$('.hsr-cut').textContent, /Play on for the rest/)
+  clip.play()
+  await reach(20.3)
+  await reach(25)
+  assert.equal(clip.paused, false)
+  assert.doesNotMatch(page.$('.hsr-cut').textContent, /Play on for the rest/)
+})
+
+test('a draft is still there after visiting another tab of the dashboard', async () => {
+  const page = await mount()
+  await page.openAsset('EP1')
+  await page.type(page.$('textarea'), 'half a thought')
+  await page.remount()
+  await page.openAsset('EP1')
+  assert.equal(page.$('textarea').value, 'half a thought')
 })

@@ -229,7 +229,7 @@ Approval and gate semantics remain in the native review UI. See
 ## Security & Architecture Invariants
 
 - **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.
-- **Strict containment**: Media scanning and streaming reject symlinks and paths resolving outside `library_root`. Review submissions verify the revision version hash (`409 Conflict` if a file changed on disk).
+- **Strict containment**: Media scanning and streaming reject symlinks and paths resolving outside `library_root`. Every file is opened folder by folder from the library root and checked on the open file, not on its name. Review submissions name the watched file by version and content fingerprint (`409 Conflict` if another one is there by now).
 - **A review belongs to one file**: a file that takes the place of a reviewed one is a new version without that review, even when its size and date are the same. The ledger keeps a fingerprint (samples of the content) of every reviewed file to tell them apart.
 - **Read-only Kanban access**: Kanban SQLite databases are opened strictly with `?mode=ro` and only for explicitly declared board slugs.
 - **SDK-clean Desktop surface**: Zero raw `window.hermesDesktop` bridge access, zero `eval`/script injection, zero app-internal DOM scraping.
@@ -248,6 +248,9 @@ node --test tests/test_desktop_plugin.mjs
 # Official Hermes catalog & runtime validation
 hermes plugins validate .
 hermes plugins doctor .
+
+# Inside a real dashboard, without and with a sign-in (needs an installed Hermes; not run by CI)
+<hermes-agent>/venv/bin/python tests/host/check_dashboard.py
 ```
 
 ## License

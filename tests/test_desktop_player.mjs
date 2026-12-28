@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
 import { window, React, createRoot, act, sdk, stateOf, plugin, internals } from './desktop_harness.mjs'
 
-const { AssetReviewViewer, $selectedVideoId } = internals
+const { AssetReviewViewer, $drafts, $selectedVideoId } = internals
 
 // --- helpers ---
 const rev = (id, version = 'v1') => ({
@@ -23,6 +23,7 @@ afterEach(async () => {
     container.remove()
   }
   $selectedVideoId.set(null)
+  $drafts.set({})
   sdk.reviews = []
 })
 
@@ -171,7 +172,7 @@ test('a pending resume never reaches another revision', async () => {
   stateOf(ui.video()).currentTime = 41
   await ui.emit('error')
   await act(async () => $selectedVideoId.set('r1'))
-  assert.match(ui.video().src, /^hermes-media:.*r1\.mp4\?v=v1$/)
+  assert.match(ui.video().src, /^hermes-media:.*r1\.mp4\?v=r1%3Av1%3A$/)
   await ui.load()
   assert.equal(ui.video().currentTime, 0)
 })
@@ -453,4 +454,31 @@ test('a draft waits with its own revision, and a late save clears only what it s
   await write('second thought, and a third')
   await act(async () => done())
   assert.equal(field().value, 'second thought, and a third')
+})
+
+test('a draft is still there after leaving the review page and coming back', async () => {
+  const first = await mount([rev('r1')])
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(first.$('textarea'), 'half a thought')
+    first.$('textarea').dispatchEvent(new window.Event('input', { bubbles: true }))
+  })
+  const { root, container } = mounted.pop()
+  await act(async () => root.unmount())
+  container.remove()
+  const again = await mount([rev('r1')])
+  assert.equal(again.$('textarea').value, 'half a thought')
+})
+
+test('a file swapped for one of the same date and size cannot be reviewed unseen', async (t) => {
+  const posted = []
+  sdk.mutation = () => ({ mutate: ({ body }) => posted.push(body.fingerprint), isPending: false })
+  t.after(() => delete sdk.mutation)
+  const ui = await mount([{ ...rev('r1', 'same'), fingerprint: 'first' }])
+  const player = ui.video()
+  await ui.render({ ...ui.asset, revisions: [{ ...rev('r1', 'same'), fingerprint: 'second' }] })
+  assert.ok(ui.video() !== player, 'the player loads the new file')
+  assert.equal(ui.byText('Approve').disabled, true)
+  await ui.click(ui.byText('Review the new file'))
+  await ui.click(ui.byText('Approve'))
+  assert.deepEqual(posted, ['second'])
 })

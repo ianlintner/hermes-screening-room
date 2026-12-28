@@ -125,7 +125,7 @@ source += `
 export const internals = {
   AssetReviewViewer, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges,
   TimelineWorkspace, FilmTiles, EpisodeDetailView, ScreeningDirectiveCard, EpisodeCard, CutStrip,
-  $episodeTab, $timelineSeek, $selectedProject, $selectedEpisode, $selectedAssetId,
+  $drafts, $episodeTab, $timelineSeek, $selectedProject, $selectedEpisode, $selectedAssetId,
   tlTicks, tlPartIndexAt, tlSnap, tlZoomToPps, tlSampleStep, fmtTimecode, fmtDuration, fmtRulerLabel, TL_PAD,
 }
 `

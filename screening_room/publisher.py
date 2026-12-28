@@ -8,7 +8,8 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-from typing import Any, Iterator
+import time
+from typing import Any, Callable, Iterator
 
 from . import catalog, kanban_sync
 from .config import ScreeningConfig
@@ -24,34 +25,61 @@ def _safe_stem(raw: str) -> str:
     return cleaned[:96]
 
 
+LOCK_NAME = ".publish.lock"
+LOCK_WAIT_S = 30.0
+
+
 @contextmanager
 def _one_at_a_time(directory: Path) -> Iterator[None]:
     """Serialise publishers of one folder, across processes.
 
-    The folder itself is locked, so nothing is left behind. Where that is not
-    possible (Windows, some network drives) publishing goes on without it.
+    The folder itself is locked, so nothing is left behind. Where folders
+    cannot be locked (Windows, some network drives) a lock file takes its
+    place; publishing never goes on without one of the two.
     """
+    fd = -1
     try:
         import fcntl
 
         fd = os.open(directory, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
     except (ImportError, OSError):
-        yield
-        return
-    try:
+        if fd >= 0:
+            os.close(fd)
+        fd = -1
+    if fd >= 0:
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        except OSError:
-            pass
+            yield
+        finally:
+            os.close(fd)
+        return
+
+    lock = directory / LOCK_NAME
+    deadline = time.monotonic() + LOCK_WAIT_S
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+            break
+        except (FileExistsError, PermissionError) as exc:  # Windows: also while it is being deleted
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Another publish holds {lock}. If none is running, delete that file and try again."
+                ) from exc
+            time.sleep(0.05)
+    try:
         yield
     finally:
-        os.close(fd)
+        os.unlink(lock)
 
 
-def _record(root: Path, dest_dir: Path, dest_name: str, changes: dict[str, str]) -> None:
-    """Merge one file's entry into the folder's asset.json. Raises rather than lose any other."""
+def _record(root: Path, dest_dir: Path, dest_name: str, changes: dict[str, str]) -> Callable[[], None]:
+    """Merge one file's entry into the folder's asset.json and return how to undo it.
+
+    Raises rather than lose any other entry.
+    """
     path = dest_dir / "asset.json"
     sidecar = kanban_sync.read_json_for_update(path, root, catalog.MAX_SIDECAR_BYTES)
+    before = kanban_sync.read_contained(path, root, catalog.MAX_SIDECAR_BYTES)
     files_map = dict(sidecar["files"]) if isinstance(sidecar.get("files"), dict) else {}
     entry = files_map.get(dest_name)
     files_map[dest_name] = {**(entry if isinstance(entry, dict) else {}), **changes}
@@ -59,6 +87,14 @@ def _record(root: Path, dest_dir: Path, dest_name: str, changes: dict[str, str])
     if len(json.dumps(sidecar, indent=2).encode("utf-8")) >= catalog.MAX_SIDECAR_BYTES:
         raise ValueError(f"asset.json in {dest_dir.name}/ is full; publish into a subgroup")
     kanban_sync.atomic_write_json(path, sidecar)
+
+    def undo() -> None:
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            kanban_sync.atomic_write_text(path, before.decode("utf-8"))
+
+    return undo
 
 
 def publish_asset_file(
@@ -144,6 +180,7 @@ def publish_asset_file(
 
             # Recorded before the file appears: it is never seen without its
             # title and part, and a sidecar that cannot be updated publishes nothing.
+            undo = None
             if title or note or part_id:
                 changes = {"label": rev_label}
                 if title:
@@ -152,8 +189,13 @@ def publish_asset_file(
                     changes["note"] = note.strip()
                 if part_id:
                     changes["part"] = part_id
-                _record(cfg.library_root, dest_dir, dest_name, changes)
-            os.replace(tmp_name, dest_path)
+                undo = _record(cfg.library_root, dest_dir, dest_name, changes)
+            try:
+                os.replace(tmp_name, dest_path)
+            except BaseException:
+                if undo:
+                    undo()
+                raise
     except BaseException:
         try:
             os.unlink(tmp_name)

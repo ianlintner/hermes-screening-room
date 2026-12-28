@@ -13,10 +13,11 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-import stat as stat_mode
 import struct
 import threading
 from typing import Any
+
+from . import kanban_sync
 
 PROBE_SUFFIXES = frozenset((".mp4", ".m4v", ".mov", ".m4a"))
 
@@ -47,7 +48,11 @@ class _Reader:
     def read(self, offset: int, length: int) -> bytes:
         if offset < 0 or length <= 0 or offset + length > self.size:
             return b""
-        data = os.pread(self.fd, length, offset)
+        if hasattr(os, "pread"):
+            data = os.pread(self.fd, length, offset)
+        else:  # Windows; nobody else reads from this descriptor
+            os.lseek(self.fd, offset, os.SEEK_SET)
+            data = os.read(self.fd, length)
         return data if len(data) == length else b""
 
 
@@ -200,47 +205,39 @@ def _parse(reader: _Reader) -> dict[str, Any]:
     return result
 
 
-def probe_media(path: Path, stat: os.stat_result | None = None) -> dict[str, Any]:
-    """Return duration and picture facts for an ISO BMFF file, or {}.
-
-    Keys (all optional except duration_s when the result is non-empty):
-    duration_s, width, height, fps, frames, has_video, has_audio.
-
-    Pass the ``stat`` the caller already holds to answer a repeat scan from
-    the cache without opening the file. It also names the file that was
-    checked: another one in its place is not read.
-    """
-    if path.suffix.lower() not in PROBE_SUFFIXES:
-        return {}
-    if stat is not None:
-        with _cache_lock:
-            cached = _cache.get(_identity(path, stat))
-        if cached is not None:
-            return dict(cached)
-    flags = os.O_RDONLY
-    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
-        flags |= getattr(os, name, 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
+def probe_media(path: Path) -> dict[str, Any]:
+    """``probe_fd`` for one file by name, wherever it is."""
+    fd = kanban_sync.open_contained(path, path.parent)
+    if fd is None:
         return {}
     try:
-        info = os.fstat(fd)
-        if not stat_mode.S_ISREG(info.st_mode) or (stat is not None and not os.path.samestat(info, stat)):
-            return {}
-        key = _identity(path, info)
-        with _cache_lock:
-            cached = _cache.get(key)
-        if cached is not None:
-            return dict(cached)
-        try:
-            result = _parse(_Reader(fd, info.st_size))
-        except (OSError, struct.error, ValueError, OverflowError):
-            result = {}
+        return probe_fd(fd, path, os.fstat(fd))
     except OSError:
         return {}
     finally:
         os.close(fd)
+
+
+def probe_fd(fd: int, path: Path, info: os.stat_result) -> dict[str, Any]:
+    """Duration and picture facts of an open ISO BMFF file, or {}.
+
+    Keys (all optional except duration_s when the result is non-empty):
+    duration_s, width, height, fps, frames, has_video, has_audio.
+
+    ``info`` is the descriptor's own ``fstat``. A file seen before is answered
+    from the cache without reading it.
+    """
+    if path.suffix.lower() not in PROBE_SUFFIXES:
+        return {}
+    key = _identity(path, info)
+    with _cache_lock:
+        cached = _cache.get(key)
+    if cached is not None:
+        return dict(cached)
+    try:
+        result = _parse(_Reader(fd, info.st_size))
+    except (OSError, struct.error, ValueError, OverflowError):
+        result = {}
     with _cache_lock:
         if len(_cache) >= _CACHE_LIMIT:
             _cache.clear()
@@ -248,35 +245,32 @@ def probe_media(path: Path, stat: os.stat_result | None = None) -> dict[str, Any
     return dict(result)
 
 
-def fingerprint(path: Path, stat: os.stat_result) -> str:
-    """Identify what a file holds from evenly spaced samples of it, or ``""``.
+def fingerprint_fd(fd: int, path: Path, info: os.stat_result) -> str:
+    """Identify what an open file holds from evenly spaced samples of it, or ``""``.
 
     Tells two files of the same size and date apart without reading either in
-    full. A small file is read whole. ``stat`` names the file that was checked:
-    another one in its place is not read.
+    full. A small file is read whole.
     """
-    key = _identity(path, stat)
+    key = _identity(path, info)
     with _cache_lock:
         cached = _prints.get(key)
     if cached is not None:
         return cached
-    flags = os.O_RDONLY
-    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC"):
-        flags |= getattr(os, name, 0)
+    size = info.st_size
+    digest = hashlib.sha256(str(size).encode("ascii"))
+    if size <= _PRINT_SAMPLES * _PRINT_SAMPLE_BYTES:
+        spans = [(0, size)]
+    else:
+        last = size - _PRINT_SAMPLE_BYTES
+        spans = [(last * i // (_PRINT_SAMPLES - 1), _PRINT_SAMPLE_BYTES) for i in range(_PRINT_SAMPLES)]
+    reader = _Reader(fd, size)
     try:
-        with open(os.open(path, flags), "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if not stat_mode.S_ISREG(info.st_mode) or _identity(path, info) != key:
+        for offset, length in spans:
+            sample = reader.read(offset, length)
+            if not sample:
                 return ""
-            digest = hashlib.sha256(str(info.st_size).encode("ascii"))
-            if info.st_size <= _PRINT_SAMPLES * _PRINT_SAMPLE_BYTES:
-                digest.update(handle.read(_PRINT_SAMPLES * _PRINT_SAMPLE_BYTES))
-            else:
-                last = info.st_size - _PRINT_SAMPLE_BYTES
-                for i in range(_PRINT_SAMPLES):
-                    handle.seek(last * i // (_PRINT_SAMPLES - 1))
-                    digest.update(handle.read(_PRINT_SAMPLE_BYTES))
-    except OSError:
+            digest.update(sample)
+    except (OSError, ValueError):
         return ""
     result = digest.hexdigest()[:32]
     with _cache_lock:

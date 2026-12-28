@@ -26,10 +26,10 @@ from .config import ScreeningConfig
 # A packaging duration this close to the file's is the same cut.
 DURATION_TOLERANCE_S = 0.5
 DURATION_TOLERANCE_RATIO = 0.005
-# A note made exactly at a part's start can be stored up to half a rounding step
-# before it. Stamps are kept in thousandths; older ones are in hundredths.
-STAMP_ROUNDING_S = 0.0006
-OLD_STAMP_ROUNDING_S = 0.006
+# Stamps and part starts are both kept in thousandths of a second. Older stamps
+# were rounded to hundredths: one made at a part's start can lie just before it.
+STAMP_SLACK_S = 0.0001
+OLD_STAMP_SLACK_S = 0.006
 # A stamp on the last frame can read a little past the measured length.
 STAMP_END_TOLERANCE_S = 0.5
 MAX_RELATED = 12
@@ -43,6 +43,7 @@ def _revision_view(rev: Mapping[str, Any]) -> dict[str, Any]:
         "id": rev["id"],
         "revision": rev["revision"],
         "version": rev["version"],
+        "fingerprint": rev["fingerprint"],
         "review": rev.get("review"),
         "is_latest": bool(rev.get("is_latest")),
         "filename": rev["filename"],
@@ -245,6 +246,7 @@ def build_episode_timeline(
     if cut_asset:
         labels = {r["id"]: r["revision"] for r in cut_asset["revisions"]}
         versions = {r["id"]: r["version"] for r in cut_asset["revisions"]}
+        exact_from = reviews.exact_stamps_from(cfg.reviews_db)
         rows = reviews.list_reviews(cfg.reviews_db, video_ids=list(labels), limit=REVIEW_LIMIT)
         for row in rows:
             on_cut = row["video_id"] == cut_rev["id"] and row["version"] == cut_rev["version"]
@@ -269,7 +271,7 @@ def build_episode_timeline(
             # The part on screen at that moment. Only this revision's notes have
             # one: the same second of another revision is other footage.
             item["part_id"] = None
-            slack = OLD_STAMP_ROUNDING_S if round(time_s, 2) == time_s else STAMP_ROUNDING_S
+            slack = STAMP_SLACK_S if exact_from is not None and row["id"] >= exact_from else OLD_STAMP_SLACK_S
             if on_cut and (not duration or time_s <= duration + STAMP_END_TOLERANCE_S):
                 for part in parts:
                     if part["start_s"] <= time_s + slack:
@@ -286,6 +288,7 @@ def build_episode_timeline(
             "asset_title": cut_asset["title"],
             "video_id": cut_rev["id"],
             "version": cut_rev["version"],
+            "fingerprint": cut_rev["fingerprint"],
             "revision": cut_rev["revision"],
             "review": cut_rev.get("review"),
             "is_latest": bool(cut_rev.get("is_latest")),

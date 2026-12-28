@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
 import { window, React, createRoot, act, sdk, stateOf, internals } from './desktop_harness.mjs'
 
-const { ScreeningDirectiveCard, $selectedAssetId, TimelineWorkspace, FilmTiles, CutStrip, $timelineSeek, tlTicks, tlPartIndexAt, tlSnap, tlZoomToPps, tlSampleStep, fmtTimecode, fmtDuration } = internals
+const { EpisodeDetailView, $drafts, $episodeTab, ScreeningDirectiveCard, $selectedAssetId, TimelineWorkspace, FilmTiles, CutStrip, $timelineSeek, tlTicks, tlPartIndexAt, tlSnap, tlZoomToPps, tlSampleStep, fmtTimecode, fmtDuration } = internals
 
 // --- fixture: a 100 s cut in three parts; the second has its own 20 s clip ---
 const revision = (id, revisionLabel, extra = {}) => ({
@@ -18,7 +18,7 @@ const noteRow = (id, time, extra = {}) => ({
 })
 const timeline = (extra = {}) => ({
   project_id: 'p', episode_id: 'e', episode_title: 'Episode', code: 'E', duration_s: 100, fps: 30, frames: 3000,
-  cut: { asset_id: 'a1', asset_title: 'Main cut', video_id: 'cut1', version: 'cut1-ver', revision: 'v2', review: null, is_latest: true, filename: 'cut1.mp4', file_path: '/lib/cut1.mp4', media_type: 'video', mime_type: 'video/mp4', size: 10, modified: 0, width: 1920, height: 1080 },
+  cut: { asset_id: 'a1', asset_title: 'Main cut', video_id: 'cut1', version: 'cut1-ver', fingerprint: 'cut1-print', revision: 'v2', review: null, is_latest: true, filename: 'cut1.mp4', file_path: '/lib/cut1.mp4', media_type: 'video', mime_type: 'video/mp4', size: 10, modified: 0, width: 1920, height: 1080 },
   cuts: [],
   timing: { source: 'manifest', declared_duration_s: 100, matches_cut: true },
   parts: [
@@ -42,6 +42,7 @@ afterEach(async () => {
     container.remove()
   }
   $timelineSeek.set(null)
+  $drafts.set({})
   delete sdk.timeline
   delete sdk.mutation
   delete sdk.failing
@@ -103,8 +104,8 @@ test('a moment on a boundary belongs to the part that starts there', () => {
   const { parts } = timeline()
   assert.equal(tlPartIndexAt(parts, 0), 0)
   assert.equal(tlPartIndexAt(parts, 29.98), 0)
-  // A note stamped at a start of 30.004 is stored as 30.00.
-  assert.equal(tlPartIndexAt([part('a', 0, 0, 30.004), part('b', 1, 30.004, 60)], 30), 1)
+  const pair = [part('a', 0, 0, 20.333), part('b', 1, 20.333, 60)]
+  assert.deepEqual([20.33, 20.332, 20.333].map((time) => tlPartIndexAt(pair, time)), [0, 0, 1])
   assert.equal(tlPartIndexAt(parts, 30), 1)
   assert.equal(tlPartIndexAt(parts, 1000), 2)
   assert.equal(tlPartIndexAt([part('x', 0, 10, 20)], 3), -1)
@@ -220,7 +221,7 @@ test('N stamps the playhead and the note is filed against the cut on screen', as
   await view.write('hold this longer')
   await view.click(view.buttonNamed(/Add note/))
   assert.deepEqual(posted, [
-    { video_id: 'cut1', version: 'cut1-ver', decision: 'feedback', note: 'hold this longer', time_s: 47.25, reviewer: 'owner', source: 'hermes-desktop' },
+    { video_id: 'cut1', version: 'cut1-ver', fingerprint: 'cut1-print', decision: 'feedback', note: 'hold this longer', time_s: 47.25, reviewer: 'owner', source: 'hermes-desktop' },
   ])
 })
 
@@ -560,8 +561,18 @@ test('a note cannot be filed against the cut while a clip is on screen', async (
   await view.press('n')
   await view.write('half a thought')
   await view.click(view.$('.sr-tl-clip[data-state=loaded]'))
-  await view.load(45)
-  await at(view, 44) // the clip is longer than its slot, which ends at 60
+  await view.load(45) // longer than its slot, which ends at 60
+  stateOf(view.video()).paused = false
+  await at(view, 29.5)
+  assert.equal(stateOf(view.video()).paused, false)
+  await at(view, 30)
+  assert.equal(stateOf(view.video()).paused, true, 'the cut leaves the clip here')
+  assert.match(view.container.textContent, /Play on for the rest/)
+  stateOf(view.video()).paused = false
+  await at(view, 30.5)
+  await at(view, 44)
+  assert.equal(stateOf(view.video()).paused, false, 'asked for the rest')
+  assert.doesNotMatch(view.container.textContent, /Play on for the rest/)
   await view.click(view.buttonNamed(/^Notes/))
   assert.ok(!view.$('textarea'))
   assert.ok(!view.buttonNamed(/Approve cut/))
@@ -606,4 +617,42 @@ test('a chapter that was given a clip shows it', async () => {
   assert.equal(view.$$('.sr-tl-clip').length, 1)
   await view.click(view.$('.sr-tl-block[data-part="two"]'))
   assert.ok(view.buttonNamed(/^Play clip$/))
+})
+
+test('a draft is still there after leaving the timeline, and is kept apart from the episode gate', async () => {
+  const first = await mount()
+  await first.load()
+  await at(first, 12)
+  await first.press('n')
+  await first.write('half a thought')
+  const { root, container } = mounted.pop()
+  await act(async () => root.unmount())
+  container.remove()
+
+  const again = await mount()
+  await again.load()
+  await again.click(again.buttonNamed(/^Notes/))
+  assert.equal(again.$('textarea').value, 'half a thought')
+  assert.match(again.container.textContent, /00:12/)
+
+  // The gate on the episode's other tab, closed and opened again.
+  $episodeTab.set('assets')
+  const episode = { project_id: 'p', episode_id: 'e', title: 'Episode', code: 'E', assets: [], cut: null, asset_count: 0, approved_assets: 0, feedback_assets: 0, unreviewed_assets: 0, latest_modified: 0, folder_rel: 'x' }
+  const gate = async () => {
+    const box = window.document.body.appendChild(window.document.createElement('div'))
+    const at = createRoot(box)
+    mounted.push({ root: at, container: box })
+    await act(async () => at.render(React.createElement(EpisodeDetailView, { episode, defaultReviewer: 'owner', onBack: () => {}, onSelectAsset: () => {}, onMutated: () => {} })))
+    return box.querySelector('textarea')
+  }
+  const field = await gate()
+  assert.equal(field.value, '')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set.call(field, 'not yet')
+    field.dispatchEvent(new window.Event('input', { bubbles: true }))
+  })
+  const closed = mounted.pop()
+  await act(async () => closed.root.unmount())
+  closed.container.remove()
+  assert.equal((await gate()).value, 'not yet')
 })

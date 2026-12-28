@@ -52,7 +52,14 @@ CREATE TABLE IF NOT EXISTS reviewed_files (
     fingerprint TEXT NOT NULL,
     PRIMARY KEY (video_id, version)
 );
+CREATE TABLE IF NOT EXISTS ledger_marks (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
+);
 """
+# Reviews from this id on keep their stamp in thousandths of a second. Earlier
+# ones were rounded to hundredths, which can move a note off its part's start.
+EXACT_STAMPS_FROM = "exact_stamps_from"
 
 
 def utc_now() -> str:
@@ -76,6 +83,10 @@ def init_db(db_path: Path) -> Path:
     with closing(_connect(db_path)) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        conn.execute(
+            "INSERT OR IGNORE INTO ledger_marks (name, value) SELECT ?, COALESCE(MAX(id), 0) + 1 FROM reviews",
+            (EXACT_STAMPS_FROM,),
+        )
         conn.commit()
     try:
         os.chmod(db_path, 0o600)
@@ -98,6 +109,17 @@ def latest_asset_decisions(db_path: Path) -> dict[tuple[str, str], str]:
             """
         ).fetchall()
     return {(r["video_id"], r["version"]): r["decision"] for r in rows}
+
+
+def exact_stamps_from(db_path: Path) -> int | None:
+    """The first review id whose stamp was not rounded to hundredths, or None when there is none yet."""
+    if not db_path.is_file():
+        return None
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, "ledger_marks"):
+            return None
+        row = conn.execute("SELECT value FROM ledger_marks WHERE name = ?", (EXACT_STAMPS_FROM,)).fetchone()
+    return int(row["value"]) if row else None
 
 
 def reviewed_files(db_path: Path) -> dict[tuple[str, str], str]:
