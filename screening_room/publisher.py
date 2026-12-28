@@ -151,7 +151,9 @@ def publish_asset_file(
     fd, tmp_name = tempfile.mkstemp(prefix=".pub-", suffix=ext, dir=str(dest_dir))
     os.close(fd)
     try:
-        shutil.copy2(src, tmp_name)
+        # Not copy2: the file's time must say when it arrived, not when it was rendered,
+        # or a cut added after an episode closed would look as if it had been covered.
+        shutil.copyfile(src, tmp_name)
         os.chmod(tmp_name, 0o644)
         with _one_at_a_time(dest_dir):
             # Determine next revision number by inspecting existing files with matching base stem
@@ -191,6 +193,10 @@ def publish_asset_file(
                     changes["part"] = part_id
                 undo = _record(cfg.library_root, dest_dir, dest_name, changes)
             try:
+                # Stamp right before the rename so even a scan racing the replace sees the
+                # arrival time, never the staged copy's original render time.
+                now = time.time()
+                os.utime(tmp_name, (now, now))
                 os.replace(tmp_name, dest_path)
             except BaseException:
                 if undo:

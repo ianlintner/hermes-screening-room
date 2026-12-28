@@ -362,6 +362,137 @@ test('a save that returns after moving on leaves the next asset alone', async (t
   assert.doesNotMatch(ui.container.textContent, /Review saved/)
 })
 
+test('assets of a published episode read as published, never as approved or waiting', async (t) => {
+  const asset = (id, latest_review, review_state) => ({
+    asset_id: id, project_id: 'p', episode_id: 'e', title: `asset ${id}`, latest_id: id, latest_review, review_state,
+    revisions: [{ ...rev(id), review: latest_review }],
+  })
+  const assets = [asset('a', null, 'published'), asset('b', 'feedback', 'published'), asset('c', 'approved', 'approved')]
+  const episode = {
+    project_id: 'p', project_title: 'P', episode_id: 'e', code: 'E', title: 'Ep', kind: 'Episode', assets, asset_count: 3,
+    revision_count: 3, approved_assets: 1, feedback_assets: 0, unreviewed_assets: 0, closed_assets: 2, gate_decision: null,
+    gate_reviews: [], release: { date: '2026-01-05', url: 'https://youtu.be/x' },
+  }
+  const summary = { unreviewed_assets: 0, feedback_assets: 0, approved_assets: 1, closed_assets: 2 }
+  sdk.reviews = { assets, episodes: [episode], projects: [{ project_id: 'p', title: 'P', episodes: [episode] }], summary }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  t.after(() => {
+    internals.$view.set('projects')
+    internals.$selectedProject.set(null)
+    internals.$selectedEpisode.set(null)
+    sdk.reviews = []
+  })
+  const show = (set) =>
+    act(async () => {
+      set()
+      root.render(React.createElement(internals.ScreeningRoomPage))
+    })
+  await show(() => internals.$view.set('assets'))
+  const assetCards = [...container.querySelectorAll('[data-sr-asset]')].map((card) => card.textContent)
+  assert.equal(assetCards.length, 3)
+  assert.equal(assetCards.filter((text) => text.includes('Published, not approved')).length, 2)
+  assetCards.forEach((text) => assert.doesNotMatch(text, /awaiting review|Needs review/))
+  await show(() => {
+    internals.$view.set('projects')
+    internals.$selectedProject.set('p')
+    internals.$selectedEpisode.set('e')
+  })
+  assert.match(container.textContent, /No episode approval/)
+  assert.match(container.textContent, /Published 2026-01-05/)
+  assert.match(container.textContent, /1\/3 approved/)
+  assert.match(container.textContent, /2 closed/)
+  sdk.reviews = []
+  await act(async () => root.render(React.createElement(AssetReviewViewer, { asset: assets[1], episode, allAssets: assets })))
+  assert.match(container.textContent, /published on 2026-01-05, so no review is needed. The last verdict here was feedback/)
+})
+
+test('a selected older revision does not inherit the latest revision closure', async (t) => {
+  const asset = {
+    asset_id: 'a', project_id: 'p', episode_id: 'e', title: 'Two cuts', latest_id: 'v2', latest_revision: 'v2',
+    review_state: 'published',
+    revisions: [
+      { ...rev('v2'), revision: 'v2', is_latest: true, review: null, review_state: 'open' },
+      { ...rev('v1'), revision: 'v1', is_latest: false, review: 'feedback', review_state: 'feedback' },
+    ],
+  }
+  const episode = {
+    project_id: 'p', project_title: 'P', episode_id: 'e', title: 'Ep', asset_count: 1, closed_assets: 1,
+    unreviewed_assets: 0, feedback_assets: 1, revision_count: 2, approved_assets: 0,
+    gate_reviews: [], release: { date: '2026-01-05', url: 'https://youtu.be/x' },
+  }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  const show = (videoId) =>
+    act(async () => {
+      internals.$selectedVideoId.set(videoId)
+      root.render(React.createElement(AssetReviewViewer, { asset, episode, allAssets: [asset] }))
+    })
+  await show('v1')
+  assert.match(container.textContent, /Feedback/)
+  assert.doesNotMatch(container.textContent, /no review is needed/)
+  await show('v2')
+  assert.match(container.textContent, /Published/)
+  t.after(() => {
+    internals.$selectedVideoId.set(null)
+  })
+})
+
+test('a revision with only review_state and no is_latest pins the fallback', async (t) => {
+  const asset = {
+    asset_id: 'a', project_id: 'p', episode_id: 'e', title: 'No flag', latest_id: 'v2', latest_revision: 'v2',
+    review_state: 'open',
+    revisions: [
+      { ...rev('v2'), revision: 'v2', review_state: 'open' },
+      { ...rev('v1'), revision: 'v1', review_state: 'feedback' },
+    ],
+  }
+  const episode = {
+    project_id: 'p', project_title: 'P', episode_id: 'e', title: 'Ep', asset_count: 1, closed_assets: 1,
+    unreviewed_assets: 1, feedback_assets: 1, revision_count: 2, approved_assets: 0,
+    gate_reviews: [], release: { date: '2026-01-05', url: 'https://youtu.be/x' },
+  }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  await act(async () => {
+    internals.$selectedVideoId.set('v1')
+    root.render(React.createElement(AssetReviewViewer, { asset, episode, allAssets: [asset] }))
+  })
+  assert.match(container.textContent, /Feedback/)
+  assert.doesNotMatch(container.textContent, /no review is needed/)
+  t.after(() => { internals.$selectedVideoId.set(null) })
+})
+
+test('directive for an explicit older video shows that revision verdict', async (t) => {
+  const asset = {
+    asset_id: 'a', project_id: 'p', episode_id: 'e', title: 'Two cuts', latest_id: 'v2', latest_revision: 'v2',
+    review_state: 'published',
+    revisions: [
+      { ...rev('v2'), revision: 'v2', is_latest: true, review: null, review_state: 'open' },
+      { ...rev('v1'), revision: 'v1', is_latest: false, review: 'feedback', review_state: 'feedback' },
+    ],
+  }
+  sdk.reviews = { assets: [asset], episodes: [], projects: [], summary: {} }
+  const container = window.document.body.appendChild(window.document.createElement('div'))
+  const root = createRoot(container)
+  mounted.push({ root, container })
+  t.after(() => { sdk.reviews = [] })
+  const render = (video) =>
+    act(async () => {
+      root.render(React.createElement(internals.ScreeningDirectiveCard, {
+        attrs: { project: 'p', episode: 'e', asset: 'a', video },
+      }))
+    })
+  await render('v1')
+  assert.match(container.textContent, /Feedback/)
+  assert.match(container.textContent, /v1/)
+  await render('v2')
+  assert.match(container.textContent, /Published/)
+})
+
 test('a file overwritten on disk cannot be reviewed until it is looked at again', async (t) => {
   const posted = []
   sdk.mutation = () => ({ mutate: ({ body }) => posted.push(body.version), isPending: false })
@@ -482,3 +613,4 @@ test('a file swapped for one of the same date and size cannot be reviewed unseen
   await ui.click(ui.byText('Approve'))
   assert.deepEqual(posted, ['second'])
 })
+

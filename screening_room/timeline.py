@@ -38,13 +38,18 @@ MAX_GENERAL_NOTES = 50
 REVIEW_LIMIT = 500
 
 
-def _revision_view(rev: Mapping[str, Any]) -> dict[str, Any]:
+def _revision_view(rev: Mapping[str, Any], closure_state: str | None = None) -> dict[str, Any]:
+    own = rev.get("review")
     return {
         "id": rev["id"],
         "revision": rev["revision"],
         "version": rev["version"],
         "fingerprint": rev["fingerprint"],
-        "review": rev.get("review"),
+        # The revision's own verdict. ``review_state`` is the closure-aware
+        # one for the latest revision (published / episode_approved), so a
+        # timeline view agrees with the asset list about what still needs review.
+        "review": own,
+        "review_state": closure_state or rev.get("review_state") or (own if own in ("approved", "feedback") else "open"),
         "is_latest": bool(rev.get("is_latest")),
         "filename": rev["filename"],
         "file_path": rev["file_path"],
@@ -59,6 +64,8 @@ def _revision_view(rev: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _asset_view(asset: Mapping[str, Any]) -> dict[str, Any]:
+    state = asset.get("review_state")
+    asset_state = state if isinstance(state, str) and state else (asset.get("latest_review") or "open")
     return {
         "asset_id": asset["asset_id"],
         "title": asset["title"],
@@ -66,9 +73,15 @@ def _asset_view(asset: Mapping[str, Any]) -> dict[str, Any]:
         "latest_id": asset["latest_id"],
         "latest_revision": asset["latest_revision"],
         "latest_review": asset.get("latest_review"),
+        # The closure-aware verdict for the latest revision. Falls back to the raw
+        # ledger value for older catalogs that never computed it.
+        "review_state": asset_state,
         "revision_count": asset["revision_count"],
         "duration_s": asset.get("latest_duration_s"),
-        "revisions": [_revision_view(rev) for rev in asset["revisions"]],
+        "revisions": [
+            _revision_view(rev, asset_state if rev.get("is_latest", False) and rev.get("id") == asset.get("latest_id") else None)
+            for rev in asset["revisions"]
+        ],
     }
 
 
@@ -291,6 +304,9 @@ def build_episode_timeline(
             "fingerprint": cut_rev["fingerprint"],
             "revision": cut_rev["revision"],
             "review": cut_rev.get("review"),
+            "review_state": cut_asset.get("review_state") if cut_rev.get("is_latest") else (
+                cut_rev.get("review_state") or (cut_rev.get("review") if cut_rev.get("review") in ("approved", "feedback") else "open")
+            ),
             "is_latest": bool(cut_rev.get("is_latest")),
             "filename": cut_rev["filename"],
             "file_path": cut_rev["file_path"],

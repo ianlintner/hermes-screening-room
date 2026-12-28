@@ -13,6 +13,22 @@ When you approve or send feedback on an episode whose project has a `kanban_boar
 
 `OWNER HOLD` cards are never unblocked, and a follow-up card is not a publish order. The `reviewer` field and request `source` are only display/provenance labels: an anonymous submission still records a verdict and creates a follow-up, but it cannot resume work. Host admission is stored in a dedicated `admitted_by_host` ledger flag that only the authenticated request path writes; direct DB/CLI writers cannot grant it by setting `source`. Duplicated submissions are suppressed only when the caller supplies the same `client_idempotency_key`; otherwise every submission is a distinct verdict. A verdict the backend could not act on right away (its board DB or asset not resolvable yet) stays at the cursor and is retried on dispatcher ticks, at most once every 30 seconds, for as long as the condition lasts — it is never dropped, and later verdicts on other cards still process meanwhile. A notification subscription failure after the card is created is logged and does not block the verdict. Set `review_events: false` to turn this off.
 
+## When an episode is out, review closes
+
+Assets nobody approved leave the review queue once their episode no longer needs them. Nothing is written to the ledger, so they are never recorded as approved; each asset has a `review_state` worked out from the episode:
+
+| `review_state` | Meaning |
+| --- | --- |
+| `approved`, `feedback`, `open` | The latest revision's own verdict, or none yet. |
+| `published` | The episode is public; this file was never approved. |
+| `episode_approved` | The whole episode was approved, not this file. |
+
+- An episode counts as published when its packaging file (`<meta_dir>/<episode>_youtube_meta.json`) has a `video_id` and `"privacy": "public"`, or a `replaced_by_video_id`.
+- The release date comes from `published_at`, `publish.published_at` or the first date in `status`. With no date the episode shows as published, but nothing is closed.
+- Only what existed at the time is closed, going by when the file was modified (`screening_publish_asset` stamps its arrival): up to the end of the release day, or the moment of the episode approval. A later cut, or later feedback with a note, stays in the queue.
+- `latest_review` still holds the file's own last verdict. `closed_assets` counts both closed states.
+- The timeline payload (`/timeline`, `screening_get_timeline`) carries the same `review_state` on each cut, clip and revision, so a timeline view agrees with the asset list about what still needs a verdict.
+
 ## Highlights
 
 - **Native Hermes Desktop surface (`desktop/plugin.js`)**: Single-file uncompiled ESM built purely on `@hermes/plugin-sdk` primitives and `--ui-*` design tokens — adapts automatically to Classic and Portal Redesign shells as well as Light, Dark, and custom themes.
@@ -23,7 +39,7 @@ When you approve or send feedback on an episode whose project has a `kanban_boar
   - **Asset Review Viewer**: Seekable `<video>` / `<audio>` streaming (`hermes-media://` on Electron with Range-capable HTTP fallback), inline image preview, playback speed controls (`0.5x`–`1.5x`), revision switcher (`v1`, `v2`, …), keyboard asset navigation (`←` / `→`), **Stamp time** button, and clickable timestamp pills in review history that seek the player directly.
 - **Deep Hermes Integrations**:
   - **Status bar badge**: Shows count of assets awaiting review or with pending feedback; clicks straight into Screening Room.
-  - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OK`, `EP01 FB`, `2/3 rev`).
+  - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OUT`, `EP01 OK`, `EP01 FB`, `2/3 rev`).
   - **Inline Chat Review Cards**: Emit `::screening{project="..." episode="..." asset="..." video="..."}` in chat to render an interactive review card with a one-click jump into the asset viewer. Add `t="190"` to open the episode timeline at that second.
   - **Command Palette & Hotkey**: `Mod+Alt+S` opens Screening Room; palette actions for opening the latest timeline, creating episodes and syncing Kanban boards.
   - **Settings ▸ Plugins**: Native configuration form backed by `plugin.yaml`'s `config_schema` plus local reviewer name preferences.

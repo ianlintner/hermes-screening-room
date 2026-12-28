@@ -6,6 +6,7 @@ with optional asset.json sidecars and optional legacy folder globs.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import json
 import mimetypes
@@ -15,7 +16,7 @@ import re
 from typing import Any, Collection, Mapping
 
 from .config import ScreeningConfig
-from . import kanban_sync, mediaprobe, reviews, timing
+from . import closure, kanban_sync, mediaprobe, reviews, timing
 
 MEDIA_TYPES: dict[str, tuple[str, str]] = {
     ".mp4": ("video", "video/mp4"),
@@ -444,6 +445,12 @@ def build_views(
         for idx, r in enumerate(revs):
             r["revision_count"] = rev_count
             r["is_latest"] = idx == 0
+            review = r["review"]
+            r["review_state"] = (
+                "approved" if review == "approved"
+                else "feedback" if review == "feedback"
+                else "open"
+            )
 
         asset_note = latest_row.get("asset_note") or ""
         if not asset_note and latest_row.get("note") and latest_row["note"] != DEFAULT_NOTE:
@@ -463,19 +470,19 @@ def build_views(
                 "note": asset_note,
                 # Binding a clip binds the asset: a later revision published
                 # without naming the part stays in its slot.
-                "part": next((r["part"] for r in revs if r["part"]), None),
+                "part": next((r.get("part") for r in revs if r.get("part")), None),
                 "latest_id": latest_row["id"],
                 "latest_version": latest_row["version"],
-                "latest_fingerprint": latest_row["fingerprint"],
+                "latest_fingerprint": latest_row.get("fingerprint"),
                 "latest_revision": latest_row["revision"],
                 "latest_review": latest_row["review"],
                 "latest_modified": latest_row["modified"],
                 "latest_size": latest_row["size"],
                 "latest_file_path": latest_row["file_path"],
                 "latest_filename": latest_row["filename"],
-                "latest_duration_s": latest_row["duration_s"],
-                "latest_width": latest_row["width"],
-                "latest_height": latest_row["height"],
+                "latest_duration_s": latest_row.get("duration_s"),
+                "latest_width": latest_row.get("width"),
+                "latest_height": latest_row.get("height"),
                 "revision_count": rev_count,
                 "next_revision": _next_revision_label(revs),
                 "revisions": [
@@ -489,15 +496,16 @@ def build_views(
                         "revision": r["revision"],
                         "revision_num": r["revision_num"],
                         "version": r["version"],
-                        "fingerprint": r["fingerprint"],
+                        "fingerprint": r.get("fingerprint"),
                         "size": r["size"],
                         "modified": r["modified"],
-                        "duration_s": r["duration_s"],
-                        "width": r["width"],
-                        "height": r["height"],
-                        "fps": r["fps"],
-                        "frames": r["frames"],
+                        "duration_s": r.get("duration_s"),
+                        "width": r.get("width"),
+                        "height": r.get("height"),
+                        "fps": r.get("fps"),
+                        "frames": r.get("frames"),
                         "review": r["review"],
+                        "review_state": r["review_state"],
                         "note": r["note"],
                         "is_latest": r["is_latest"],
                     }
@@ -526,7 +534,13 @@ def build_hierarchy(
     """Build complete DAM snapshot: flat revisions, grouped assets, projects, and episodes."""
     if cat is None:
         cat = scan_catalog(cfg)
-    latest_asset_map = reviews.latest_asset_decisions(cfg.reviews_db)
+    # One query per table: verdict and note/time of a revision come from the
+    # same row, so an approval committed between two reads cannot pair a new
+    # verdict with an old feedback record (or the other way round).
+    asset_reviews = reviews.latest_asset_reviews(cfg.reviews_db)
+    latest_asset_map = {
+        key: row["decision"] for key, row in asset_reviews.items()
+    }
     latest_ep_map = reviews.latest_episode_decisions(cfg.reviews_db)
     all_ep_reviews = reviews.list_episode_reviews(cfg.reviews_db, limit=1000)
 
@@ -595,13 +609,19 @@ def build_hierarchy(
         if not desc and kb and (kb.get("greenlight_card") or {}).get("result"):
             desc = kb["greenlight_card"]["result"][:280]
 
-        approved_n = sum(1 for a in ep_assets if a["latest_review"] == "approved")
-        feedback_n = sum(1 for a in ep_assets if a["latest_review"] == "feedback")
-        open_n = len(ep_assets) - approved_n - feedback_n
+        gate_latest = latest_ep_map.get((pid, eid))
+        release = pkg.get("release")
+        for a in ep_assets:
+            a["review_state"] = closure.review_state(
+                a,
+                release=release,
+                gate=gate_latest,
+                feedback=reviews.resolve_asset_review(a, asset_reviews),
+            )
+        states = Counter(a["review_state"] for a in ep_assets)
         rev_total = sum(a["revision_count"] for a in ep_assets)
         latest_mod = max((a["latest_modified"] for a in ep_assets), default=0)
 
-        gate_latest = latest_ep_map.get((pid, eid))
         gate_history = ep_reviews_by_key.get((pid, eid), [])
         declared = timing.load_timing(cfg.library_root, proj, eid)
         cut_asset = pick_cut(ep_assets, timing.clip_names(declared, eid))
@@ -636,11 +656,14 @@ def build_hierarchy(
                 "auto_created_from_kanban": bool(meta.get("auto_created_from_kanban")),
                 "asset_count": len(ep_assets),
                 "revision_count": rev_total,
-                "approved_assets": approved_n,
-                "feedback_assets": feedback_n,
-                "unreviewed_assets": open_n,
+                "approved_assets": states["approved"],
+                "feedback_assets": states["feedback"],
+                "unreviewed_assets": states["open"],
+                "closed_assets": states["published"] + states["episode_approved"],
+                "release": release,
                 "latest_modified": latest_mod,
                 "gate_decision": gate_latest["decision"] if gate_latest else None,
+                "gate_feedback_open": closure.gate_feedback_open(gate_latest, release),
                 "gate_note": gate_latest["note"] if gate_latest else "",
                 "gate_updated_utc": gate_latest["created_utc"] if gate_latest else None,
                 "gate_reviews": gate_history,
@@ -691,6 +714,7 @@ def build_hierarchy(
                 "approved_assets": sum(e["approved_assets"] for e in peps),
                 "feedback_assets": sum(e["feedback_assets"] for e in peps),
                 "unreviewed_assets": sum(e["unreviewed_assets"] for e in peps),
+                "closed_assets": sum(e["closed_assets"] for e in peps),
                 "approved_episodes": sum(1 for e in peps if e["gate_decision"] == "approved"),
                 "episodes": [
                     {k: v for k, v in e.items() if k not in {"assets", "gate_reviews"}}
@@ -714,6 +738,8 @@ def build_hierarchy(
             "approved_assets": ep["approved_assets"],
             "feedback_assets": ep["feedback_assets"],
             "unreviewed_assets": ep["unreviewed_assets"],
+            "release": ep["release"],
+            "gate_feedback_open": ep["gate_feedback_open"],
         }
         gate_id = (kb.get("gate_card") or {}).get("id")
         if gate_id:
@@ -734,8 +760,9 @@ def build_hierarchy(
             "episode_count": len(episodes_out),
             "asset_count": len(asset_rows),
             "revision_count": len(flat),
-            "approved_assets": sum(1 for a in asset_rows if a["latest_review"] == "approved"),
-            "feedback_assets": sum(1 for a in asset_rows if a["latest_review"] == "feedback"),
-            "unreviewed_assets": sum(1 for a in asset_rows if a["latest_review"] is None),
+            "approved_assets": sum(e["approved_assets"] for e in episodes_out),
+            "feedback_assets": sum(e["feedback_assets"] for e in episodes_out),
+            "unreviewed_assets": sum(e["unreviewed_assets"] for e in episodes_out),
+            "closed_assets": sum(e["closed_assets"] for e in episodes_out),
         },
     }

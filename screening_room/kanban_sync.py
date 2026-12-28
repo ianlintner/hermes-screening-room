@@ -21,6 +21,8 @@ import tempfile
 import time
 from typing import Any
 
+from . import closure
+
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EP_FROM_TEXT_RE = re.compile(
     r"(?:\[\s*(ep\d{2,3})\b[^\]]*\]|\bEpisode:\s*(ep\d{2,3})\b|\b[a-z0-9_-]+:(ep\d{2,3}):)",
@@ -429,20 +431,33 @@ def enrich_episode_packaging(project: dict[str, Any], episode_id: str) -> dict[s
     if not meta_dir_str or not valid_slug(episode_id):
         return {}
     meta_dir = Path(meta_dir_str).expanduser()
-    for candidate in (f"{episode_id}_meta.json", f"{episode_id}_youtube_meta.json"):
-        data = read_safe_json(meta_dir / candidate, meta_dir)
-        if data:
-            out: dict[str, Any] = {}
-            if isinstance(data.get("title"), str) and data["title"].strip():
-                out["title"] = data["title"].strip()
-            if isinstance(data.get("episode_question"), str) and data["episode_question"].strip():
-                out["episode_question"] = data["episode_question"].strip()
-            if isinstance(data.get("primary_keyword"), str) and data["primary_keyword"].strip():
-                out["primary_keyword"] = data["primary_keyword"].strip()
-            if isinstance(data.get("status"), str) and data["status"].strip():
-                out["packaging_status"] = data["status"].strip()
-            return out
-    return {}
+    # The YouTube sidecar is the source of release truth; an editorial meta
+    # file with the same title must never mask it. Read both, preferring the
+    # release fields from the documented YouTube file.
+    editorial = read_safe_json(meta_dir / f"{episode_id}_meta.json", meta_dir)
+    youtube = read_safe_json(meta_dir / f"{episode_id}_youtube_meta.json", meta_dir)
+    data = editorial or youtube
+    if not data:
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(data.get("title"), str) and data["title"].strip():
+        out["title"] = data["title"].strip()
+    if isinstance(data.get("episode_question"), str) and data["episode_question"].strip():
+        out["episode_question"] = data["episode_question"].strip()
+    if isinstance(data.get("primary_keyword"), str) and data["primary_keyword"].strip():
+        out["primary_keyword"] = data["primary_keyword"].strip()
+    # The status that goes with the release must come from the same file: the
+    # YouTube sidecar when it records a release, so a stale editorial "IN
+    # PROGRESS" cannot sit beside a release date, and a "PUBLISHED" editorial
+    # status cannot hide a YouTube sidecar that is still private.
+    release_source = youtube if closure.release_info(youtube) else editorial
+    status = release_source.get("status") if isinstance(release_source, dict) else None
+    if not (isinstance(status, str) and status.strip()):
+        status = data.get("status")
+    if isinstance(status, str) and status.strip():
+        out["packaging_status"] = status.strip()
+    out["release"] = closure.release_info(youtube) or closure.release_info(editorial)
+    return out
 
 
 def sync_kanban_events(
