@@ -519,6 +519,49 @@ class TimelineTests(_Cell):
             conn.execute("UPDATE ledger_marks SET value = 2")
         self.assertEqual(self.timeline()["notes"][0]["part_id"], "ch_02")
 
+    def test_timeline_payload_carries_closure_aware_review_state(self) -> None:
+        """A published asset must read `published` on the timeline too, not its raw verdict."""
+        from screening_room import reviews
+
+        self.declare()
+        cut = self.publish(self.media("main.mp4", 60.0), asset_slug="main-cut", title="Main cut")
+        clip = self.publish(self.media("a.mp4", 20.0), asset_slug="pickup-take", part="scene_02")
+        # A verdict, then the episode goes public after it: closure covers it.
+        reviews.add_review(self.cfg.reviews_db, video_id=cut["video_id"], version=cut["version"],
+                           decision="feedback", note="tighten", reviewer="ian")
+        (self.meta_dir / "ep01_youtube_meta.json").write_text(json.dumps({
+            "privacy": "public", "video_id": "abc", "published_at": "2099-01-05T10:00:00Z",
+        }))
+        view = self.timeline()
+        self.assertEqual(view["cut"]["review"], "feedback")
+        self.assertEqual(view["cut"]["review_state"], "published")
+        cut_view = next(a for a in view["cuts"] if a["asset_id"] == cut["asset_id"])
+        self.assertEqual((cut_view["latest_review"], cut_view["review_state"]), ("feedback", "published"))
+        latest_rev = cut_view["revisions"][0]
+        self.assertEqual((latest_rev["review"], latest_rev["review_state"]), ("feedback", "published"))
+        # A clip with no verdict of its own is not inherited from the cut's
+        # verdict: it only takes the same wrap-up closure as every other asset.
+        clip_view = view["parts"][2]["clip"]
+        self.assertEqual(clip_view["asset_id"], clip["asset_id"])
+        self.assertEqual(clip_view["review_state"], "published")
+        # A file that arrives after the release is new work and stays open.
+        (self.meta_dir / "ep01_youtube_meta.json").write_text(json.dumps({
+            "privacy": "public", "video_id": "abc", "published_at": "2020-01-05T10:00:00Z",
+        }))
+        late = self.publish(self.media("late.mp4", 5.0), asset_slug="late-take", title="Late take")
+        late_view = next(a for a in self.timeline()["cuts"] if a["asset_id"] == late["asset_id"])
+        self.assertEqual((late_view["latest_review"], late_view["review_state"]), (None, "open"))
+        # Restore the future release for the older-cut check below.
+        (self.meta_dir / "ep01_youtube_meta.json").write_text(json.dumps({
+            "privacy": "public", "video_id": "abc", "published_at": "2099-01-05T10:00:00Z",
+        }))
+        # An older cut keeps its own verdict instead of the latest closure.
+        older = self.publish(self.media("main2.mp4", 60.0), asset_slug="main-cut")
+        self.assertNotEqual(older["video_id"], cut["video_id"])
+        view = self.timeline(video_id=cut["video_id"])
+        self.assertEqual(view["cut"]["review_state"], "feedback")
+        self.assertFalse(view["cut"]["is_latest"])
+
     def test_a_part_clip_is_never_the_cut(self) -> None:
         self.declare()
         clip = self.publish(self.media("c.mp4", 40.0), part="scene_02")

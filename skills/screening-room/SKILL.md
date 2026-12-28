@@ -41,7 +41,9 @@ Publish rendered video, audio, or image cuts into the Screening Room DAM, inspec
 ### Check Gate Readiness Before Shipping
 1. Call `screening_get_episode(project_id=..., episode_id=...)`.
 2. Inspect `gate_decision`, `approved_assets`, `feedback_assets`, `unreviewed_assets`, and `kanban.gate_card`.
-3. If any asset has `latest_review == "feedback"`, call `screening_list_reviews(scope="assets", video_id=...)` to inspect exact timestamped feedback before starting the next revision.
+   - `review_state` says whether an asset still needs a verdict: `open` and `feedback` do. `published` and `episode_approved` do not, and they are not approvals: never report such a file as approved.
+   - `release` is set once the episode is public. It comes from the packaging file, so set `privacy`, `video_id`, `url` and `published_at` there when you publish.
+3. If any asset has `review_state == "feedback"`, call `screening_list_reviews(scope="assets", video_id=...)` to inspect exact timestamped feedback before starting the next revision.
 
 ### Sync Linked Kanban Boards
 - Episode folders auto-provision on linked Kanban boards when new episode cards are created. Call `screening_sync_kanban` if you want to force an immediate read-only scan. Boards it could not read are listed under `failed`; report those instead of treating the sync as complete.

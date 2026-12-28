@@ -9,6 +9,7 @@
   const components = SDK.components || {};
   const Button = components.Button;
   const Input = components.Input;
+  const Badge = components.Badge;
 
   const useState = hooks.useState || React.useState;
   const useEffect = hooks.useEffect || React.useEffect;
@@ -228,8 +229,58 @@
   }
 
   function decisionBadge(decision, gate) {
-    const label = decision === "approved" ? "Approved" : decision === "feedback" ? (gate ? "Changes requested" : "Feedback") : gate ? "Gate open" : "Needs review";
+    const labels = {
+      approved: "Approved",
+      feedback: gate ? "Changes requested" : "Feedback",
+      published: "Published, not approved",
+      episode_approved: "Episode approved",
+    };
+    const label = labels[decision] || (gate ? "Gate open" : "Needs review");
+    if (Badge) {
+      const variant = decision === "approved" ? "default" : decision === "feedback" ? "destructive" : "secondary";
+      return e(Badge, { variant: variant, className: "hsr-badge", "data-decision": decision || "open" }, label);
+    }
     return e("span", { className: "hsr-badge", "data-decision": decision || "open" }, label);
+  }
+
+  function reviewState(asset) {
+    return asset.review_state || asset.latest_review || "open";
+  }
+
+  function isClosed(asset) {
+    return ["published", "episode_approved"].includes(reviewState(asset));
+  }
+
+  // Closure belongs to the asset's latest revision only. An older revision
+  // keeps its own verdict, and an unreviewed alternate is still open.
+  function revisionState(asset, rev) {
+    if (!rev) return "open";
+    if (rev.is_latest !== false && asset && isClosed(asset) && rev.id === asset.latest_id) return reviewState(asset);
+    const own = rev.review_state || rev.review;
+    if (own === "approved" || own === "feedback") return own;
+    return "open";
+  }
+
+  function gateFeedbackOpen(ep) {
+    return ep.gate_feedback_open ?? ep.gate_decision === "feedback";
+  }
+
+  function releaseBadge(ep) {
+    if (!ep.release) return null;
+    const text = ep.release.date ? "Published " + ep.release.date : "Published";
+    return Badge ? e(Badge, { variant: "default" }, text) : e("span", { style: { fontSize: 11, fontWeight: 600 } }, text);
+  }
+
+  // Status filter for the Projects grid: a late cut is new work, so it stays
+  // in Open even when an earlier gate approval or release covered the rest.
+  // This mirrors the Desktop filter so both surfaces agree.
+  function episodeMatchesFilter(ep, filter) {
+    if (filter === "all") return true;
+    if (filter === "closed") return !!ep.closed_assets;
+    if (filter === "open") return ep.unreviewed_assets > 0;
+    if (filter === "feedback") return ep.feedback_assets > 0 || gateFeedbackOpen(ep);
+    if (filter === "approved") return ep.gate_decision === "approved" || ep.approved_assets > 0;
+    return true;
   }
 
   function ProgressBar(props) {
@@ -250,7 +301,7 @@
         "div",
         { className: "hsr-meta-row" },
         e("span", null, (props.approved || 0) + "/" + total + " approved"),
-        e("span", null, (props.feedback || 0) + " feedback · " + (props.open || 0) + " open")
+        e("span", null, (props.feedback || 0) + " feedback · " + (props.open || 0) + " open" + (props.closed ? " · " + props.closed + " closed" : ""))
       )
     );
   }
@@ -1308,7 +1359,7 @@
             { className: "hsr-toolbar-group" },
             Btn(activeEpisode ? "← " + activeEpisode.code : "← Back", () => { setSelectedAssetId(null); setSelectedVideoId(null); setFormErr(""); }, "ghost"),
             e("h2", { className: "hsr-title" }, activeAsset.title),
-            decisionBadge(activeRev.review)
+            decisionBadge(revisionState(activeAsset, activeRev))
           ),
           e(
             "div",
@@ -1449,7 +1500,8 @@
             { className: "hsr-toolbar-group" },
             Btn("← Projects", () => { setSelectedEpisode(null); setFormErr(""); }, "ghost"),
             e("h2", { className: "hsr-title" }, activeEpisode.title),
-            decisionBadge(activeEpisode.gate_decision, true)
+            activeEpisode.release && !activeEpisode.gate_decision && !gateFeedbackOpen(activeEpisode) ? null : decisionBadge(activeEpisode.gate_decision, true),
+            gateFeedbackOpen(activeEpisode) ? null : releaseBadge(activeEpisode)
           ),
           Btn("Refresh", loadSnapshot, "outline", loading)
         ),
@@ -1468,6 +1520,7 @@
               approved: activeEpisode.approved_assets,
               feedback: activeEpisode.feedback_assets,
               open: activeEpisode.unreviewed_assets,
+              closed: activeEpisode.closed_assets,
               total: activeEpisode.asset_count,
             }),
             e("textarea", {
@@ -1530,7 +1583,7 @@
                 "div",
                 { className: "hsr-meta-row" },
                 e("strong", { style: { color: "inherit", fontSize: 14 } }, asset.title),
-                decisionBadge(asset.latest_review)
+                decisionBadge(reviewState(asset))
               ),
               asset.note ? e("div", { className: "hsr-card-note" }, shortHashes(asset.note)) : null,
               e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))
@@ -1545,19 +1598,15 @@
     const projectTitle = {};
     projects.forEach((proj) => { projectTitle[proj.project_id] = proj.title || ""; });
     const filteredAssets = allAssets.filter((a) => {
-      if (statusFilter === "open" && a.latest_review) return false;
-      if (statusFilter === "feedback" && a.latest_review !== "feedback") return false;
-      if (statusFilter === "approved" && a.latest_review !== "approved") return false;
+      if (statusFilter === "closed" && !isClosed(a)) return false;
+      if (!["all", "closed"].includes(statusFilter) && reviewState(a) !== statusFilter) return false;
       if (!q) return true;
       return (a.title + " " + a.project_id + " " + projectTitle[a.project_id] + " " + a.episode_id + " " + (a.note || "")).toLowerCase().includes(q);
     });
 
-    const episodeMatches = (ep) => {
-      if (statusFilter === "open" && ep.unreviewed_assets === 0 && ep.gate_decision) return false;
-      if (statusFilter === "feedback" && ep.feedback_assets === 0 && ep.gate_decision !== "feedback") return false;
-      if (statusFilter === "approved" && ep.gate_decision !== "approved" && ep.approved_assets === 0) return false;
-      return !q || (ep.title + " " + ep.episode_id + " " + ep.project_id + " " + projectTitle[ep.project_id] + " " + (ep.description || "")).toLowerCase().includes(q);
-    };
+    const episodeMatches = (ep) =>
+      episodeMatchesFilter(ep, statusFilter) &&
+      (!q || (ep.title + " " + ep.episode_id + " " + ep.project_id + " " + projectTitle[ep.project_id] + " " + (ep.description || "")).toLowerCase().includes(q));
     const filteredProjects = projects
       .map((proj) => Object.assign({}, proj, { shown: (proj.episodes || []).filter(episodeMatches) }))
       .filter((proj) => proj.shown.length || (!q && statusFilter === "all"));
@@ -1581,7 +1630,17 @@
           Input
             ? e(Input, { value: query, onChange: (ev) => setQuery(ev.target.value), placeholder: "Search…", "aria-label": "Search", style: { width: 200 } })
             : e("input", { value: query, onChange: (ev) => setQuery(ev.target.value), placeholder: "Search…" }),
-          Choice("Status", [["all", "All"], ["open", "Needs review"], ["feedback", "Feedback"], ["approved", "Approved"]], statusFilter, setStatusFilter),
+          e(
+            "div",
+            { className: "hsr-choice", role: "group", "aria-label": "Status" },
+            [["all", "All"], ["open", "Needs review"], ["feedback", "Feedback"], ["approved", "Approved"], ["closed", "Closed"]].map((option) =>
+              e(
+                "button",
+                { key: option[0], type: "button", "aria-pressed": statusFilter === option[0], "data-seg": option[0], onClick: () => setStatusFilter(option[0]) },
+                option[1]
+              )
+            )
+          ),
           Btn("Sync Kanban", triggerSync, "outline", saving),
           Btn("Refresh", loadSnapshot, "outline", loading)
         )
@@ -1626,7 +1685,8 @@
                           "div",
                           { className: "hsr-meta-row" },
                           e("span", { className: "hsr-num" }, ep.code + (ep.cut && ep.cut.duration_s ? " · " + fmtSeconds(Math.floor(ep.cut.duration_s)) : "")),
-                          decisionBadge(ep.gate_decision, true)
+                          decisionBadge(ep.gate_decision, true),
+                          gateFeedbackOpen(ep) ? null : releaseBadge(ep)
                         ),
                         e("div", { className: "hsr-card-title" }, ep.title),
                         ep.cut ? e(CutStrip, { strip: ep.cut.strip }) : null,
@@ -1634,6 +1694,7 @@
                           approved: ep.approved_assets,
                           feedback: ep.feedback_assets,
                           open: ep.unreviewed_assets,
+                          closed: ep.closed_assets,
                           total: ep.asset_count,
                         })
                       )
@@ -1662,7 +1723,7 @@
                   "div",
                   { className: "hsr-meta-row" },
                   e("span", null, asset.project_id + " / " + asset.episode_id),
-                  decisionBadge(asset.latest_review)
+                  decisionBadge(reviewState(asset))
                 ),
                 e("div", { className: "hsr-card-title" }, asset.title),
                 e("div", { className: "hsr-meta-row" }, e("span", null, asset.latest_revision + " · " + fmtBytes(asset.latest_size)))

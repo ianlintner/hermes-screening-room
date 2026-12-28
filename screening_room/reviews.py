@@ -63,7 +63,12 @@ EXACT_STAMPS_FROM = "exact_stamps_from"
 
 
 def utc_now() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    # Sub-second precision keeps a decision made just before a file arrived
+    # distinguishable from one made in the same second, while still being an
+    # ISO timestamp that older readers can parse.
+    now = time.time()
+    seconds = int(now)
+    return f"{time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(seconds))}.{int((now - seconds) * 1_000_000):06d}Z"
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -109,6 +114,76 @@ def latest_asset_decisions(db_path: Path) -> dict[tuple[str, str], str]:
             """
         ).fetchall()
     return {(r["video_id"], r["version"]): r["decision"] for r in rows}
+
+
+def latest_asset_reviews(
+    db_path: Path,
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Each revision's latest verdict, note and time read as one record.
+
+    Reading the verdict and the feedback time in separate queries can observe
+    an approval committed in between and hide feedback that was standing when
+    the snapshot began.
+    """
+    if not db_path.is_file():
+        return {}
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, "reviews"):
+            return {}
+        rows = conn.execute(
+            """
+            SELECT id, video_id, version, decision, note, created_utc
+            FROM reviews
+            WHERE id IN (SELECT MAX(id) FROM reviews GROUP BY video_id, version)
+            """
+        ).fetchall()
+    return {
+        (r["video_id"], r["version"]): {
+            "id": r["id"],
+            "decision": r["decision"],
+            "note": r["note"] or "",
+            "created_utc": r["created_utc"],
+        }
+        for r in rows
+    }
+
+
+def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
+    """Compatibility wrapper: when each revision's standing feedback was given."""
+    return {
+        key: row["created_utc"]
+        for key, row in latest_asset_reviews(db_path).items()
+        if row["decision"] == "feedback" and row["note"].strip()
+    }
+
+
+def resolve_asset_review(
+    asset: dict[str, Any],
+    reviews: dict[tuple[str, str], Any],
+) -> Any:
+    """The latest revision's own verdict, or None.
+
+    A revision is identified by its ledger key: the video id and the
+    ``<mtime_ns:x>-<size:x>`` fingerprint of that exact file. README: the
+    review state is "the latest revision's own verdict, or none yet", and "a
+    later cut ... stays in the queue". A rewritten file at the same path is a
+    new cut even when its byte count happens to match, so a verdict recorded
+    for another fingerprint (or for a revision label) never applies to it and
+    that cut stays open.
+
+    A verdict recorded later for the same key is already the latest row:
+    ``latest_asset_reviews`` (the source of ``reviews``) reduces by insert
+    order. Malformed inputs degrade to no verdict rather than raising.
+    """
+    if not isinstance(asset, dict) or not isinstance(reviews, dict):
+        return None
+    video_id = asset.get("latest_id") or asset.get("id")
+    if not isinstance(video_id, str) or not video_id:
+        return None
+    version = asset.get("latest_version")
+    if not isinstance(version, str) or not version:
+        return None
+    return reviews.get((video_id, version))
 
 
 def exact_stamps_from(db_path: Path) -> int | None:

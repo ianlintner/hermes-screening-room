@@ -61,6 +61,9 @@ const LOCALES = {
     needsReview: 'Needs review',
     feedback: 'Feedback',
     approved: 'Approved',
+    published: 'Published, not approved',
+    episodeApproved: 'Episode approved',
+    closed: 'Closed',
     all: 'All',
     approve: 'Approve',
     sendFeedback: 'Send Feedback',
@@ -270,7 +273,54 @@ function decisionVariant(decision) {
 function decisionLabel(decision) {
   if (decision === 'approved') return t('approved')
   if (decision === 'feedback') return t('feedback')
+  if (decision === 'published') return t('published')
+  if (decision === 'episode_approved') return t('episodeApproved')
   return t('needsReview')
+}
+
+// An older backend sends no review_state.
+function reviewState(asset) {
+  return asset?.review_state || asset?.latest_review || 'open'
+}
+
+// A timeline clip / asset row / revision: prefer the closure-aware
+// review_state over the raw ledger verdict so published and episode_approved
+// read the same on every surface.
+function decisionState(item) {
+  if (!item) return 'open'
+  return item.review_state || item.latest_review || item.review || 'open'
+}
+
+function isClosed(asset) {
+  return ['published', 'episode_approved'].includes(reviewState(asset))
+}
+
+// Closure belongs to the asset's latest revision only. An older revision
+// keeps its own verdict, and an unreviewed alternate is still open.
+function revisionState(asset, rev) {
+  if (!rev) return 'open'
+  if (rev.is_latest !== false && asset && isClosed(asset) && rev.id === asset.latest_id) return reviewState(asset)
+  const own = rev.review_state || rev.review
+  if (own === 'approved' || own === 'feedback') return own
+  return 'open'
+}
+
+function closedNote(asset, rev, release) {
+  const why =
+    reviewState(asset) === 'published'
+      ? `The episode was published${release?.date ? ` on ${release.date}` : ''}, so no review is needed.`
+      : 'The whole episode was approved, so no review is needed.'
+  const verdict = rev.review === 'feedback' ? 'The last verdict here was feedback, not approval.' : 'This revision was never approved on its own.'
+  return `${why} ${verdict}`
+}
+
+// Feedback a release already settled no longer counts; an older backend cannot tell.
+function gateFeedbackOpen(ep) {
+  return ep.gate_feedback_open ?? ep.gate_decision === 'feedback'
+}
+
+function publishedLabel(release) {
+  return release.date ? `Published ${release.date}` : 'Published'
 }
 
 function kanbanStatusTone(status) {
@@ -332,7 +382,7 @@ function useSnapshot() {
   })
 }
 
-function ProgressStrip({ approved, feedback, open, total }) {
+function ProgressStrip({ approved, feedback, open, closed, total }) {
   if (!total) return null
   const aPct = Math.round((approved / total) * 100)
   const fPct = Math.round((feedback / total) * 100)
@@ -359,6 +409,7 @@ function ProgressStrip({ approved, feedback, open, total }) {
                 ? jsx('span', { className: 'text-amber-600 dark:text-amber-300', children: `${feedback} feedback` })
                 : null,
               open > 0 ? jsx('span', { children: `${open} open` }) : null,
+              closed > 0 ? jsx('span', { children: `${closed} closed` }) : null,
             ],
           }),
         ],
@@ -2784,10 +2835,10 @@ function TimelineDock({
                             'data-tl-item': 'clip',
                             'data-kind': part.kind,
                             'data-state': 'loaded',
-                            'data-review': decisionTone(part.clip.latest_review),
+                            'data-review': decisionTone(decisionState(part.clip)),
                             'data-active': part.id === clipPartId,
                             className: 'sr-tl-clip',
-                            title: `${part.clip.title} · ${part.clip.latest_revision} · ${decisionLabel(part.clip.latest_review)}\nClick to play this clip in the monitor`,
+                            title: `${part.clip.title} · ${part.clip.latest_revision} · ${decisionLabel(decisionState(part.clip))}\nClick to play this clip in the monitor`,
                             'aria-label': `Clip for ${part.label}: ${part.clip.title} ${part.clip.latest_revision}`,
                             style,
                             onClick: () => onOpenClip(part),
@@ -2902,7 +2953,7 @@ function AssetRow({ asset, icon, hint, onOpen }) {
       jsx(Codicon, { name: icon, size: '0.8rem', className: 'shrink-0 text-(--ui-text-tertiary)' }),
       jsx('span', { className: 'min-w-0 flex-1 truncate', children: asset.title }),
       jsx('span', { className: 'sr-row-meta', children: hint || asset.latest_revision }),
-      jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(asset.latest_review) }),
+      jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(decisionState(asset)) }),
     ],
   })
 }
@@ -2986,7 +3037,7 @@ function PartInspector({ view, part, pinned, duration, clipRev, onUnpin, onPlayP
                             className: 'flex items-center justify-between gap-2',
                             children: [
                               jsx('span', { className: 'min-w-0 truncate text-xs font-medium text-(--ui-text-primary)', children: part.clip.title }),
-                              jsx(Badge, { variant: decisionVariant(part.clip.latest_review), size: 'xs', children: decisionLabel(part.clip.latest_review) }),
+                              jsx(Badge, { variant: decisionVariant(decisionState(part.clip)), size: 'xs', children: decisionLabel(decisionState(part.clip)) }),
                             ],
                           }),
                           jsx('div', {
@@ -3222,7 +3273,7 @@ function CutInspector({ view, duration, cutRev, onPickCut, onOpenAsset }) {
             className: 'flex items-center justify-between gap-2',
             children: [
               jsx('h3', { className: 'sr-ed-title', children: cut.asset_title }),
-              jsx(Badge, { variant: decisionVariant(cut.review), size: 'xs', children: decisionLabel(cut.review) }),
+              jsx(Badge, { variant: decisionVariant(decisionState(cut)), size: 'xs', children: decisionLabel(decisionState(cut)) }),
             ],
           }),
           cut.note && cut.note !== 'Ready for review.'
@@ -3260,7 +3311,7 @@ function CutInspector({ view, duration, cutRev, onPickCut, onOpenAsset }) {
                       onClick: () => onPickCut(rev.id),
                       children: [
                         jsx('span', { children: rev.revision }),
-                        rev.review ? jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(rev.review) }) : null,
+                        rev.review || rev.review_state ? jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(decisionState(rev)) }) : null,
                       ],
                     },
                     rev.id
@@ -4115,7 +4166,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
   const prevAsset = currentIdx > 0 ? siblings[currentIdx - 1] : null
   const nextAsset = currentIdx >= 0 && currentIdx < siblings.length - 1 ? siblings[currentIdx + 1] : null
 
-  const nextUnreviewed = siblings.find((a) => a.asset_id !== asset.asset_id && !a.latest_review) || null
+  const nextUnreviewed = siblings.find((a) => a.asset_id !== asset.asset_id && reviewState(a) === 'open') || null
 
   // Swipe left/right between assets. Controls that use horizontal drags opt out.
   const onTouchStart = (ev) => {
@@ -4277,8 +4328,8 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
               }),
               activeRev
                 ? jsx(Badge, {
-                    variant: decisionVariant(activeRev.review),
-                    children: decisionLabel(activeRev.review),
+                    variant: decisionVariant(revisionState(asset, activeRev)),
+                    children: decisionLabel(revisionState(asset, activeRev)),
                   })
                 : null,
             ],
@@ -4540,6 +4591,9 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
                         })
                       : null,
                     formError ? jsx('div', { className: 'text-xs text-destructive', role: 'alert', children: formError }) : null,
+                    revisionState(asset, activeRev) === 'published' || revisionState(asset, activeRev) === 'episode_approved'
+                      ? jsx('p', { className: 'text-xs text-(--ui-text-secondary)', children: closedNote(asset, activeRev, episode?.release) })
+                      : null,
                     replaced
                       ? jsxs('div', {
                           className: 'sr-warnbox space-y-1.5',
@@ -4703,7 +4757,7 @@ function AssetCard({ asset, onOpen, scoped }) {
                   jsx('span', { className: 'truncate text-sm font-medium text-(--ui-text-primary)', children: asset.title }),
                 ],
               }),
-              jsx(Badge, { variant: decisionVariant(asset.latest_review), size: 'xs', children: decisionLabel(asset.latest_review) }),
+              jsx(Badge, { variant: decisionVariant(reviewState(asset)), size: 'xs', children: decisionLabel(reviewState(asset)) }),
             ],
           }),
           scoped ? jsx('div', { className: 'sr-meta', children: `${asset.project_id} / ${asset.episode_id}` }) : null,
@@ -4755,9 +4809,9 @@ function EpisodeCard({ episode, onOpen }) {
                       })
                     : null,
                   jsx(Badge, {
-                    variant: decisionVariant(episode.gate_decision),
+                    variant: episode.release && !gateFeedbackOpen(episode) ? 'success' : decisionVariant(episode.gate_decision),
                     size: 'xs',
-                    children: episode.gate_decision ? decisionLabel(episode.gate_decision) : 'Open',
+                    children: episode.release && !gateFeedbackOpen(episode) ? 'Published' : episode.gate_decision ? decisionLabel(episode.gate_decision) : 'Open',
                   }),
                 ],
               }),
@@ -4782,7 +4836,7 @@ function EpisodeCard({ episode, onOpen }) {
                       jsxs('span', {
                         className: 'flex min-w-0 items-center gap-1',
                         children: [
-                          jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(cut.review) }),
+                          jsx('i', { className: 'sr-tl-dot', 'data-review': decisionTone(decisionState(cut)) }),
                           jsx('span', { className: 'truncate', children: `${cut.title} · ${cut.revision}` }),
                         ],
                       }),
@@ -4864,11 +4918,11 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
 
   const assets = useMemo(() => {
     const list = episode.assets || []
-    if (assetFilter === 'open') return list.filter((a) => !a.latest_review)
-    if (assetFilter === 'feedback') return list.filter((a) => a.latest_review === 'feedback')
-    if (assetFilter === 'approved') return list.filter((a) => a.latest_review === 'approved')
-    return list
-  }, [episode.assets, assetFilter])
+    const filter = assetFilter
+    if (filter === 'all') return list
+    if (filter === 'closed') return list.filter(isClosed)
+    return list.filter((a) => reviewState(a) === filter)
+  }, [episode.assets, episode.closed_assets, assetFilter])
 
   const kb = episode.kanban
   // Only an episode with a video has anything to lay out.
@@ -4905,8 +4959,13 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
               jsx('h2', { className: 'truncate text-sm font-semibold text-(--ui-text-primary)', children: episode.title }),
               jsx(Badge, {
                 variant: decisionVariant(episode.gate_decision),
-                children: episode.gate_decision ? `Gate: ${decisionLabel(episode.gate_decision)}` : 'Gate open',
+                children: episode.gate_decision
+                  ? `Gate: ${decisionLabel(episode.gate_decision)}`
+                  : episode.release
+                    ? 'No episode approval'
+                    : 'Gate open',
               }),
+              episode.release ? jsx(Badge, { variant: 'success', children: publishedLabel(episode.release) }) : null,
             ],
           }),
           jsxs('div', {
@@ -4993,6 +5052,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                       approved: episode.approved_assets,
                       feedback: episode.feedback_assets,
                       open: episode.unreviewed_assets,
+                      closed: episode.closed_assets,
                       total: episode.asset_count,
                     }),
                     jsxs('div', {
@@ -5175,6 +5235,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
                     { id: 'open', label: `Open (${episode.unreviewed_assets})` },
                     { id: 'feedback', label: `Feedback (${episode.feedback_assets})` },
                     { id: 'approved', label: `Approved (${episode.approved_assets})` },
+                    { id: 'closed', label: `${t('closed')} (${episode.closed_assets || 0})` },
                   ],
                 }),
               ],
@@ -5257,31 +5318,35 @@ function ScreeningRoomPage() {
   }, [])
 
   const q = query.trim().toLowerCase()
+  const filter = statusFilter
 
   // Newest asset still waiting on a decision.
   const reviewQueue = allAssets
-    .filter((a) => !a.latest_review)
+    .filter((a) => reviewState(a) === 'open')
     .sort((a, b) => (b.latest_modified || 0) - (a.latest_modified || 0))
 
   const filteredAssets = useMemo(() => {
     return allAssets.filter((a) => {
-      if (statusFilter === 'open' && a.latest_review) return false
-      if (statusFilter === 'feedback' && a.latest_review !== 'feedback') return false
-      if (statusFilter === 'approved' && a.latest_review !== 'approved') return false
+      if (filter === 'closed' && !isClosed(a)) return false
+      if (!['all', 'closed'].includes(filter) && reviewState(a) !== filter) return false
       if (!q) return true
       return `${a.title} ${a.project_id} ${a.episode_id} ${a.episode_title || ''} ${a.note || ''} ${a.group || ''}`
         .toLowerCase()
         .includes(q)
     })
-  }, [allAssets, statusFilter, q])
+  }, [allAssets, filter, q])
 
   const filteredProjects = useMemo(() => {
     return projects
       .map((p) => {
         const eps = (p.episodes || []).filter((e) => {
-          if (statusFilter === 'open' && e.unreviewed_assets === 0 && e.gate_decision) return false
-          if (statusFilter === 'feedback' && e.feedback_assets === 0 && e.gate_decision !== 'feedback') return false
-          if (statusFilter === 'approved' && e.gate_decision !== 'approved' && e.approved_assets === 0) return false
+          // A late cut is new work: keep the episode in Open even when an
+          // earlier gate approval or release covered the rest (mirrors the
+          // Dashboard's episodeMatchesFilter).
+          if (filter === 'open' && e.unreviewed_assets === 0) return false
+          if (filter === 'closed' && !e.closed_assets) return false
+          if (filter === 'feedback' && e.feedback_assets === 0 && !gateFeedbackOpen(e)) return false
+          if (filter === 'approved' && e.gate_decision !== 'approved' && e.approved_assets === 0) return false
           if (!q) return true
           return `${p.title} ${p.project_id} ${e.title} ${e.episode_id} ${e.description || ''}`
             .toLowerCase()
@@ -5290,7 +5355,7 @@ function ScreeningRoomPage() {
         return { ...p, episodes: eps }
       })
       .filter((p) => !q || p.episodes.length > 0 || `${p.title} ${p.project_id}`.toLowerCase().includes(q))
-  }, [projects, statusFilter, q])
+  }, [projects, filter, q])
 
   if (isLoading && !snap) {
     return jsxs('div', {
@@ -5406,13 +5471,14 @@ function ScreeningRoomPage() {
                 className: 'sr-segments',
                 children: jsx(SegmentedControl, {
                   sizing: 'content',
-                  value: statusFilter,
+                  value: filter,
                   onChange: setStatusFilter,
                   options: [
                     { id: 'all', label: t('all') },
                     { id: 'open', label: `${t('needsReview')} (${summary.unreviewed_assets})` },
                     { id: 'feedback', label: `${t('feedback')} (${summary.feedback_assets})` },
                     { id: 'approved', label: `${t('approved')} (${summary.approved_assets})` },
+                    { id: 'closed', label: `${t('closed')} (${summary.closed_assets || 0})` },
                   ],
                 }),
               }),
@@ -5611,7 +5677,10 @@ function ScreeningDirectiveCard({ attrs }) {
   }, [snap, assetId, videoId])
 
   const title = matchedAsset?.title || attrs?.title || `${episode || 'Episode'} media cut`
-  const decision = matchedAsset?.latest_review || null
+  const matchedRevision = videoId && matchedAsset
+    ? (matchedAsset.revisions || []).find((r) => r.id === videoId) || null
+    : null
+  const decision = matchedRevision ? revisionState(matchedAsset, matchedRevision) : reviewState(matchedAsset)
 
   // `t` pins the card to a moment; with it (or view="timeline") a cut opens on its timeline.
   const time = attrs?.t !== undefined && attrs.t !== '' && Number.isFinite(Number(attrs.t)) && Number(attrs.t) >= 0 ? Number(attrs.t) : null
@@ -5649,7 +5718,7 @@ function ScreeningDirectiveCard({ attrs }) {
               jsx('div', {
                 className: 'truncate text-[0.6875rem] text-(--ui-text-tertiary)',
                 children:
-                  [project, episode, matchedAsset?.latest_revision, facts, time !== null ? `at ${fmtSeconds(time)}` : '']
+                  [project, episode, matchedRevision?.revision || matchedAsset?.latest_revision, facts, time !== null ? `at ${fmtSeconds(time)}` : '']
                     .filter(Boolean)
                     .join(' · ') || 'Screening Room review item',
               }),
@@ -5835,11 +5904,19 @@ const plugin = {
             const badges = $kanbanBadges.get()
             const info = badges && card?.id ? badges[card.id] : null
             if (!info) return null
+            const gateOpen = gateFeedbackOpen(info)
+            // Work that still needs a decision must never be shown as done.
+            if (info.feedback_assets > 0 || gateOpen) {
+              return { label: `${info.code} FB`, tone: 'yellow', tooltip: `Screening feedback pending (${info.feedback_assets} asset feedback)` }
+            }
+            if (info.unreviewed_assets > 0) {
+              return { label: `${info.approved_assets}/${info.asset_count} rev`, tone: 'blue', tooltip: `${info.unreviewed_assets} asset(s) awaiting screening review` }
+            }
+            if (info.release) {
+              return { label: `${info.code} OUT`, tone: 'green', tooltip: `${publishedLabel(info.release)} (${info.approved_assets}/${info.asset_count} assets approved)` }
+            }
             if (info.gate_decision === 'approved') {
               return { label: `${info.code} OK`, tone: 'green', tooltip: `Screening gate approved (${info.approved_assets}/${info.asset_count} assets)` }
-            }
-            if (info.feedback_assets > 0 || info.gate_decision === 'feedback') {
-              return { label: `${info.code} FB`, tone: 'yellow', tooltip: `Screening feedback pending (${info.feedback_assets} asset feedback)` }
             }
             if (info.asset_count > 0) {
               return { label: `${info.approved_assets}/${info.asset_count} rev`, tone: 'blue', tooltip: `${info.unreviewed_assets} asset(s) awaiting screening review` }

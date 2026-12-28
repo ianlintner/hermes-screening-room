@@ -123,7 +123,7 @@ for (const [name, url] of [
 }
 source += `
 export const internals = {
-  AssetReviewViewer, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges,
+  AssetReviewViewer, ScreeningRoomPage, toEpochMs, formatUpdatedAt, $selectedVideoId, $view, $kanbanBadges,
   TimelineWorkspace, FilmTiles, EpisodeDetailView, ScreeningDirectiveCard, EpisodeCard, CutStrip,
   $drafts, $episodeTab, $timelineSeek, $selectedProject, $selectedEpisode, $selectedAssetId,
   tlTicks, tlPartIndexAt, tlSnap, tlZoomToPps, tlSampleStep, fmtTimecode, fmtDuration, fmtRulerLabel, TL_PAD,

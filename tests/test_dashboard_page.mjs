@@ -628,3 +628,68 @@ test('a draft is still there after visiting another tab of the dashboard', async
   await page.openAsset('EP1')
   assert.equal(page.$('textarea').value, 'half a thought')
 })
+
+// Closure-aware behaviour on the Projects grid: the Closed filter works on the
+// default view, the Published badge shows, and closure stays on the latest cut.
+const closedEpisode = (extra = {}) => ({
+  project_id: 'p', episode_id: 'ep9', code: 'EP9', title: 'Published one', description: '', asset_count: 2,
+  revision_count: 2, approved_assets: 0, feedback_assets: 0, unreviewed_assets: 0, closed_assets: 2,
+  gate_decision: null, gate_reviews: [], gate_feedback_open: false,
+  release: { date: '2026-01-05', url: 'https://youtu.be/abc', covers_until: 0 },
+  assets: [
+    {
+      asset_id: 'pub1', project_id: 'p', episode_id: 'ep9', title: 'Published cut', note: '',
+      latest_id: 'pub1-rev', latest_revision: 'v1', latest_review: 'feedback', review_state: 'published',
+      latest_size: 10,
+      revisions: [
+        { ...rev('pub1-rev'), is_latest: true, review: 'feedback', review_state: 'published' },
+        { ...rev('pub1-old'), revision: 'v0', is_latest: false, review: 'feedback', review_state: 'feedback' },
+      ],
+    },
+    {
+      asset_id: 'pub2', project_id: 'p', episode_id: 'ep9', title: 'Unreviewed alternate', note: '',
+      latest_id: 'pub2-rev', latest_revision: 'v1', latest_review: null, review_state: 'published', latest_size: 10,
+      revisions: [{ ...rev('pub2-rev'), is_latest: true, review: null, review_state: 'open' }],
+    },
+  ],
+  cut: null, kanban: null, ...extra,
+})
+const closedSnapshot = () => {
+  const open = episode('ep1', null, null)
+  const closed = closedEpisode()
+  return {
+    config: { default_reviewer: 'ian' },
+    projects: [{ project_id: 'p', title: 'Show', episode_count: 2, asset_count: 3, episodes: [closed, open] }],
+    episodes: [closed, open],
+    assets: [closed, open].flatMap((item) => item.assets),
+  }
+}
+
+test('the Closed filter works on the Projects grid and the Published badge is shown', async () => {
+  const page = await mount({ answer: (url) => (url.includes('/snapshot') ? [closedSnapshot()] : null) })
+  assert.deepEqual(page.cards().map((item) => item.textContent.slice(0, 3)), ['EP9', 'EP1'])
+  await page.click(page.button('Closed'))
+  assert.deepEqual(page.cards().map((item) => item.textContent.slice(0, 3)), ['EP9'])
+  assert.match(page.cards()[0].textContent, /Published 2026-01-05/)
+  await page.click(page.button('Needs review'))
+  assert.deepEqual(page.cards().map((item) => item.textContent.slice(0, 3)), ['EP1'])
+})
+
+test('dashboard closure lands on the latest cut, not an older or unreviewed sibling', async () => {
+  const page = await mount({ answer: (url) => (url.includes('/snapshot') ? [closedSnapshot()] : null) })
+  // Open the closed episode then the published asset.
+  await page.click(page.cards().find((item) => item.textContent.startsWith('EP9')))
+  const assetCards = [...page.container.querySelectorAll('.hsr-card')]
+  assert.ok(assetCards.length >= 2)
+  await page.click(assetCards.find((item) => item.textContent.includes('Published cut')))
+  const badge = () => page.container.querySelector('.hsr-badge')
+  assert.ok(badge())
+  assert.equal(badge().getAttribute('data-decision'), 'published')
+  assert.match(badge().textContent, /Published, not approved/)
+  // Select the older revision: it keeps its own verdict, not the latest closure.
+  const oldRev = [...page.container.querySelectorAll('button')].find((item) => item.textContent.includes('v0'))
+  assert.ok(oldRev)
+  await page.click(oldRev)
+  assert.equal(badge().getAttribute('data-decision'), 'feedback')
+  assert.match(badge().textContent, /Feedback/)
+})
