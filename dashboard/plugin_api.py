@@ -75,6 +75,20 @@ def _review_events(cfg: Any) -> Any:
     return mod
 
 
+def _duplicate_review(
+    reviews_mod: Any, cfg: Any, table: str, body: dict[str, Any], admitted: bool
+) -> dict[str, Any] | None:
+    """Return the existing verdict for an exact retry, before writing a new row.
+
+    The token lookup spans the whole ledger and respects authority class; a
+    retry must return the original row's follow-up, not create a second one.
+    """
+    token = str(body.get("client_idempotency_key") or "").strip()[:200]
+    if not token:
+        return None
+    return reviews_mod.find_client_key(cfg.reviews_db, table, token, admitted=admitted)
+
+
 async def _follow_up(events: Any, cfg: Any, table: str, review_id: int) -> dict[str, Any] | None:
     """Hand the saved verdict to Kanban now. The review stands even if this fails."""
     try:
@@ -89,17 +103,26 @@ async def _follow_up(events: Any, cfg: Any, table: str, review_id: int) -> dict[
 def _owner_admitted(request: Request) -> bool:
     """Only host-computed authentication can authorize privileged follow-up.
 
-    ``reviewer`` is display data from the request body; the host's admission
-    flags are set by the gateway after validating a cookie, session token, or
-    native owner ticket. A direct, unauthenticated POST never reaches them.
+    The gateway's in-process mount does not always set the hosted/native
+    flags, so also accept the two checks the host itself uses on POST routes:
+    a verified gated session and a validated loopback session token.
+    ``reviewer`` in the body is display data and is never consulted.
     """
     state = getattr(request, "state", None)
     if state is None:
         return False
-    return bool(
+    if (
         getattr(state, "hosted_http_authenticated", False)
         or getattr(state, "native_http_principal", None)
-    )
+        or getattr(state, "session", None) is not None
+    ):
+        return True
+    try:
+        from hermes_cli.web_server import _has_valid_session_token  # type: ignore
+
+        return bool(_has_valid_session_token(request))
+    except Exception:
+        return False
 
 
 def _reviewer_from(body: dict[str, Any], cfg: Any) -> str:
@@ -408,6 +431,14 @@ async def post_review(request: Request, body: dict[str, Any] = Body(...)) -> dic
         )
 
     events = _review_events(cfg)
+    admitted = _owner_admitted(request)
+    duplicate = _duplicate_review(reviews_mod, cfg, "reviews", body, admitted)
+    if duplicate is not None:
+        return {
+            **duplicate,
+            "followup": events.action_for(cfg, "reviews", duplicate["id"]),
+            "duplicate": True,
+        }
     try:
         row = await asyncio.to_thread(
             reviews_mod.add_review,
@@ -421,7 +452,7 @@ async def post_review(request: Request, body: dict[str, Any] = Body(...)) -> dic
             source=str(body.get("source") or "hermes-ui"),
             title=meta.get("title", ""),
             client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
-            host_admitted=_owner_admitted(request),
+            host_admitted=admitted,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -472,6 +503,14 @@ async def post_episode_review(request: Request, body: dict[str, Any] = Body(...)
         raise HTTPException(status_code=404, detail="Episode not found")
 
     events = _review_events(cfg)
+    admitted = _owner_admitted(request)
+    duplicate = _duplicate_review(reviews_mod, cfg, "episode_reviews", body, admitted)
+    if duplicate is not None:
+        return {
+            **duplicate,
+            "followup": events.action_for(cfg, "episode_reviews", duplicate["id"]),
+            "duplicate": True,
+        }
     try:
         row = await asyncio.to_thread(
             reviews_mod.add_episode_review,
@@ -485,7 +524,7 @@ async def post_episode_review(request: Request, body: dict[str, Any] = Body(...)
             title=ep_match.get("title", ""),
             gate_card_id=((ep_match.get("kanban") or {}).get("gate_card") or {}).get("id"),
             client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
-            host_admitted=_owner_admitted(request),
+            host_admitted=admitted,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -212,10 +212,13 @@ def register(ctx: Any) -> None:
                         until = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
                         reason = f"{review_events.REVIEW_MARK}{res['video_id']}"
                         res["to_wait_for_verdict"] = (
-                            f"Call screening_list_reviews(video_id='{res['video_id']}') first. If there is no verdict, "
-                            f"kanban_schedule(reason='{reason}', until='{until}'); when the deadline wakes the card, "
-                            "check the ledger again and re-park with a fresh deadline while you wait. "
-                            "Only a park that names this video_id is resumed by its verdict."
+                            f"Call screening_list_reviews(video_id='{res['video_id']}', "
+                            f"version='{res['version']}') first. Ignore rows for other versions or "
+                            "rows not admitted by the host. If there is no current verdict, "
+                            f"kanban_schedule(reason='{reason}', until='{until}'); when the deadline wakes "
+                            "the card, check the ledger again and re-park with a fresh deadline while you "
+                            "wait. Only a park that names this video_id is resumed by its verdict. "
+                            "Never rename an OWNER HOLD card or treat a review as a publish order."
                         )
             _emit_desktop_update(
                 "updated",

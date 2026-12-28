@@ -41,6 +41,24 @@ STEM_REV_RE = re.compile(
 )
 DEFAULT_NOTE = "Ready for review."
 MAX_SIDECAR_BYTES = 65536
+_CHUNK = 1024 * 1024
+
+
+def _content_version(path: Path) -> str:
+    """Bind a revision to the bytes on disk, not to mutable filesystem metadata.
+
+    A verdict must never activate work on a different file just because a
+    replacement preserved size and mtime. Hashing is streamed so large media
+    files do not have to fit in memory.
+    """
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_CHUNK), b""):
+            digest.update(chunk)
+    value = digest.hexdigest()
+    # Preserve the historical ``hex-hex`` version format consumed by the
+    # assembly contract and external callers.
+    return f"{value[:16]}-{value[16:24]}"
 
 
 def media_kind_and_mime(path: Path) -> tuple[str, str]:
@@ -250,7 +268,9 @@ def scan_catalog(cfg: ScreeningConfig) -> dict[str, tuple[Path, dict[str, Any]]]
                 "pinned": pinned,
                 "size": s.st_size,
                 "modified": int(s.st_mtime),
-                "version": f"{s.st_mtime_ns:x}-{s.st_size:x}",
+                # Content-derived version: a same-size replacement that keeps
+                # mtime must still invalidate a verdict on the old bytes.
+                "version": _content_version(p),
                 "asset_id": ameta["asset_id"],
                 "asset_title": ameta["asset_title"],
                 "group": ameta["group"],

@@ -110,17 +110,58 @@ def rows_after(db_path: Path, table: str, after: int) -> list[dict[str, Any]]:
     with closing(_connect(db_path)) as conn:
         if not _table_columns(conn, table):
             return []
-        rows = conn.execute(f"SELECT * FROM {table} WHERE id > ? ORDER BY id LIMIT 100", (after,)).fetchall()
+        rows = conn.execute(f"SELECT * FROM {table} WHERE id > ? ORDER BY id", (after,)).fetchall()
     return [_verdict(r) for r in rows]
 
 
 def previous_verdict(db_path: Path, table: str, row: dict[str, Any]) -> dict[str, Any] | None:
+    """Any earlier verdict on the same subject, not just the adjacent one.
+
+    An A/B/A sequence must not escape retry suppression: the first A is still
+    the same client request as the third, even with a different verdict in
+    between.
+    """
+    token = str(row.get("client_key") or "").strip()
+    if token:
+        # Any earlier row with the same token is a retry, even if other
+        # verdicts on the subject arrived in between.
+        with closing(_connect(db_path)) as conn:
+            found = conn.execute(
+                f"SELECT * FROM {table} WHERE client_key = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                (token[:200], row["id"]),
+            ).fetchone()
+        return _verdict(found) if found else None
     keys = ("video_id", "version") if table == "reviews" else ("project_id", "episode_id")
     where = " AND ".join(f"{k} = ?" for k in keys)
     with closing(_connect(db_path)) as conn:
         found = conn.execute(
             f"SELECT * FROM {table} WHERE {where} AND id < ? ORDER BY id DESC LIMIT 1",
             (*(row[k] for k in keys), row["id"]),
+        ).fetchone()
+    return _verdict(found) if found else None
+
+
+def find_client_key(
+    db_path: Path, table: str, client_key: str, *, admitted: bool | None = None
+) -> dict[str, Any] | None:
+    """Look up an explicit retry token across the whole ledger.
+
+    ``admitted`` narrows the match to the same authority class: an anonymous
+    retry must not suppress an owner-admitted verdict (or vice versa).
+    """
+    token = str(client_key or "").strip()
+    if not token:
+        return None
+    clauses = ["client_key = ?"]
+    params: list[Any] = [token[:200]]
+    if admitted is not None:
+        clauses.append("admitted_by_host = ?")
+        params.append(1 if admitted else 0)
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, table):
+            return None
+        found = conn.execute(
+            f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT 1", params
         ).fetchone()
     return _verdict(found) if found else None
 

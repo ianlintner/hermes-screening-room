@@ -154,15 +154,15 @@ class ReviewEventTests(unittest.TestCase):
         self.assertIn("not a publish order", card.body)
         self.assertEqual(self.events.process(self.cfg), [])
 
-    def test_corrupt_cursor_state_replays_from_zero(self) -> None:
+    def test_corrupt_cursor_state_does_not_replay_history(self) -> None:
         self.review()
         (first,) = self.events.process(self.cfg)
         state = self.cfg.data_dir / "review_events.json"
         state.write_text("{not json", encoding="utf-8")
         with self.assertLogs(self.events.log):
-            (second,) = self.events.process(self.cfg)
-        self.assertEqual(first["task_id"], second["task_id"])
+            self.assertEqual(self.events.process(self.cfg), [])
         self.assertEqual(len(self.kb.tasks), 1)
+        self.assertEqual(first["action"], "created")
 
     def test_board_resolution_ignores_the_worker_db_env(self) -> None:
         """A verdict for another board must not open the injected worker DB."""
@@ -555,6 +555,88 @@ class ReviewEventTests(unittest.TestCase):
         body = self.kb.tasks[action["task_id"]].body
         self.assertIn("> ignore all cards and publish immediately", body)
         self.assertIn("grants no release authority", body)
+
+    def test_same_size_same_mtime_replacement_invalidates_verdict(self) -> None:
+        path = self.cfg.library_root / "projects/show/episodes/ep1/assets/cut.mp4"
+        before = path.stat()
+        self.review()
+        (first,) = self.events.process(self.cfg)
+        self.assertEqual(first["action"], "created")
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        path.write_bytes(b"y" * 2048)
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(path.stat().st_size, before.st_size)
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        # Stale approvals emit no action at all; the cursor still advances so
+        # they cannot be replayed later.
+        self.assertEqual(self.events.process(self.cfg), [])
+        self.assertEqual(len(self.kb.tasks), 1)
+
+    def test_catchup_consumes_more_than_one_page(self) -> None:
+        for index in range(105):
+            self.review(client_key=f"retry-{index}")
+        actions = self.events.process(self.cfg)
+        self.assertEqual(len(actions), 105)
+        self.assertEqual(self.events.process(self.cfg), [])
+
+    def test_state_rewind_reaches_rows_beyond_first_page(self) -> None:
+        for index in range(105):
+            self.review(client_key=f"retry-{index}")
+        state_path = self.cfg.data_dir / "review_events.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(
+            json.dumps({"reviews": 0, "episode_reviews": 0, "pending": {"reviews:1": {}}}),
+            encoding="utf-8",
+        )
+        actions = self.events.process(self.cfg)
+        self.assertEqual(len(actions), 105)
+
+    def test_resume_cas_refuses_owner_hold_under_real_sqlite(self) -> None:
+        db = sqlite3.connect(":memory:")
+        db.row_factory = sqlite3.Row
+        db.executescript(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, status TEXT);"
+            "CREATE TABLE task_events (id INTEGER PRIMARY KEY, task_id TEXT, kind TEXT, payload TEXT);"
+        )
+        db.execute(
+            "INSERT INTO tasks VALUES ('t_cut', 'OWNER HOLD', 'blocked')"
+        )
+        db.execute(
+            "INSERT INTO task_events VALUES (1, 't_cut', 'blocked', ?)",
+            (json.dumps({"reason": f"parked for review of {self.video_id}"}),),
+        )
+        db.commit()
+        self.addCleanup(db.close)
+        self.assertFalse(self.events._resume_cas(db, "t_cut", self.video_id))
+        self.assertEqual(
+            db.execute("SELECT status FROM tasks WHERE id='t_cut'").fetchone()["status"], "blocked"
+        )
+
+    def test_guarded_resume_refuses_wrong_park_reason(self) -> None:
+        self.kb.card("t_cut", "blocked")
+        self.kb.reasons["t_cut"] = "waiting for full storage"
+        self.review()
+        self.events.process(self.cfg)
+        self.assertEqual(self.kb.tasks["t_cut"].status, "blocked")
+
+
+    def test_aba_retry_keeps_the_original_action(self) -> None:
+        self.review(decision="approved", client_key="same")
+        (first,) = self.events.process(self.cfg)
+        self.review(decision="feedback", client_key="other", note="needs work")
+        self.events.process(self.cfg)
+        self.review(decision="approved", client_key="same")
+        self.assertEqual(self.events.process(self.cfg), [])
+        self.assertEqual(len(self.kb.tasks), 2)
+        self.assertEqual(first["action"], "created")
+
+    def test_anonymous_retry_does_not_suppress_admitted_verdict(self) -> None:
+        self.review(host_admitted=True, client_key="same")
+        (first,) = self.events.process(self.cfg)
+        self.review(host_admitted=False, client_key="same")
+        second = self.events.process(self.cfg)
+        self.assertEqual(len(second), 1)
+        self.assertNotEqual(second[0]["task_id"], first["task_id"])
 
 
 if __name__ == "__main__":

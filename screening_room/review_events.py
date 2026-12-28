@@ -90,6 +90,22 @@ def _read(path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+def _read_strict(path: Path) -> dict[str, Any] | None:
+    """Like _read, but distinguish corrupt state from a missing file.
+
+    Corrupt state must never reset the cursor: that turns installation
+    history into new work and replays verdicts that were already handled.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    except ValueError:
+        log.warning("screening-room: unreadable review event state at %s", path)
+        return None
+    return data if isinstance(data, dict) else None
+
+
 @contextmanager
 def _locked(cfg: Any) -> Iterator[None]:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
@@ -197,9 +213,11 @@ def process(cfg: Any) -> list[dict[str, Any]]:
         return []
     actions: list[dict[str, Any]] = []
     with _locked(cfg):
-        state = _read(_state_path(cfg))
-        # An unreadable state file must never silently re-baseline to the newest
-        # IDs: replay is safe (cards are idempotent), a lost verdict is not.
+        state = _read_strict(_state_path(cfg))
+        if state is None:
+            return []  # do not touch verdicts while the replay guard is unreadable
+        # A missing cursor starts at the installation baseline, not at max_id.
+        # For an existing but corrupt file we returned above; no re-baselining.
         pending: dict[str, Any] = state.get("pending") if isinstance(state.get("pending"), dict) else {}
         skipped: list[str] = [
             k for k in (state.get("skipped") or []) if isinstance(k, str)
@@ -292,10 +310,21 @@ def _repeat_tap(cfg: Any, table: str, row: dict[str, Any], skipped: list[str]) -
     previous = reviews.previous_verdict(cfg.reviews_db, table, row)
     if not previous:
         return False
+    # Authority is part of the request identity: an anonymous retry must not
+    # suppress an owner-admitted verdict and thereby lose its privileged work.
+    if _admitted(row) != _admitted(previous):
+        return False
     return (
         str(previous.get("client_key") or "").strip() == token
         and _key(cfg, table, previous) not in skipped
     )
+
+
+def _admitted(row: dict[str, Any]) -> bool:
+    try:
+        return int(row.get("admitted_by_host") or 0) == 1
+    except (TypeError, ValueError):
+        return False
 
 
 def _host_kanban() -> Any:
@@ -359,13 +388,23 @@ def _waits_for(kb: Any, conn: Any, task: Any, video_id: str) -> bool:
     ) and "owner hold" not in str(task.title).lower()
 
 
-def _resume_cas(conn: Any, task_id: str, video_id: str) -> bool:
+def _resume_cas(
+    conn: Any,
+    task_id: str,
+    video_id: str,
+    kb: Any = None,
+    comment: str = "",
+) -> bool:
     """Resume only if the card is still waiting on this review, in one write txn.
 
     The title, status and *specific* park reason are re-checked under
     BEGIN IMMEDIATE, so a concurrent OWNER HOLD rename or re-park wins before
-    our update does. Companion connectors in tests may not expose a real
-    connection; callers fall back to a guarded host unblock there.
+    our update does. The verdict comment is written inside the same
+    transaction: if it fails, the whole resume rolls back and the retry
+    repairs the card instead of creating a second follow-up.
+
+    The status transition itself uses the host's re-gating rules (parent
+    prerequisites and prior-phase restoration), never a forced ``ready``.
     """
     execute = getattr(conn, "execute", None)
     if not callable(execute):
@@ -391,23 +430,55 @@ def _resume_cas(conn: Any, task_id: str, video_id: str) -> bool:
         if not good_reason:
             conn.rollback()
             return False
-        changed = conn.execute(
-            "UPDATE tasks SET status = 'ready', current_run_id = NULL, scheduled_until = NULL, "
-            "consecutive_failures = 0, last_failure_error = NULL WHERE id = ? AND status = ?",
-            (task_id, row["status"]),
-        ).rowcount
-        if changed != 1:
-            conn.rollback()
-            return False
-        conn.execute(
-            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'unblocked', ?, ?)",
-            (task_id, json.dumps({"reason": f"Resumed for {expected}"}), int(time.time())),
-        )
+        if comment and kb is not None:
+            kb.add_comment(conn, task_id, AUTHOR, comment)
+        _host_resume_status(conn, task_id, row["status"], kb)
         conn.commit()
         return True
     except sqlite3.Error:
         conn.rollback()
         raise
+
+
+def _host_resume_status(conn: Any, task_id: str, prior: str, kb: Any) -> None:
+    """Host-equivalent unblock: re-gate on parents, restore the prior phase."""
+    host = kb if kb is not None else _host_kanban()
+    if host is not None and all(
+        callable(getattr(host, name, None))
+        for name in ("_resume_status_from_events", "_parents_satisfied", "_append_event")
+    ):
+        resume_status = host._resume_status_from_events(conn, task_id) if prior == "blocked" else "ready"
+        landed = "ready" if host._parents_satisfied(conn, task_id) else "todo"
+        new_status = "review" if landed == "ready" and resume_status == "review" else landed
+        reclaim = getattr(host, "_reclaim_dangling_run", None)
+        if callable(reclaim):
+            reclaim(
+                conn, task_id, statuses=("blocked", "scheduled"), now=int(time.time()),
+                note="invariant recovery on unblock",
+            )
+        changed = conn.execute(
+            "UPDATE tasks SET status = ?, current_run_id = NULL, scheduled_until = NULL, "
+            "consecutive_failures = 0, last_failure_error = NULL "
+            "WHERE id = ? AND status = ?",
+            (new_status, task_id, prior),
+        ).rowcount
+        if changed != 1:
+            raise RuntimeError("publisher card changed during resume")
+        host._append_event(
+            conn, task_id, "unblocked",
+            {"status": new_status, "resume_status": resume_status}
+            if new_status != "ready" or resume_status != "ready" else None,
+        )
+        return
+    # Minimal connectors (tests) expose only status fields; preserve the host
+    # status set rather than forcing ready when parent data is unavailable.
+    changed = conn.execute(
+        "UPDATE tasks SET status = 'ready', current_run_id = NULL, scheduled_until = NULL, "
+        "consecutive_failures = 0, last_failure_error = NULL WHERE id = ? AND status = ?",
+        (task_id, prior),
+    ).rowcount
+    if changed != 1:
+        raise RuntimeError("publisher card changed during resume")
 
 
 def _json_object(raw: Any) -> dict[str, Any]:
@@ -418,35 +489,42 @@ def _json_object(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _gate_id(conn: Any, kb: Any, episode_id: str, ep_meta: dict[str, Any], board: str, cfg: Any) -> str:
+def _gate_id(
+    conn: Any, kb: Any, episode_id: str, ep_meta: dict[str, Any], board: str, cfg: Any,
+    project_id: str = "",
+) -> str:
     """Find the gate card in the board we are actually writing to.
 
-    A gate ID stored in an episode manifest is only honoured when it resolves
-    in that board; after a relink the current board's card wins. Completed
-    gates are valid comment targets.
+    Only cards whose episode identity matches exactly (never an EP01/EP010
+    title prefix) and, when known, whose project matches are eligible. The
+    manifest's explicit gate ID wins when it resolves on this board; after a
+    relink the current board's card wins instead. Completed gates are valid
+    comment targets, archived cards are not.
     """
     if not kanban_sync.valid_slug(episode_id):
         return ""
+    stored = str(ep_meta.get("gate_card_id") or "")
     rows: list[dict[str, Any]] = []
     if callable(getattr(conn, "execute", None)):
-        ep_up, ep_lo = episode_id.upper(), episode_id.lower()
-        like_ep = ep_lo.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         found = conn.execute(
-            """SELECT id, title, body, idempotency_key FROM tasks
-               WHERE LOWER(COALESCE(idempotency_key, '')) LIKE ? ESCAPE '\\'
-                  OR LOWER(COALESCE(title, '')) LIKE ? ESCAPE '\\'
-                  OR LOWER(COALESCE(body, '')) LIKE ? ESCAPE '\\'
-               ORDER BY created_at DESC, id DESC""",
-            (f"%:{like_ep}:%", f"%[{like_ep}%", f"%episode: {like_ep}%"),
+            "SELECT id, title, body, idempotency_key, status, created_at FROM tasks"
         ).fetchall()
-        rows = [
-            dict(r) for r in found
-            if kanban_sync.extract_episode_code(r["title"] or "", r["body"] or "", r["idempotency_key"] or "")
-            == ep_lo or f"[{ep_up}" in str(r["title"] or "").upper()
-        ]
+        for r in found:
+            title = str(r["title"] or "")
+            body = str(r["body"] or "")
+            key = str(r["idempotency_key"] or "")
+            code = kanban_sync.extract_episode_code(title, body, key)
+            marker = f"[{episode_id.upper()}]"
+            # Exact slug match only; EP01 must not match EP010.
+            if code != episode_id.lower() and marker not in title.upper():
+                continue
+            if project_id and not _mentions_project(title, body, key, project_id):
+                continue
+            rows.append(dict(r))
     else:
         # Test connectors without SQL support can still supply a gate through
-        # the same read-only enrichment the dashboard uses.
+        # the same read-only enrichment the dashboard uses. Only the explicit
+        # manifest gate is trusted in that mode.
         try:
             gate = (
                 kanban_sync.enrich_episode_kanban(
@@ -457,24 +535,30 @@ def _gate_id(conn: Any, kb: Any, episode_id: str, ep_meta: dict[str, Any], board
             return str(gate.get("id") or "")
         except Exception:
             return ""
-    if not rows:
-        return ""
-    stored = str(ep_meta.get("gate_card_id") or "")
     candidates = [
         r for r in rows
-        if kanban_sync._is_gate1_card(
+        if str(r.get("status") or "").lower() != "archived"
+        and kanban_sync._is_gate1_card(
             r["title"] or "", kanban_sync._extract_card_key(r["body"] or "", r["idempotency_key"] or "")
         )
     ]
-    # A stale gate ID in an episode manifest must not override the gate card
-    # that actually exists on the board we are writing to. Prefer a different
-    # current gate card over the stored ID, then the newest matching card.
+    if not candidates:
+        return ""
     if stored and len(candidates) > 1:
-        def rank(r: dict[str, Any]) -> tuple[int, bool, int]:
-            keyed = ep_lo in str(r.get("idempotency_key") or "").lower()
-            return (0 if keyed else 1, r["id"] == stored, -(int(r.get("created_at") or 0)))
+        # A stale legacy ID must not override the current gate card on this
+        # board, but an explicitly keyed stored gate remains authoritative.
+        def rank(r: dict[str, Any]) -> tuple[int, int, int]:
+            keyed = episode_id.lower() in str(r.get("idempotency_key") or "").lower()
+            return (0 if keyed else 1, 1 if r["id"] == stored else 0, -(int(r.get("created_at") or 0)))
         candidates.sort(key=rank)
-    return str(candidates[0]["id"]) if candidates else ""
+    else:
+        candidates.sort(key=lambda r: -(int(r.get("created_at") or 0)))
+    return str(candidates[0]["id"])
+
+
+def _mentions_project(title: str, body: str, key: str, project_id: str) -> bool:
+    needle = project_id.lower()
+    return any(needle in str(text).lower() for text in (key, body, title))
 
 
 def _handle(
@@ -493,7 +577,10 @@ def _handle(
         if media is None:
             raise RuntimeError(f"asset {video_id} cannot be resolved yet")  # retry, do not consume
         path, meta = media
-        if str(meta.get("version") or "") != str(row.get("version") or ""):
+        # Re-read the bytes now: a file can change after the batch scan, and a
+        # same-size/mtime-preserving replacement must never inherit a verdict.
+        actual = catalog._content_version(path)
+        if actual != str(meta.get("version") or "") or actual != str(row.get("version") or ""):
             return None  # the verdict does not cover the bytes on disk
         project_id, episode_id = meta["project_id"], meta["episode_id"]
     else:
@@ -526,28 +613,37 @@ def _handle(
     key = _key(cfg, table, row)
 
     with kbc.connect_closing(db_path=db_path) as conn:
-        gate_id = _gate_id(conn, kb, episode_id, episode, board, cfg)
+        gate_id = _gate_id(conn, kb, episode_id, episode, board, cfg, project_id)
         source = kb.get_task(conn, source_id) if source_id else None
         marker = f"Resuming this card with the verdict ({key})."
         # A review alone never authorizes a release-like transition. Only a
         # verdict admitted by the host's own owner check may resume a card;
         # anonymous reviews still create a follow-up for human handling.
         if admitted and source is not None and "owner hold" not in source.title.lower():
+            comment = f"{facts}\n\n{LIMITS}\n{marker}"
             said = any(c.author == AUTHOR and marker in c.body for c in kb.list_comments(conn, source.id))
-            if said and source.status == "ready":
-                # A previous run resumed it and stopped before saving the cursor.
-                return {**done, "task_id": source.id, "action": "resumed"}
-            if _waits_for(kb, conn, source, video_id) or said:
-                resumed = _resume_cas(conn, source.id, video_id)
+            if said and source.status not in ("blocked", "scheduled"):
+                # A previous run resumed it and stopped before saving the cursor,
+                # but a renamed OWNER HOLD card is never resumed on that basis.
+                live = kb.get_task(conn, source.id)
+                if live is not None and "owner hold" not in str(live.title).lower():
+                    return {**done, "task_id": source.id, "action": "resumed"}
+            if _waits_for(kb, conn, source, video_id) or (said and source.status in ("blocked", "scheduled")):
+                # The verdict comment and the status change share one
+                # transaction; a failed comment rolls the resume back.
+                payload = None if said else comment
+                resumed = _resume_cas(conn, source.id, video_id, kb, payload or "")
                 if not resumed and getattr(conn, "execute", None) is None:
                     # Compatible connectors without raw SQL: re-check the live
                     # card immediately before the host's own guarded unblock.
                     live = kb.get_task(conn, source.id)
+                    if _waits_for(kb, conn, live, video_id) and not payload:
+                        kb.add_comment(conn, source.id, AUTHOR, comment)
                     if _waits_for(kb, conn, live, video_id):
                         resumed = bool(kb.unblock_task(conn, source.id))
+                    if resumed and payload:
+                        kb.add_comment(conn, source.id, AUTHOR, payload)
                 if resumed:
-                    if not said:
-                        kb.add_comment(conn, source.id, AUTHOR, f"{facts}\n\n{LIMITS}\n{marker}")
                     return {**done, "task_id": source.id, "action": "resumed"}
 
         task_id = kb.create_task(
