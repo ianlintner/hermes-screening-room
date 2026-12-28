@@ -1,10 +1,262 @@
 /* Hermes Screening Room — Web Dashboard plugin styles */
+/* The dashboard themes itself through --color-* tokens. The names below are the
+ * ones this sheet was written against; nothing else defines them, so they are
+ * mapped here once and every rule follows the active theme. */
 .hsr-root {
+  --text-primary: var(--color-foreground, #e5e7eb);
+  --text-secondary: var(--color-muted-foreground, #9ca3af);
+  --border-color: var(--color-border, rgba(255, 255, 255, 0.14));
+  --bg-card: var(--color-card, rgba(255, 255, 255, 0.03));
+  --bg-hover: var(--color-accent, rgba(255, 255, 255, 0.06));
+  --bg-muted: var(--color-muted, rgba(255, 255, 255, 0.08));
+  --bg-input: var(--color-secondary, rgba(255, 255, 255, 0.05));
+  --accent: var(--color-ring, #10b981);
+  --hsr-ok: var(--color-success, #10b981);
+  --hsr-warn: var(--color-warning, #f59e0b);
   display: flex;
   flex-direction: column;
   gap: 16px;
   color: var(--text-primary, #e5e7eb);
   font-family: inherit;
+}
+
+.hsr-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.hsr-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.hsr-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.hsr-card-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.hsr-card-note {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.hsr-badge {
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.hsr-badge[data-decision="approved"] {
+  background: color-mix(in srgb, var(--hsr-ok) 22%, transparent);
+}
+
+.hsr-badge[data-decision="feedback"] {
+  background: color-mix(in srgb, var(--hsr-warn) 24%, transparent);
+}
+
+.hsr-link {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--text-primary);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.hsr-banner,
+.hsr-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.hsr-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-destructive, #f87171) 18%, transparent);
+}
+
+.hsr-form-error {
+  color: color-mix(in srgb, var(--color-destructive, #f87171) 60%, var(--text-primary));
+  font-size: 12px;
+}
+
+.hsr-choice {
+  display: inline-flex;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  background: var(--bg-muted);
+  scrollbar-width: none;
+}
+
+.hsr-choice > button {
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hsr-choice > button:hover {
+  color: var(--text-primary);
+}
+
+.hsr-choice > button[aria-pressed="true"] {
+  background: var(--bg-card);
+  color: var(--text-primary);
+  box-shadow: 0 0 0 1px var(--border-color);
+}
+
+.hsr-card:focus-visible,
+.hsr-link:focus-visible,
+.hsr-choice > button:focus-visible,
+.hsr-cut-part:focus-visible,
+.hsr-cut-note:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* --- The episode's cut on a time axis ------------------------------------ */
+.hsr-root [data-kind] {
+  --k: #5b8def;
+}
+.hsr-root [data-kind="card"] {
+  --k: #a78bfa;
+}
+.hsr-root [data-kind="intro"],
+.hsr-root [data-kind="bumper"] {
+  --k: #22b8cf;
+}
+.hsr-root [data-kind="outro"] {
+  --k: #8b8b93;
+}
+.hsr-root [data-kind="chapter"] {
+  --k: #d9a514;
+}
+
+.hsr-strip {
+  display: flex;
+  gap: 1px;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+}
+
+.hsr-strip > i {
+  min-width: 1px;
+  background: color-mix(in srgb, var(--k) 75%, transparent);
+}
+
+.hsr-cut {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hsr-cut .hsr-media-stage video {
+  max-height: min(30rem, 52dvh);
+}
+
+.hsr-cut-lanes {
+  position: relative;
+}
+
+.hsr-cut-lane {
+  position: relative;
+  height: 40px;
+}
+
+.hsr-cut-notes {
+  height: 22px;
+}
+
+.hsr-cut-part {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-height: 0 !important;
+  padding: 0 0 0 6px;
+  overflow: hidden;
+  border: 0;
+  border-left: 2px solid var(--k);
+  background: color-mix(in srgb, var(--k) 26%, var(--bg-muted));
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hsr-cut-part:hover,
+.hsr-cut-part[aria-current="true"] {
+  background: color-mix(in srgb, var(--k) 48%, var(--bg-muted));
+}
+
+.hsr-cut-note {
+  position: absolute;
+  top: 6px;
+  width: 11px;
+  height: 11px;
+  min-height: 0 !important;
+  margin-left: -5.5px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--hsr-warn);
+  rotate: 45deg;
+  cursor: pointer;
+}
+
+.hsr-cut-note::before {
+  position: absolute;
+  inset: -6px;
+  content: "";
+}
+
+.hsr-cut-note[data-decision="approved"] {
+  background: var(--hsr-ok);
+}
+
+.hsr-cut-head {
+  position: absolute;
+  top: -3px;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: #ff3b30;
+  pointer-events: none;
 }
 
 .hsr-toolbar {
@@ -31,7 +283,7 @@
 .hsr-card {
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 10px;
   padding: 14px;
   border-radius: 10px;
@@ -41,6 +293,10 @@
   cursor: pointer;
   transition: border-color 0.15s ease, background-color 0.15s ease;
   color: inherit;
+}
+
+.hsr-card > :last-child:not(:nth-child(-n + 2)) {
+  margin-top: auto;
 }
 
 .hsr-card:hover {
@@ -65,11 +321,11 @@
 }
 
 .hsr-progress-approved {
-  background: #10b981;
+  background: var(--hsr-ok);
 }
 
 .hsr-progress-feedback {
-  background: #f59e0b;
+  background: var(--hsr-warn);
 }
 
 .hsr-viewer-grid {
@@ -89,6 +345,24 @@
   overflow: hidden;
   border: 1px solid var(--border-color, rgba(255, 255, 255, 0.1));
   background: #000;
+}
+
+.hsr-media-stage[data-media="audio"] {
+  padding: 16px;
+  background: transparent;
+}
+
+.hsr-media-stage audio {
+  display: block;
+  width: 100%;
+}
+
+.hsr-media-wait {
+  display: grid;
+  place-items: center;
+  min-height: 220px;
+  color: #c9ced6;
+  font-size: 13px;
 }
 
 .hsr-media-stage video {

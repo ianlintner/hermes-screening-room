@@ -10,6 +10,8 @@ Provides:
 - Base64 data-URL image preview endpoint (`/media-data/{video_id}`) so Desktop
   plugins work seamlessly on local, remote, and OAuth gateways without raw
   bridge access.
+- Read-only episode timeline (`/timeline`): the cut, its parts and the notes
+  pinned to it, built from the catalog and review ledger alone.
 - WebSocket `/events` hub for live updates alongside `broadcast_plugin_event`.
 """
 from __future__ import annotations
@@ -17,13 +19,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import importlib.util
+import logging
+import os
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import Any, BinaryIO, Iterator
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024
@@ -90,6 +94,7 @@ class _EventHub:
 
 _hub = _EventHub()
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 _CHUNK_SIZE = 1024 * 256
@@ -106,6 +111,22 @@ def _content_disposition(filename: Any, mode: str = "inline") -> str:
 def _cfg():
     config_mod, _, _, _ = _load_core()
     return config_mod.load_screening_config()
+
+
+def _load_timeline():
+    """Load the episode timeline module once, via the same core package."""
+    _load_core()
+    full = "hermes_screening_room_core.timeline"
+    if full not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            full, PLUGIN_DIR / "screening_room" / "timeline.py"
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load {full}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules[full]
 
 
 def _load_view():
@@ -156,7 +177,10 @@ def _view_call(view, fn, *args, **kwargs):
         raise HTTPException(status_code=404, detail="Assembly not found") from exc
 
 
-def _maybe_sync(cfg: Any, *, force: bool = False, board: str | None = None) -> list[dict[str, Any]]:
+def _maybe_sync(
+    cfg: Any, *, force: bool = False, board: str | None = None, failed: list[dict[str, str]] | None = None
+) -> list[dict[str, Any]]:
+    """Sync linked boards. A page load never fails on a board; a caller that passes ``failed`` learns which did."""
     if not force and not cfg.auto_sync_kanban:
         return []
     _, _, kanban_mod, _ = _load_core()
@@ -167,8 +191,11 @@ def _maybe_sync(cfg: Any, *, force: bool = False, board: str | None = None) -> l
             state_path=cfg.kanban_sync_state,
             board_filter=board,
             force=force,
+            failed=failed,
         )
-    except Exception:
+    except Exception as exc:
+        if failed is not None:
+            failed.append({"board": board or "", "error": str(exc)[:200]})
         return []
 
 
@@ -307,6 +334,27 @@ async def list_assets(
     return rows
 
 
+@router.get("/timeline")
+async def get_timeline(
+    project: str = Query(...),
+    episode: str = Query(...),
+    video: str | None = Query(default=None),
+) -> dict[str, Any]:
+    """One episode as a timeline: its cut, parts, bound clips and timed notes.
+
+    Read-only, and independent of the versioned assembly store: it is built
+    from the catalog and the review ledger, which this router already serves.
+    """
+    timeline_mod = _load_timeline()
+    cfg = _cfg()
+    try:
+        return await asyncio.to_thread(
+            timeline_mod.build_episode_timeline, cfg, project, episode, video_id=video or None
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("/kanban-badges")
 async def get_kanban_badges() -> dict[str, Any]:
     _, _, _, catalog_mod = _load_core()
@@ -341,6 +389,7 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     cfg = _cfg()
     video_id = str(body.get("video_id") or "").strip()
     version = str(body.get("version") or "").strip()
+    fingerprint = str(body.get("fingerprint") or "").strip()
     if not video_id:
         raise HTTPException(status_code=400, detail="video_id is required")
 
@@ -349,13 +398,21 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if not item:
         raise HTTPException(status_code=404, detail="Media asset revision not found")
     _, meta = item
-    if version and version != meta["version"]:
+    if (version and version != meta["version"]) or (fingerprint and fingerprint != meta["fingerprint"]):
         raise HTTPException(
             status_code=409,
             detail="Media file changed on disk; reload before submitting review.",
         )
+    # Another file can have the same date and size, so both have to be named.
+    if not version or not fingerprint:
+        raise HTTPException(status_code=400, detail="version and fingerprint of the watched file are required; reload Screening Room")
 
     try:
+        reviews_mod.validate_review_payload(
+            decision=body.get("decision"), note=body.get("note", ""), time_s=body.get("time_s"),
+            reviewer=body.get("reviewer") or cfg.default_reviewer,
+        )
+        await asyncio.to_thread(catalog_mod.remember_reviewed_files, cfg, cat, video_id)
         row = await asyncio.to_thread(
             reviews_mod.add_review,
             cfg.reviews_db,
@@ -442,10 +499,11 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
 async def sync_kanban(body: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
     cfg = _cfg()
     board = str((body or {}).get("board") or "").strip() or None
-    actions = await asyncio.to_thread(_maybe_sync, cfg, force=True, board=board)
+    failed: list[dict[str, str]] = []
+    actions = await asyncio.to_thread(_maybe_sync, cfg, force=True, board=board, failed=failed)
     if actions:
         await _hub.broadcast("updated", {"reason": "kanban_sync", "count": len(actions)})
-    return {"synced": len(actions), "actions": actions}
+    return {"synced": len(actions), "actions": actions, "failed": failed}
 
 
 @router.get("/media-data/{video_id}")
@@ -465,10 +523,14 @@ async def get_media_data_url(
         raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
     if meta["media_type"] != "image":
         raise HTTPException(status_code=400, detail="media-data endpoint is for image assets only")
-    size = path.stat().st_size
-    if size > MAX_IMAGE_DATA_URL_BYTES:
+    if meta["size"] > MAX_IMAGE_DATA_URL_BYTES:
         raise HTTPException(status_code=413, detail="Image exceeds 16 MB inline preview limit")
-    raw = await asyncio.to_thread(path.read_bytes)
+
+    def read() -> bytes:
+        with _open_media(cfg, path, meta) as handle:
+            return handle.read(MAX_IMAGE_DATA_URL_BYTES)
+
+    raw = await asyncio.to_thread(read)
     b64 = base64.b64encode(raw).decode("ascii")
     return {
         "video_id": video_id,
@@ -477,11 +539,26 @@ async def get_media_data_url(
     }
 
 
+def _open_media(cfg: Any, path: Path, meta: dict[str, Any]) -> BinaryIO:
+    """Open the exact file the catalog described, wherever its name points by now."""
+    _, _, kanban_mod, catalog_mod = _load_core()
+    fd = kanban_mod.open_contained(path, cfg.library_root)
+    if fd is None:
+        raise HTTPException(status_code=404, detail="Media not found")
+    if catalog_mod.mediaprobe.fingerprint_fd(fd, path, os.fstat(fd)) != meta["fingerprint"]:
+        os.close(fd)
+        raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
+    handle = os.fdopen(fd, "rb")
+    handle.seek(0)
+    return handle
+
+
 @router.get("/media/{video_id}")
 async def stream_media(
     video_id: str,
     request: Request,
     rev: str | None = Query(default=None),
+    file: str | None = Query(default=None),
     download: bool = Query(default=False),
 ):
     """Stream media with HTTP 206 Range support for video/audio scrubbing in Web UI."""
@@ -492,26 +569,30 @@ async def stream_media(
     if not item:
         raise HTTPException(status_code=404, detail="Media not found")
     path, meta = item
-    if rev and rev != meta["version"]:
+    if (rev and rev != meta["version"]) or (file and file != meta["fingerprint"]):
         raise HTTPException(status_code=410, detail="Stale media version; refresh catalog")
 
     mime = meta["mime_type"]
     disposition = _content_disposition(
         meta["filename"], "attachment" if download else "inline"
     )
-    file_size = path.stat().st_size
-    range_header = request.headers.get("range")
+    file_size = meta["size"]
 
+    def send(handle: BinaryIO, start: int, length: int) -> Iterator[bytes]:
+        with handle:
+            handle.seek(start)
+            while length > 0:
+                chunk = handle.read(min(_CHUNK_SIZE, length))
+                if not chunk:
+                    break
+                length -= len(chunk)
+                yield chunk
+
+    headers = {"Accept-Ranges": "bytes", "Content-Disposition": disposition, "Cache-Control": "no-store"}
+    range_header = request.headers.get("range")
     if not range_header:
-        return FileResponse(
-            path,
-            media_type=mime,
-            headers={
-                "Accept-Ranges": "bytes",
-                "Content-Disposition": disposition,
-                "Cache-Control": "no-store",
-            },
-        )
+        handle = await asyncio.to_thread(_open_media, cfg, path, meta)
+        return StreamingResponse(send(handle, 0, file_size), media_type=mime, headers={**headers, "Content-Length": str(file_size)})
 
     m = _RANGE_RE.match(range_header.strip())
     if not m:
@@ -538,28 +619,12 @@ async def stream_media(
     end = min(end, file_size - 1)
     content_length = end - start + 1
 
-    def _iter_file():
-        with open(path, "rb") as fh:
-            fh.seek(start)
-            remaining = content_length
-            while remaining > 0:
-                chunk = fh.read(min(_CHUNK_SIZE, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                yield chunk
-
+    handle = await asyncio.to_thread(_open_media, cfg, path, meta)
     return StreamingResponse(
-        _iter_file(),
+        send(handle, start, content_length),
         status_code=206,
         media_type=mime,
-        headers={
-            "Accept-Ranges": "bytes",
-            "Content-Range": f"bytes {start}-{end}/{file_size}",
-            "Content-Length": str(content_length),
-            "Content-Disposition": disposition,
-            "Cache-Control": "no-store",
-        },
+        headers={**headers, "Content-Range": f"bytes {start}-{end}/{file_size}", "Content-Length": str(content_length)},
     )
 
 
@@ -676,8 +741,27 @@ async def stream_assembly_media(
     )
 
 
+def _socket_authorized(websocket: WebSocket) -> bool:
+    """The host's own check of a socket's credential, the one its core sockets use.
+
+    The host's plugin gate does not make it on a loopback dashboard, where the
+    HTTP routes do ask for the session token. Without that check the socket
+    stays closed, and the pages fall back to refreshing on a timer.
+    """
+    try:
+        from hermes_cli.web_server_chat import _ws_auth_ok  # type: ignore
+
+        return bool(_ws_auth_ok(websocket))
+    except Exception:
+        log.warning("screening-room: event socket refused, the host's credential check failed", exc_info=True)
+        return False
+
+
 @router.websocket("/events")
 async def ws_events(websocket: WebSocket) -> None:
+    if not _socket_authorized(websocket):
+        await websocket.close(code=1008)
+        return
     await _hub.connect(websocket)
     try:
         while True:
