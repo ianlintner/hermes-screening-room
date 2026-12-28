@@ -506,6 +506,14 @@ class ScreeningRoomTests(unittest.TestCase):
         self.assertEqual(found, action)
         events.action_for.assert_called_once_with(mock.ANY, "reviews", 7)
 
+    def test_review_events_module_is_loaded_under_the_core_package(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        core_events = plugin_api._review_events(mock.MagicMock())
+        self.assertIs(core_events, sys.modules["hermes_screening_room_core.review_events"])
+        # Loading twice must return the same instance, not a second copy.
+        self.assertIs(plugin_api._review_events(mock.MagicMock()), core_events)
+
     def test_wait_instruction_has_no_deadline(self) -> None:
         """A timed park would wake a card (even a renamed OWNER HOLD) with no verdict."""
         plugin_mod = _load_plugin_module()

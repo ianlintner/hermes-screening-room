@@ -292,20 +292,39 @@ def process(cfg: Any) -> list[dict[str, Any]]:
                     handled = state.get("handled") if isinstance(state.get("handled"), dict) else {}
                     action = handled.get(key) if isinstance(handled.get(key), dict) else None
                     if action and action.get("action") in ("created", "resumed"):
-                        held = False
+                        stale = False
                         if action.get("action") == "resumed" and action.get("task_id"):
+                            # A replayed resume is only news while the card is
+                            # still parked on this review. Once it has been
+                            # unblocked (and possibly re-parked for something
+                            # else) the action was already delivered: emitting
+                            # it again would make the tick treat old work as new.
                             try:
                                 from hermes_cli import kanban_db as _kb  # type: ignore
 
                                 card = _kb.get_task(None, action["task_id"])
-                                held = card is not None and "owner hold" in str(card.title).lower()
+                                # A card that is no longer parked has already
+                                # been resumed; re-emitting that action would
+                                # make the tick treat old work as new. A card
+                                # still parked may be a retry of an unapplied
+                                # resume, so its action is still news.
+                                stale = (
+                                    card is None
+                                    or "owner hold" in str(card.title).lower()
+                                    or str(getattr(card, "status", "")).lower()
+                                    not in ("blocked", "scheduled")
+                                )
                             except Exception:
-                                pass
+                                # Cannot verify the card: do not re-emit a
+                                # resume we cannot prove is still outstanding.
+                                stale = True
                         emitted = state.get("reported") if isinstance(state.get("reported"), dict) else {}
-                        if not held and key not in emitted:
+                        if not stale and key not in emitted:
                             actions.append(action)
-                            emitted[key] = True
-                            state["reported"] = emitted
+                        # Always mark reported: a stale action must not be
+                        # reconsidered on every later tick either.
+                        emitted[key] = True
+                        state["reported"] = emitted
                     state[table] = row["id"]
                     _save(cfg, state, pending, skipped)
                     continue
@@ -314,7 +333,7 @@ def process(cfg: Any) -> list[dict[str, Any]]:
                 if isinstance(failed, dict) and now - float(failed.get("tried", 0)) < RETRY_SECONDS:
                     continue  # this row waits, but later rows still get processed
                 try:
-                    if _repeat_tap(cfg, table, row, skipped):
+                    if _repeat_tap(cfg, table, row, skipped, state):
                         action = None
                     else:
                         action = _handle(cfg, table, row, context, skipped)
@@ -396,6 +415,14 @@ def _reconcile_waits(
                 latest_key, latest_row = key, row
         if latest_row is None or latest_key is None:
             continue
+        # A park is waiting for the newest verdict on this video, not for
+        # whichever "created" action happens to be the newest one we acted on.
+        # If a later verdict was handled as a resume (or is still pending), an
+        # older follow-up must not drive this resume: it would re-apply stale
+        # feedback after the newer verdict already settled the card.
+        newest = reviews.list_reviews(cfg.reviews_db, video_id=video_id, limit=1)
+        if newest and _admitted(newest[0]) and int(newest[0].get("id") or 0) > int(latest_row.get("id") or 0):
+            continue
         if latest_key in (state.get("reconciled") or []):
             continue
         db_path = _board_db(cfg, board)
@@ -453,11 +480,19 @@ def _save(cfg: Any, state: dict[str, Any], pending: dict[str, Any], skipped: lis
     kanban_sync.atomic_write_json(_state_path(cfg), state)
 
 
-def _repeat_tap(cfg: Any, table: str, row: dict[str, Any], skipped: list[str]) -> bool:
+def _repeat_tap(
+    cfg: Any, table: str, row: dict[str, Any], skipped: list[str], state: dict[str, Any] | None = None
+) -> bool:
     """Suppress only an explicit client retry, never a genuine second review.
 
     Callers that do not send an idempotency token always create a distinct
     review, even when the same words arrive a second later.
+
+    A verdict that was consumed without producing work (a stale version, a
+    file changed after the scan, no linked board) is not a retry target: it
+    never did anything, so a later resubmission of the same bytes must still
+    be acted on. Only a previous row that actually created or resumed work
+    can suppress its own retry.
     """
     token = str(row.get("client_key") or "").strip()
     if not token:
@@ -469,10 +504,14 @@ def _repeat_tap(cfg: Any, table: str, row: dict[str, Any], skipped: list[str]) -
     # suppress an owner-admitted verdict and thereby lose its privileged work.
     if _admitted(row) != _admitted(previous):
         return False
-    return (
-        str(previous.get("client_key") or "").strip() == token
-        and _key(cfg, table, previous) not in skipped
-    )
+    previous_key = _key(cfg, table, previous)
+    if previous_key in skipped:
+        return False
+    if state is not None:
+        handled = state.get("handled") if isinstance(state.get("handled"), dict) else {}
+        if not isinstance(handled.get(previous_key), dict):
+            return False
+    return str(previous.get("client_key") or "").strip() == token
 
 
 def _admitted(row: dict[str, Any]) -> bool:

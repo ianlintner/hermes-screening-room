@@ -805,6 +805,40 @@ class ReviewEventTests(unittest.TestCase):
         self.assertEqual(len(second), 1)
         self.assertNotEqual(second[0]["task_id"], first["task_id"])
 
+    def test_stale_row_consumed_without_action_does_not_suppress_same_key_retry(self) -> None:
+        # A stale verdict is consumed with handled[key]=None. It never produced
+        # work, so it must not poison the client-key dedup for a later verdict
+        # on the current bytes with the same idempotency key.
+        self.review(client_key="retry-key")
+        (first,) = self.events.process(self.cfg)
+        current = self.version
+        self.version = "stale-version"
+        self.review(client_key="retry-key")
+        self.assertEqual(self.events.process(self.cfg), [])
+        self.version = current
+        self.review(client_key="retry-key")
+        (retried,) = self.events.process(self.cfg)
+        self.assertEqual(retried["action"], "created")
+        self.assertNotEqual(retried["task_id"], first["task_id"])
+        self.assertEqual(len(self.kb.tasks), 2)
+
+    def test_replay_of_a_resumed_action_after_the_card_left_the_park_is_silent(self) -> None:
+        # A cursor rewind must not re-emit a stored "resumed" action once the
+        # card has already been resumed: the tick would treat old work as new.
+        self.kb.card("t_cut", "blocked")
+        self.kb.reasons["t_cut"] = self.events._review_reason(self.video_id)
+        self.events.record_origin(self.cfg, self.video_id, board="board", task_id="t_cut")
+        self.review(client_key="resume-key")
+        (resumed,) = self.events.process(self.cfg)
+        self.assertEqual(resumed["action"], "resumed")
+        self.assertEqual(self.kb.tasks["t_cut"].status, "ready")
+        path = self.cfg.data_dir / "review_events.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state.pop("reported", None)
+        state["reviews"] = 0
+        path.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(self.events.process(self.cfg), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -227,6 +227,26 @@ class ReconcileTests(_ReconcileBase):
             self.sql("SELECT status FROM tasks WHERE id='t_pub'")[0]["status"], "scheduled"
         )
 
+    def test_older_created_verdict_does_not_resume_after_newer_resume(self) -> None:
+        # Row 1 creates a follow-up while the publisher is running. Row 2 is a
+        # newer verdict handled as a direct resume. When the card re-parks,
+        # reconcile must not fall back to row 1's older "created" action.
+        self.make_card("t_pub", status="running")
+        self.events.record_origin(self.cfg, self.video_id, board="board", task_id="t_pub")
+        self.review(client_key="older")
+        (first,) = self.events.process(self.cfg)
+        self.assertEqual(first["action"], "created")
+        self.park("t_pub", status="scheduled")
+        self.review(decision="feedback", note="NEWER", client_key="newer")
+        (second,) = self.events.process(self.cfg)
+        self.assertEqual(second["action"], "resumed")
+        self.assertEqual(second["review_id"], 2)
+        self.park("t_pub", status="scheduled")
+        self.assertEqual(self.events.process(self.cfg), [])
+        self.assertEqual(
+            self.sql("SELECT status FROM tasks WHERE id='t_pub'")[0]["status"], "scheduled"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

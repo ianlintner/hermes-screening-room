@@ -68,9 +68,18 @@ def _load_core():
 
 def _review_events(cfg: Any) -> Any:
     _load_core()
+    # Load the events module the same way _load_core loads its siblings: by
+    # explicit file path under the core package name. importlib.import_module
+    # would depend on sys.path and could create a second module instance
+    # sharing the same on-disk cursor, doubling in-process bookkeeping.
     name = "hermes_screening_room_core.review_events"
     if name not in sys.modules:
-        importlib.import_module(name)
+        spec = importlib.util.spec_from_file_location(name, PLUGIN_DIR / "screening_room" / "review_events.py")
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load {name}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
     mod = sys.modules[name]
     try:
         mod.ensure_cursor(cfg)  # before the write, so the new verdict counts as new
