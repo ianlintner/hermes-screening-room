@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib
 import importlib.util
+import ipaddress
 import logging
 import os
 from pathlib import Path
@@ -31,6 +33,7 @@ from fastapi.responses import StreamingResponse
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 MAX_IMAGE_DATA_URL_BYTES = 16 * 1024 * 1024
+log = logging.getLogger(__name__)
 
 
 def _load_core():
@@ -61,6 +64,113 @@ def _load_core():
         return sys.modules[full]
 
     return _sub("config"), _sub("reviews"), _sub("kanban_sync"), _sub("catalog")
+
+
+def _review_events(cfg: Any) -> Any:
+    _load_core()
+    # Load the events module the same way _load_core loads its siblings: by
+    # explicit file path under the core package name. importlib.import_module
+    # would depend on sys.path and could create a second module instance
+    # sharing the same on-disk cursor, doubling in-process bookkeeping.
+    name = "hermes_screening_room_core.review_events"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, PLUGIN_DIR / "screening_room" / "review_events.py")
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load {name}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+    mod = sys.modules[name]
+    try:
+        mod.ensure_cursor(cfg)  # before the write, so the new verdict counts as new
+    except Exception:
+        log.warning("screening-room: review event cursor setup failed", exc_info=True)
+    return mod
+
+
+def _duplicate_review(
+    reviews_mod: Any, cfg: Any, table: str, body: dict[str, Any], admitted: bool
+) -> dict[str, Any] | None:
+    """Return the existing verdict for an exact retry, before writing a new row.
+
+    The token lookup spans the whole ledger and respects authority class; a
+    retry must return the original row's follow-up, not create a second one.
+    """
+    token = str(body.get("client_idempotency_key") or "").strip()[:200]
+    if not token:
+        return None
+    return reviews_mod.find_client_key(cfg.reviews_db, table, token, admitted=admitted)
+
+
+async def _follow_up(events: Any, cfg: Any, table: str, review_id: int) -> dict[str, Any] | None:
+    """Hand the saved verdict to Kanban now. The review stands even if this fails."""
+    try:
+        actions = await asyncio.to_thread(events.process, cfg)
+        found = next((a for a in actions if a["table"] == table and a["review_id"] == review_id), None)
+        return found or events.action_for(cfg, table, review_id)
+    except Exception:
+        log.warning("screening-room: review follow-up failed", exc_info=True)
+        return None
+
+
+def _is_loopback_peer(request: Request) -> bool:
+    """True only for a connection directly from a loopback address."""
+    client = getattr(request, "client", None)
+    host = str(getattr(client, "host", "") or "")
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _owner_admitted(request: Request) -> bool:
+    """Only host-computed authentication can authorize privileged follow-up.
+
+    The gateway's in-process mount does not always set the hosted/native
+    flags, so also accept the two checks the host itself uses on POST routes:
+    a verified gated session and a validated loopback session token.
+    ``reviewer`` in the body is display data and is never consulted.
+    """
+    state = getattr(request, "state", None)
+    if state is None:
+        return False
+    if getattr(state, "hosted_http_authenticated", False):
+        return True
+    principal = getattr(state, "native_http_principal", None)
+    if principal is not None:
+        caps = getattr(principal, "capabilities", None)
+        if caps is None and isinstance(principal, dict):
+            caps = principal.get("capabilities")
+        if caps is None or "http:owner" in set(caps):
+            return True
+    app_state = getattr(getattr(request, "app", None), "state", None)
+    gated = bool(app_state is not None and getattr(app_state, "auth_required", False))
+    if getattr(state, "session", None) is not None:
+        # In gated mode the host's middleware verified the session. On an
+        # ungated deployment a session value is only a "signed in" peek and a
+        # deployment can be bound to a non-loopback interface; require an
+        # owner principal (already handled above) or a loopback peer.
+        return gated or _is_loopback_peer(request)
+    if gated:
+        return False
+    # A loopback session token is only meaningful in loopback mode and only
+    # from a loopback peer: the host refuses it on gated deployments, and a
+    # remote client on an ungated deployment must not be treated as the owner.
+    if not _is_loopback_peer(request):
+        return False
+    try:
+        from hermes_cli.web_server import _has_valid_session_token  # type: ignore
+
+        return bool(_has_valid_session_token(request))
+    except Exception:
+        return False
+
+
+def _reviewer_from(body: dict[str, Any], cfg: Any) -> str:
+    """A display name is data, not proof of release authority."""
+    return str(body.get("reviewer") or cfg.default_reviewer).strip()[:120] or cfg.default_reviewer
 
 
 class _EventHub:
@@ -384,7 +494,7 @@ async def get_reviews(
 
 
 @router.post("/reviews")
-async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+async def post_review(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _, reviews_mod, _, catalog_mod = _load_core()
     cfg = _cfg()
     video_id = str(body.get("video_id") or "").strip()
@@ -392,6 +502,10 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     fingerprint = str(body.get("fingerprint") or "").strip()
     if not video_id:
         raise HTTPException(status_code=400, detail="video_id is required")
+    if not version:
+        # The verdict must name the bytes the reviewer actually saw; stamping
+        # the current version here would let an old approval act on new bytes.
+        raise HTTPException(status_code=400, detail="version is required for a media review")
 
     cat = await asyncio.to_thread(catalog_mod.scan_catalog, cfg)
     item = cat.get(video_id)
@@ -406,7 +520,35 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     # Another file can have the same date and size, so both have to be named.
     if not version or not fingerprint:
         raise HTTPException(status_code=400, detail="version and fingerprint of the watched file are required; reload Screening Room")
+    # The scan's fingerprint is cached; re-read now so bytes swapped between
+    # the scan and this POST never get stamped with the verdict.
+    path = item[0]
+    _, _, kanban_mod, _ = _load_core()
 
+    def _fresh_matches() -> bool:
+        fd = kanban_mod.open_contained(path, cfg.library_root)
+        if fd is None:
+            return False
+        try:
+            return catalog_mod.mediaprobe.fingerprint_fd(fd, path, os.fstat(fd), fresh=True) == fingerprint
+        finally:
+            os.close(fd)
+
+    if not await asyncio.to_thread(_fresh_matches):
+        raise HTTPException(
+            status_code=409,
+            detail="Media file changed on disk; reload before submitting review.",
+        )
+
+    events = _review_events(cfg)
+    admitted = _owner_admitted(request)
+    duplicate = _duplicate_review(reviews_mod, cfg, "reviews", body, admitted)
+    if duplicate is not None:
+        return {
+            **duplicate,
+            "followup": events.action_for(cfg, "reviews", duplicate["id"]),
+            "duplicate": True,
+        }
     try:
         reviews_mod.validate_review_payload(
             decision=body.get("decision"), note=body.get("note", ""), time_s=body.get("time_s"),
@@ -421,9 +563,11 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             decision=body.get("decision"),
             note=body.get("note", ""),
             time_s=body.get("time_s"),
-            reviewer=body.get("reviewer") or cfg.default_reviewer,
+            reviewer=_reviewer_from(body, cfg),
             source=str(body.get("source") or "hermes-ui"),
             title=meta.get("title", ""),
+            client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
+            host_admitted=admitted,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -438,7 +582,8 @@ async def post_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             "decision": row["decision"],
         },
     )
-    return row
+    followup = await _follow_up(events, cfg, "reviews", row["id"])
+    return {**row, "followup": followup}
 
 
 @router.get("/episode-reviews")
@@ -459,7 +604,7 @@ async def get_episode_reviews(
 
 
 @router.post("/episode-reviews")
-async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+async def post_episode_review(request: Request, body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     _, reviews_mod, _, catalog_mod = _load_core()
     cfg = _cfg()
     project_id = str(body.get("project_id") or "").strip()
@@ -472,6 +617,15 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
     if not ep_match:
         raise HTTPException(status_code=404, detail="Episode not found")
 
+    events = _review_events(cfg)
+    admitted = _owner_admitted(request)
+    duplicate = _duplicate_review(reviews_mod, cfg, "episode_reviews", body, admitted)
+    if duplicate is not None:
+        return {
+            **duplicate,
+            "followup": events.action_for(cfg, "episode_reviews", duplicate["id"]),
+            "duplicate": True,
+        }
     try:
         row = await asyncio.to_thread(
             reviews_mod.add_episode_review,
@@ -480,10 +634,12 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
             episode_id=episode_id,
             decision=body.get("decision"),
             note=body.get("note", ""),
-            reviewer=body.get("reviewer") or cfg.default_reviewer,
+            reviewer=_reviewer_from(body, cfg),
             source=str(body.get("source") or "hermes-ui"),
             title=ep_match.get("title", ""),
             gate_card_id=((ep_match.get("kanban") or {}).get("gate_card") or {}).get("id"),
+            client_key=str(body.get("client_idempotency_key") or "").strip()[:200],
+            host_admitted=admitted,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -492,7 +648,8 @@ async def post_episode_review(body: dict[str, Any] = Body(...)) -> dict[str, Any
         "episode_review.created",
         {"project_id": project_id, "episode_id": episode_id, "decision": row["decision"]},
     )
-    return row
+    followup = await _follow_up(events, cfg, "episode_reviews", row["id"])
+    return {**row, "followup": followup}
 
 
 @router.post("/sync-kanban")

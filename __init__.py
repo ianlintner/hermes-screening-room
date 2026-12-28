@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from .screening_room import (
     catalog,
     kanban_sync,
     publisher,
+    review_events,
     reviews,
     timeline,
 )
@@ -58,6 +60,8 @@ def _cfg_from_ctx(ctx: Any):
             "default_reviewer",
             "auto_sync_kanban",
             "scan_legacy_globs",
+            "review_events",
+            "review_assignee",
         ):
             try:
                 val = ctx.get_config(key, None)
@@ -99,6 +103,26 @@ def _sync_boards(
         return []
 
 
+def _record_origin(cfg: Any, video_id: str) -> None:
+    """Note the card or chat publishing a revision, so its verdict can return to it."""
+    try:
+        try:
+            from tools.kanban_tools import _resolve_notify_target  # type: ignore
+
+            notify = _resolve_notify_target()
+        except Exception:
+            notify = None
+        review_events.record_origin(
+            cfg,
+            video_id,
+            board=os.environ.get("HERMES_KANBAN_BOARD") or None,
+            task_id=os.environ.get("HERMES_KANBAN_TASK") or None,
+            notify=notify,
+        )
+    except Exception:
+        log.warning("screening-room: could not record the publisher of %s", video_id, exc_info=True)
+
+
 def _episode_project(cfg: Any, snap: dict[str, Any], args: dict[str, Any], episode_id: str) -> tuple[str, str]:
     """``(project_id, problem)`` for an episode named without its project.
 
@@ -126,6 +150,11 @@ def register(ctx: Any) -> None:
         assembly_view.provision_view_token(_cfg_from_ctx(ctx))
     except Exception as exc:  # pragma: no cover - registration must stay alive
         log.warning("assembly view token provisioning failed: %s", exc)
+
+    try:
+        review_events.ensure_cursor(_cfg_from_ctx(ctx))
+    except Exception as exc:  # pragma: no cover - registration must stay alive
+        log.warning("review event cursor setup failed: %s", exc)
 
     # --- Agent Tools ---
 
@@ -214,6 +243,34 @@ def register(ctx: Any) -> None:
                 subgroup=args.get("subgroup") or None,
                 part=args.get("part") or None,
             )
+            if res.get("video_id"):
+                _record_origin(cfg, res["video_id"])
+                board_target = os.environ.get("HERMES_KANBAN_BOARD") or ""
+                if cfg.review_events and board_target and os.environ.get("HERMES_KANBAN_TASK"):
+                    projects = kanban_sync.load_projects(cfg.library_root)
+                    manifests = kanban_sync.load_episode_manifests(cfg.library_root, projects)
+                    episode_meta = manifests.get((project_id, episode_id), {})
+                    project_meta = next((p for p in projects if p["project_id"] == project_id), {})
+                    linked = episode_meta.get("kanban_board") or project_meta.get("kanban_board")
+                    if linked == board_target:
+                        # No deadline: a timed park is woken by the dispatcher
+                        # with no verdict, and would also wake a card someone
+                        # renamed OWNER HOLD. The review tick reconciles a
+                        # park that lands after its verdict was handled, so the
+                        # canonical park reason below is all the card needs.
+                        # Schedule, not block: a second block routes to triage
+                        # and would break publish/feedback.
+                        reason = f"{review_events.REVIEW_MARK}{res['video_id']}"
+                        res["to_wait_for_verdict"] = (
+                            f"Call screening_list_reviews(video_id='{res['video_id']}', "
+                            f"version='{res['version']}') first. Ignore rows for other versions or "
+                            "rows not admitted by the host. If there is no current verdict, "
+                            f"kanban_schedule(reason='{reason}') with no deadline and end your turn: "
+                            "an admitted verdict resumes this card automatically on the dispatcher "
+                            "tick, including one given just before you parked. Only a park that "
+                            "names this video_id is resumed by its verdict. Never rename the card "
+                            "to or from OWNER HOLD, and never treat a review as a publish order."
+                        )
             _emit_desktop_update(
                 "updated",
                 {"reason": "asset_published", "project_id": project_id, "episode_id": episode_id},
@@ -429,6 +486,17 @@ def register(ctx: Any) -> None:
         board = kwargs.get("board") if isinstance(kwargs.get("board"), str) else None
         _sync_boards(ctx, board=board, force=False)
 
+    def _on_review_tick(dry_run: bool = False, **kwargs: Any) -> None:
+        # Catches verdicts the review endpoints could not act on themselves.
+        if dry_run:
+            return
+        try:
+            if review_events.process(_cfg_from_ctx(ctx)):
+                _emit_desktop_update("updated", {"reason": "review_followup"})
+        except Exception:
+            log.warning("screening-room: review follow-up failed", exc_info=True)
+
+    ctx.register_hook("on_kanban_dispatch_tick", _on_review_tick)
     ctx.register_hook("post_tool_call", _on_post_tool_call)
     ctx.register_hook("on_kanban_dispatch_tick", _on_kanban_event)
     ctx.register_hook("kanban_task_completed", _on_kanban_event)

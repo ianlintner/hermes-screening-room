@@ -1,13 +1,17 @@
 """End-to-end test suite for Hermes Screening Room plugin."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -37,6 +41,7 @@ def _load_router():
     )
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod.router
 
@@ -306,6 +311,259 @@ class ScreeningRoomTests(unittest.TestCase):
         ep_data = client.get("/api/plugins/screening-room/episodes?project=demo&episode=ep01").json()
         self.assertEqual(ep_data["gate_decision"], "approved")
 
+    def test_post_rejects_bytes_changed_after_the_scan(self) -> None:
+        from screening_room import catalog, config, publisher
+
+        cfg = config.load_screening_config()
+        src = self.tmp / "clip.mp4"
+        src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        pub = publisher.publish_asset_file(
+            cfg, source_path=src, project_id="demo", episode_id="ep01", asset_slug="clip"
+        )
+        watched = next(
+            r
+            for a in catalog.build_hierarchy(cfg)["assets"]
+            for r in a["revisions"]
+            if r["id"] == pub["video_id"]
+        )
+        app = FastAPI()
+        router = _load_router()
+        app.include_router(router, prefix="/api/plugins/screening-room")
+        real_scan = catalog.scan_catalog
+        # The router loads its own copy of the core package.
+        sys.modules["hermes_screening_room_api"]._load_core()
+        core_catalog = sys.modules["hermes_screening_room_core.catalog"]
+        path = Path(pub["file_path"])
+
+        def scan_then_change(scan_cfg):
+            out = real_scan(scan_cfg)
+            path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"B" * 2048)
+            return out
+
+        with mock.patch.object(catalog, "scan_catalog", side_effect=scan_then_change), mock.patch.object(
+            core_catalog, "scan_catalog", side_effect=scan_then_change
+        ):
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/plugins/screening-room/reviews",
+                    json={
+                        "video_id": pub["video_id"],
+                        "version": pub["version"],
+                        "fingerprint": watched["fingerprint"],
+                        "decision": "approved",
+                    },
+                )
+        self.assertEqual(response.status_code, 409, response.text)
+
+    def test_review_requires_an_explicit_revision_version(self) -> None:
+        from screening_room import config, publisher
+
+        cfg = config.load_screening_config()
+        src = self.tmp / "clip.mp4"
+        src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        pub = publisher.publish_asset_file(
+            cfg, source_path=src, project_id="demo", episode_id="ep01", asset_slug="clip"
+        )
+        app = FastAPI()
+        app.include_router(_load_router(), prefix="/api/plugins/screening-room")
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/plugins/screening-room/reviews",
+                json={"video_id": pub["video_id"], "decision": "approved"},
+            )
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("version is required", response.json()["detail"])
+
+    def test_owner_admission_comes_from_host_state_not_the_reviewer_name(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        class State:
+            pass
+        request = types.SimpleNamespace(state=State())
+        self.assertFalse(plugin_api._owner_admitted(request))
+        request.state.hosted_http_authenticated = True
+        self.assertTrue(plugin_api._owner_admitted(request))
+        request.state.hosted_http_authenticated = False
+        request.state.native_http_principal = {"capabilities": ["http:owner"]}
+        self.assertTrue(plugin_api._owner_admitted(request))
+        request.state.native_http_principal = {"capabilities": ["http:read"]}
+        self.assertFalse(plugin_api._owner_admitted(request))
+
+    def test_loopback_session_token_is_refused_on_gated_deployment(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        app_state = types.SimpleNamespace(auth_required=True)
+        request = types.SimpleNamespace(
+            state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state),
+            client=types.SimpleNamespace(host="127.0.0.1"),
+        )
+        # CI has no host package installed: stub the module rather than import it.
+        fake_host = types.ModuleType("hermes_cli.web_server")
+        fake_host._has_valid_session_token = lambda req: True
+        with mock.patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.web_server": fake_host}):
+            self.assertFalse(plugin_api._owner_admitted(request))
+            app_state.auth_required = False
+            self.assertTrue(plugin_api._owner_admitted(request))
+
+    def test_ungated_remote_session_peek_is_not_owner_admission(self) -> None:
+        """A `session` value on an ungated deployment is a peek, not proof of the owner."""
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        app_state = types.SimpleNamespace(auth_required=False)
+        # Remote peer presenting a session value on an ungated bind: refused.
+        remote = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=app_state),
+            client=types.SimpleNamespace(host="192.168.50.20"),
+        )
+        self.assertFalse(plugin_api._owner_admitted(remote))
+        # Same session from a loopback peer is the local owner.
+        loopback = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=app_state),
+            client=types.SimpleNamespace(host="127.0.0.1"),
+        )
+        self.assertTrue(plugin_api._owner_admitted(loopback))
+        # No client at all (in-process / test harness) is never assumed to be local.
+        anonymous = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=app_state),
+        )
+        self.assertFalse(plugin_api._owner_admitted(anonymous))
+
+    def test_loopback_token_requires_a_loopback_peer(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        fake_host = types.ModuleType("hermes_cli.web_server")
+        fake_host._has_valid_session_token = lambda req: True
+        app_state = types.SimpleNamespace(auth_required=False)
+        with mock.patch.dict(sys.modules, {"hermes_cli": types.ModuleType("hermes_cli"), "hermes_cli.web_server": fake_host}):
+            remote = types.SimpleNamespace(
+                state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state),
+                client=types.SimpleNamespace(host="10.0.0.5"),
+            )
+            self.assertFalse(plugin_api._owner_admitted(remote))
+            loopback = types.SimpleNamespace(
+                state=types.SimpleNamespace(), app=types.SimpleNamespace(state=app_state),
+                client=types.SimpleNamespace(host="::1"),
+            )
+            self.assertTrue(plugin_api._owner_admitted(loopback))
+
+    def test_gated_verified_session_is_admitted_even_off_loopback(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        request = types.SimpleNamespace(
+            state=types.SimpleNamespace(session=types.SimpleNamespace(user_id="u")),
+            app=types.SimpleNamespace(state=types.SimpleNamespace(auth_required=True)),
+            client=types.SimpleNamespace(host="192.168.50.20"),
+        )
+        self.assertTrue(plugin_api._owner_admitted(request))
+
+    def test_http_review_without_host_state_is_not_owner_admitted(self) -> None:
+        """The HTTP edge is the only place that can set host admission."""
+        from screening_room import config, publisher, reviews
+
+        cfg = config.load_screening_config()
+        source = self.tmp / "admission-cut.mp4"
+        source.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        published = publisher.publish_asset_file(
+            cfg, source_path=source, project_id="demo", episode_id="ep01",
+            asset_slug="admission-cut", title="Admission Cut", note="First pass.",
+        )
+        _load_router()
+        api = sys.modules["hermes_screening_room_api"]
+        app = FastAPI()
+        app.include_router(api.router, prefix="/api/plugins/screening-room")
+        client = TestClient(app)
+        from screening_room import catalog as catalog_mod
+
+        (_, (_, meta)), = [
+            item for item in catalog_mod.scan_catalog(cfg).items() if item[0] == published["video_id"]
+        ]
+        with mock.patch.object(api, "_cfg", return_value=cfg), mock.patch.object(api, "_owner_admitted", return_value=False):
+            response = client.post(
+                "/api/plugins/screening-room/reviews",
+                json={
+                    "video_id": published["video_id"], "version": published["version"],
+                    "fingerprint": meta["fingerprint"],
+                    "decision": "approved", "reviewer": "random viewer",
+                },
+            )
+        self.assertEqual(response.status_code, 200)
+        row = reviews.list_reviews(cfg.reviews_db, video_id=published["video_id"])[0]
+        self.assertFalse(row["admitted_by_host"])
+
+    def test_review_follow_up_falls_back_to_saved_action(self) -> None:
+        """A second lookup (or a slow dispatcher) still reports the Kanban card."""
+        _load_router()  # loads dashboard/plugin_api.py as hermes_screening_room_api
+        plugin_api = sys.modules["hermes_screening_room_api"]
+
+        action = {"action": "created", "task_id": "t_1", "board": "b", "table": "reviews", "review_id": 7}
+        events = mock.MagicMock()
+        events.process.return_value = []
+        events.action_for.return_value = action
+        found = asyncio.run(plugin_api._follow_up(events, object(), "reviews", 7))
+        self.assertEqual(found, action)
+        events.action_for.assert_called_once_with(mock.ANY, "reviews", 7)
+
+    def test_review_events_module_is_loaded_under_the_core_package(self) -> None:
+        _load_router()
+        plugin_api = sys.modules["hermes_screening_room_api"]
+        core_events = plugin_api._review_events(mock.MagicMock())
+        self.assertIs(core_events, sys.modules["hermes_screening_room_core.review_events"])
+        # Loading twice must return the same instance, not a second copy.
+        self.assertIs(plugin_api._review_events(mock.MagicMock()), core_events)
+
+    def test_wait_instruction_has_no_deadline(self) -> None:
+        """A timed park would wake a card (even a renamed OWNER HOLD) with no verdict."""
+        plugin_mod = _load_plugin_module()
+        tools = {}
+
+        class Ctx:
+            def get_config(self, key, default=None):
+                return default
+
+            def register_tool(self, *, name, toolset, schema, handler):
+                tools[name] = handler
+
+            def register_hook(self, name, cb):
+                pass
+
+        plugin_mod.register(Ctx())
+
+        from screening_room import config as config_mod
+
+        library = self.tmp / "library"
+        cfg = config_mod.load_screening_config(
+            {
+                "library_root": str(library),
+                "reviews_db": str(self.tmp / "reviews.sqlite3"),
+                "kanban_boards_dir": str(self.tmp / "boards"),
+                "kanban_sync_state": str(self.tmp / "sync.json"),
+                "default_project": "demo",
+            }
+        )
+        from screening_room import kanban_sync
+
+        kanban_sync.ensure_episode_folder(library, "demo", "ep01", kanban_board="board")
+        source = self.tmp / "wait-cut.mp4"
+        source.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        with mock.patch.object(plugin_mod, "_cfg_from_ctx", return_value=cfg), mock.patch.dict(
+            os.environ,
+            {"HERMES_KANBAN_BOARD": "board", "HERMES_KANBAN_TASK": "t_pub", "HERMES_KANBAN_HOME": str(self.tmp)},
+        ):
+            res = json.loads(
+                tools["screening_publish_asset"](
+                    {"source_path": str(source), "project_id": "demo", "episode_id": "ep01", "asset_slug": "cut"}
+                )
+            )
+        self.assertIn("to_wait_for_verdict", res, res)
+        text = res["to_wait_for_verdict"]
+        self.assertNotIn("until", text)
+        self.assertNotIn("deadline wake", text)
+        self.assertIn(f"SCREENING_ROOM_REVIEW:{res['video_id']}", text)
+        self.assertIn("no deadline", text)
+
     def test_plugin_register_surface(self) -> None:
         plugin_mod = _load_plugin_module()
         tools = {}
@@ -342,7 +600,8 @@ class ScreeningRoomTests(unittest.TestCase):
                 "screening_sync_kanban",
             },
         )
-        self.assertEqual(len(hooks), 5)
+        self.assertEqual(len(hooks), 6)
+        self.assertEqual(hooks.count("on_kanban_dispatch_tick"), 2)
         self.assertEqual(len(skills), 1)
         self.assertEqual(len(clis), 1)
 

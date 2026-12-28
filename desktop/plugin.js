@@ -4114,6 +4114,14 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
   })
 }
 
+function notifyFollowUp(review) {
+  const followup = review?.followup
+  if (!followup) return
+  const verb = followup.action === 'resumed' ? 'resumed' : 'created'
+  host.notify?.({ kind: 'success', message: `Sent to Kanban: ${verb} card ${followup.task_id} on ${followup.board}.` })
+}
+
+
 function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack, onSelectAsset, onMutated }) {
   const connectionId = useValue(host.state.connectionId)
   const profile = useValue(host.state.profile)
@@ -4223,6 +4231,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
     // about another file and must be left alone.
     onSuccess: (_data, { assetId, draftKey, body }) => {
       haptic('success')
+      notifyFollowUp(_data)
       draft.saved(draftKey, { note: body.note, stamp: body.time_s })
       if (draft.isOpen(draftKey)) setFormError('')
       setSavedKey(draftKey)
@@ -4883,6 +4892,7 @@ function EpisodeDetailView({ episode, defaultReviewer, onBack, onSelectAsset, on
     mutationFn: ({ body }) => api('/episode-reviews', { method: 'POST', body }),
     onSuccess: (_data, { body, draftKey }) => {
       haptic('success')
+      notifyFollowUp(_data)
       gate.saved(draftKey, { note: body.note, stamp: null })
       if (gate.isOpen(draftKey)) setGateErr('')
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')

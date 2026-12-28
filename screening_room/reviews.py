@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     time_s REAL,
     reviewer TEXT NOT NULL DEFAULT 'owner',
     peer_ip TEXT NOT NULL DEFAULT 'desktop',
+    admitted_by_host INTEGER NOT NULL DEFAULT 0,
+    client_key TEXT NOT NULL DEFAULT '',
     created_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS reviews_latest ON reviews (video_id, version, id DESC);
@@ -43,6 +45,8 @@ CREATE TABLE IF NOT EXISTS episode_reviews (
     note TEXT NOT NULL DEFAULT '',
     reviewer TEXT NOT NULL DEFAULT 'owner',
     peer_ip TEXT NOT NULL DEFAULT 'desktop',
+    admitted_by_host INTEGER NOT NULL DEFAULT 0,
+    client_key TEXT NOT NULL DEFAULT '',
     created_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS episode_reviews_latest ON episode_reviews (project_id, episode_id, id DESC);
@@ -88,6 +92,13 @@ def init_db(db_path: Path) -> Path:
     with closing(_connect(db_path)) as conn:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.executescript(SCHEMA)
+        for table in ("reviews", "episode_reviews"):
+            if "client_key" not in _table_columns(conn, table):
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN client_key TEXT NOT NULL DEFAULT ''")
+            if "admitted_by_host" not in _table_columns(conn, table):
+                # Existing rows predate host verification; never grandfather
+                # them into being able to resume work.
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN admitted_by_host INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             "INSERT OR IGNORE INTO ledger_marks (name, value) SELECT ?, COALESCE(MAX(id), 0) + 1 FROM reviews",
             (EXACT_STAMPS_FROM,),
@@ -98,6 +109,101 @@ def init_db(db_path: Path) -> Path:
     except OSError:
         pass
     return db_path
+
+
+def max_id(db_path: Path, table: str) -> int:
+    if not db_path.is_file():
+        return 0
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, table):
+            return 0
+        return int(conn.execute(f"SELECT COALESCE(MAX(id), 0) FROM {table}").fetchone()[0])
+
+
+def _verdict(row: sqlite3.Row) -> dict[str, Any]:
+    # Older ledgers lack some columns.
+    return {"title": "", "reviewer": "owner", "note": "", "time_s": None, "client_key": "", "admitted_by_host": 0, **dict(row)}
+
+
+def rows_after(db_path: Path, table: str, after: int) -> list[dict[str, Any]]:
+    """Verdicts newer than *after*, oldest first. *table* is a fixed internal name."""
+    if not db_path.is_file():
+        return []
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, table):
+            return []
+        rows = conn.execute(f"SELECT * FROM {table} WHERE id > ? ORDER BY id", (after,)).fetchall()
+    return [_verdict(r) for r in rows]
+
+
+def rows_by_id(db_path: Path, table: str, ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Specific verdicts by id; *table* is a fixed internal name."""
+    wanted = sorted({int(i) for i in ids if isinstance(i, int) and not isinstance(i, bool)})
+    if not wanted or not db_path.is_file():
+        return {}
+    placeholders = ", ".join("?" for _ in wanted)
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, table):
+            return {}
+        rows = conn.execute(f"SELECT * FROM {table} WHERE id IN ({placeholders})", wanted).fetchall()
+    return {int(r["id"]): _verdict(r) for r in rows}
+
+
+def previous_verdict(db_path: Path, table: str, row: dict[str, Any]) -> dict[str, Any] | None:
+    """Any earlier verdict on the same subject, not just the adjacent one.
+
+    An A/B/A sequence must not escape retry suppression: the first A is still
+    the same client request as the third, even with a different verdict in
+    between.
+    """
+    token = str(row.get("client_key") or "").strip()
+    if token:
+        # Any earlier row with the same token is a retry, even if other
+        # verdicts on the subject arrived in between.
+        with closing(_connect(db_path)) as conn:
+            found = conn.execute(
+                f"SELECT * FROM {table} WHERE client_key = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                (token[:200], row["id"]),
+            ).fetchone()
+        return _verdict(found) if found else None
+    keys = ("video_id", "version") if table == "reviews" else ("project_id", "episode_id")
+    where = " AND ".join(f"{k} = ?" for k in keys)
+    with closing(_connect(db_path)) as conn:
+        found = conn.execute(
+            f"SELECT * FROM {table} WHERE {where} AND id < ? ORDER BY id DESC LIMIT 1",
+            (*(row[k] for k in keys), row["id"]),
+        ).fetchone()
+    return _verdict(found) if found else None
+
+
+def find_client_key(
+    db_path: Path, table: str, client_key: str, *, admitted: bool | None = None
+) -> dict[str, Any] | None:
+    """Look up an explicit retry token across the whole ledger.
+
+    ``admitted`` narrows the match to the same authority class: an anonymous
+    retry must not suppress an owner-admitted verdict (or vice versa).
+    """
+    token = str(client_key or "").strip()
+    if not token or not Path(db_path).is_file():
+        return None
+    clauses = ["client_key = ?"]
+    params: list[Any] = [token[:200]]
+    if admitted is not None:
+        clauses.append("admitted_by_host = ?")
+        params.append(1 if admitted else 0)
+    with closing(_connect(db_path)) as conn:
+        columns = _table_columns(conn, table)
+        if not columns:
+            return None
+        # A pre-upgrade ledger has neither column yet: no row can carry this
+        # token, so this is a miss rather than an OperationalError (HTTP 500).
+        if "client_key" not in columns or (admitted is not None and "admitted_by_host" not in columns):
+            return None
+        found = conn.execute(
+            f"SELECT * FROM {table} WHERE {' AND '.join(clauses)} ORDER BY id ASC LIMIT 1", params
+        ).fetchone()
+    return _verdict(found) if found else None
 
 
 def latest_asset_decisions(db_path: Path) -> dict[tuple[str, str], str]:
@@ -270,9 +376,12 @@ def list_reviews(
             return []
         rev_expr = "reviewer" if "reviewer" in cols else "'owner' AS reviewer"
         title_expr = "title" if "title" in cols else "'' AS title"
+        admitted_expr = "admitted_by_host" if "admitted_by_host" in cols else "0 AS admitted_by_host"
+        client_expr = "client_key" if "client_key" in cols else "'' AS client_key"
         rows = conn.execute(
             f"""
-            SELECT id, video_id, version, {title_expr}, decision, note, time_s, {rev_expr}, created_utc
+            SELECT id, video_id, version, {title_expr}, decision, note, time_s, {rev_expr}, created_utc,
+                   {admitted_expr}, {client_expr}
             FROM reviews
             {where}
             ORDER BY id DESC
@@ -309,9 +418,12 @@ def list_episode_reviews(
             return []
         rev_expr = "reviewer" if "reviewer" in cols else "'owner' AS reviewer"
         title_expr = "title" if "title" in cols else "'' AS title"
+        admitted_expr = "admitted_by_host" if "admitted_by_host" in cols else "0 AS admitted_by_host"
+        client_expr = "client_key" if "client_key" in cols else "'' AS client_key"
         rows = conn.execute(
             f"""
-            SELECT id, project_id, episode_id, {title_expr}, decision, note, {rev_expr}, created_utc
+            SELECT id, project_id, episode_id, {title_expr}, decision, note, {rev_expr}, created_utc,
+                   {admitted_expr}, {client_expr}
             FROM episode_reviews
             {where}
             ORDER BY id DESC
@@ -369,6 +481,8 @@ def add_review(
     reviewer: str = "owner",
     source: str = "desktop",
     title: str = "",
+    client_key: str = "",
+    host_admitted: bool = False,
 ) -> dict[str, Any]:
     init_db(db_path)
     dec, note_str, parsed_time, rev_str = validate_review_payload(
@@ -391,6 +505,10 @@ def add_review(
             values["reviewer"] = rev_str
         if "peer_ip" in cols:
             values["peer_ip"] = source[:64]
+        if "client_key" in cols:
+            values["client_key"] = client_key[:200]
+        if "admitted_by_host" in cols:
+            values["admitted_by_host"] = 1 if host_admitted else 0
         col_names = list(values.keys())
         placeholders = ", ".join("?" for _ in col_names)
         cur = conn.execute(
@@ -408,6 +526,8 @@ def add_review(
         "note": note_str,
         "time_s": parsed_time,
         "reviewer": rev_str,
+        "client_key": client_key[:200],
+        "admitted_by_host": bool(host_admitted),
         "created_utc": created,
     }
 
@@ -423,6 +543,8 @@ def add_episode_review(
     source: str = "desktop",
     title: str = "",
     gate_card_id: str | None = None,
+    client_key: str = "",
+    host_admitted: bool = False,
 ) -> dict[str, Any]:
     init_db(db_path)
     dec, note_str, _, rev_str = validate_review_payload(
@@ -446,6 +568,10 @@ def add_episode_review(
             values["reviewer"] = rev_str
         if "peer_ip" in cols:
             values["peer_ip"] = source[:64]
+        if "client_key" in cols:
+            values["client_key"] = client_key[:200]
+        if "admitted_by_host" in cols:
+            values["admitted_by_host"] = 1 if host_admitted else 0
         col_names = list(values.keys())
         placeholders = ", ".join("?" for _ in col_names)
         cur = conn.execute(
@@ -462,5 +588,7 @@ def add_episode_review(
         "decision": dec,
         "note": note_str,
         "reviewer": rev_str,
+        "client_key": client_key[:200],
+        "admitted_by_host": bool(host_admitted),
         "created_utc": created,
     }
