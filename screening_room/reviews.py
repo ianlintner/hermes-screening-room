@@ -8,7 +8,6 @@ databases (WAL mode).
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime
 import math
 import os
 from pathlib import Path
@@ -141,150 +140,33 @@ def open_feedback_times(db_path: Path) -> dict[tuple[str, str], str]:
     }
 
 
-def _review_time(row: Any) -> float:
-    """Epoch seconds of a ledger row, or 0 when it cannot be read."""
-    if not isinstance(row, dict):
-        return 0.0
-    created = row.get("created_utc")
-    if not isinstance(created, str):
-        return 0.0
-    try:
-        parsed = datetime.fromisoformat(created.strip().replace("Z", "+00:00"))
-        if not 2000 <= parsed.year < 2100:
-            return 0.0
-        return parsed.timestamp()
-    except (ValueError, OverflowError, OSError):
-        return 0.0
-
-
-def _review_id(row: Any) -> int:
-    """Ledger insert order, used as the tie-breaker for sub-second stamps."""
-    if not isinstance(row, dict):
-        return 0
-    value = row.get("id")
-    try:
-        return int(value) if not isinstance(value, bool) else 0
-    except (TypeError, ValueError):
-        return 0
-
-
-def _row_decision(row: Any) -> str:
-    return row.get("decision") if isinstance(row, dict) else row if isinstance(row, str) else ""
-
-
-def _fingerprint_size(version: Any) -> int | None:
-    """Byte count encoded in a documented ``<mtime_ns:x>-<size:x>`` label.
-
-    Returns None for revision labels and legacy keys: neither carries a size
-    that could be compared with the live asset.
-    """
-    if not isinstance(version, str):
-        return None
-    head, sep, tail = version.rpartition("-")
-    if not sep or not head or not tail:
-        return None
-    try:
-        mtime, size = int(head, 16), int(tail, 16)
-    except ValueError:
-        return None
-    if mtime < 0 or size < 0:
-        return None
-    return size
-
-
-def _same_size(version: Any, expected: int | None) -> bool:
-    """Whether a ledger fingerprint was stamped from a file of this size.
-
-    Only the documented ``<mtime_ns:x>-<size:x>`` format carries a size. A
-    revision label or a legacy key does not, so it cannot settle the question
-    and is left out of the size-only fallback rather than guessed at.
-    """
-    if expected is None:
-        return False
-    size = _fingerprint_size(version)
-    return size is not None and size == expected
-
-
 def resolve_asset_review(
     asset: dict[str, Any],
     reviews: dict[tuple[str, str], Any],
 ) -> Any:
-    """Find the current revision's own review, if it has one.
+    """The latest revision's own verdict, or None.
 
-    ``version`` is a fingerprint of mtime and size and ``revision`` is the
-    cut's stable label (``v1``, ``v2`` ...). A plain copy, rsync, tar
-    extraction or editor save can change the fingerprint while leaving the
-    cut itself identical, so an exact lookup can miss a verdict that still
-    applies. Match in priority order: exact version, the cut's revision label,
-    then a fingerprint with the same byte count (a plain copy keeps the size).
-    A file whose fingerprint and size both changed is a different cut: it has
-    no verdict of its own and resolves to nothing, so it stays in the review
-    queue (README: "The latest revision's own verdict, or none yet").
+    A revision is identified by its ledger key: the video id and the
+    ``<mtime_ns:x>-<size:x>`` fingerprint of that exact file. README: the
+    review state is "the latest revision's own verdict, or none yet", and "a
+    later cut ... stays in the queue". A rewritten file at the same path is a
+    new cut even when its byte count happens to match, so a verdict recorded
+    for another fingerprint (or for a revision label) never applies to it and
+    that cut stays open.
 
-    Every match is checked against the video's full ledger: a decision
-    recorded later settles the earlier one, whether it is an approval or new
-    feedback. Chronology comes from ledger insert order and ``created_utc``
-    -- never from the version label, whose hex digits have no fixed width.
-    Malformed keys and unknown sizes degrade to no match rather than raising.
+    A verdict recorded later for the same key is already the latest row:
+    ``latest_asset_reviews`` (the source of ``reviews``) reduces by insert
+    order. Malformed inputs degrade to no verdict rather than raising.
     """
     if not isinstance(asset, dict) or not isinstance(reviews, dict):
         return None
     video_id = asset.get("latest_id") or asset.get("id")
-    if not isinstance(video_id, str):
+    if not isinstance(video_id, str) or not video_id:
         return None
-    mine = [(key, row) for key, row in reviews.items()
-            if isinstance(key, tuple) and len(key) == 2 and key[0] == video_id]
-    if not mine:
+    version = asset.get("latest_version")
+    if not isinstance(version, str) or not version:
         return None
-
-    latest_version = asset.get("latest_version")
-    candidates: list[tuple[int, int, Any]] = []  # (priority, ledger index, row)
-    if isinstance(latest_version, str) and latest_version:
-        for index, (key, row) in enumerate(mine):
-            if key[1] == latest_version:
-                candidates.append((0, index, row))
-    for key in (asset.get("latest_revision"), asset.get("revision")):
-        if isinstance(key, str) and key:
-            for index, (ledger_key, row) in enumerate(mine):
-                if ledger_key[1] == key:
-                    candidates.append((1, index, row))
-
-    expected_size = asset.get("latest_size")
-    if isinstance(expected_size, bool) or not isinstance(expected_size, (int, float)):
-        expected_size = None
-    else:
-        expected_size = int(expected_size)
-    if expected_size is not None:
-        for index, (key, row) in enumerate(mine):
-            if _same_size(key[1], expected_size):
-                candidates.append((2, index, row))
-
-    if not candidates:
-        return None
-    candidates.sort(key=lambda item: (item[0], item[1]))
-    _, chosen_index, chosen = candidates[0]
-
-    # A decision made after the one we matched owns the current state. Insert
-    # order is authoritative; created_utc separates rows restored from older
-    # ledgers that do not carry ids. Ties keep the earlier match: a decision
-    # recorded in the same instant is not proof that it superseded this one.
-    # Use the *newest* later decision, not the first one encountered.
-    order = [_review_id(row) for _, row in mine]
-    stamp = [_review_time(row) for _, row in mine]
-
-    def newer(left: int, right: int) -> bool:
-        if order[left] != order[right]:
-            return order[left] > order[right]
-        return stamp[left] > stamp[right]
-
-    later_rows = [
-        index for index in range(len(mine))
-        if index != chosen_index and newer(index, chosen_index)
-        and _row_decision(mine[index][1]) in DECISIONS
-    ]
-    if later_rows:
-        return mine[max(later_rows, key=lambda index: (order[index], stamp[index]))][1]
-    return chosen
+    return reviews.get((video_id, version))
 
 
 def latest_episode_decisions(db_path: Path) -> dict[tuple[str, str], dict[str, Any]]:

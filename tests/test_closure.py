@@ -337,74 +337,139 @@ class AtomicReviewReadTests(unittest.TestCase):
         self.assertGreater(row["id"], 0)
         self.assertEqual(row["note"], "fix")
 
-    def test_review_chronology_uses_insert_order_not_hex_string_width(self) -> None:
-        # 'fff' < '1000' numerically but 'fff' > '1000' lexically. A later
-        # approval must settle earlier feedback regardless of hex width.
-        feedback = {"id": 1, "decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"}
-        approval = {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"}
-        ledger = {("v", "fff-64"): feedback, ("v", "1000-64"): approval}
-        asset = {
-            "latest_id": "v", "latest_version": "zzz-64",
-            "latest_revision": "v9", "latest_size": 100,
-        }
-        resolved = reviews.resolve_asset_review(asset, ledger)
-        self.assertEqual(resolved, approval)
-        self.assertEqual(reviews._row_decision(resolved), "approved")
-        # Reversed insert order: the older approval cannot settle later feedback.
-        flipped = {("v", "fff-64"): {**approval, "id": 1},
-                   ("v", "1000-64"): {**feedback, "id": 2}}
-        self.assertEqual(reviews.resolve_asset_review(asset, flipped), flipped[("v", "1000-64")])
-        # Rows without ids fall back to created_utc, not label strings.
-        undated = {("v", "fff-64"): {"decision": "feedback", "note": "fix", "created_utc": "2026-01-08T10:00:00Z"},
-                   ("v", "1000-64"): {"decision": "approved", "note": "", "created_utc": "2026-01-07T10:00:00Z"}}
-        self.assertEqual(reviews.resolve_asset_review(asset, undated), undated[("v", "fff-64")])
+    def test_verdict_belongs_only_to_the_exact_cut_fingerprint(self) -> None:
+        # README: review_state is "the latest revision's own verdict, or none
+        # yet", and "a later cut ... stays in the queue". A ledger row is the
+        # verdict for the (video_id, version) fingerprint it was recorded
+        # against; no other fingerprint, revision label or same byte count
+        # applies to a different cut.
+        old_fb = {"id": 1, "decision": "feedback", "note": "ship it", "created_utc": "2026-01-05T10:00:00Z"}
+        old_ok = {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"}
+        ledger = {("v1", "18f5413f-3e8"): old_fb}
 
-    def test_later_decision_wins_over_even_an_exact_or_label_match(self) -> None:
-        # Early returns used to skip the chronology check entirely.
-        approval = {"id": 1, "decision": "approved", "note": "", "created_utc": "2026-01-08T10:00:00Z"}
-        feedback = {"id": 2, "decision": "feedback", "note": "fix", "created_utc": "2026-01-07T10:00:00Z"}
+        exact = {"latest_id": "v1", "latest_version": "18f5413f-3e8", "latest_size": 0x3E8,
+                 "latest_revision": "v1", "revision": "v1"}
+        self.assertEqual(reviews.resolve_asset_review(exact, ledger), old_fb)
+        self.assertEqual(
+            closure.review_state({"latest_review": None, "latest_modified": 1.0},
+                                 release=None, gate=None,
+                                 feedback=reviews.resolve_asset_review(exact, ledger)),
+            "feedback",
+        )
+
+        # Same-size re-cut (the reviewer probe's case): a rewritten file whose
+        # byte count happens to match is still a new cut and stays open.
+        same_size = {**exact, "latest_version": "9999-3e8"}
+        self.assertIsNone(reviews.resolve_asset_review(same_size, ledger))
+        self.assertEqual(
+            closure.review_state({"latest_review": None, "latest_modified": 1.0},
+                                 release=None, gate=None, feedback=None),
+            "open",
+        )
+
+        # Re-cut with a different size after a fingerprint-keyed approval.
+        recut = {"latest_id": "v1", "latest_version": "9999-1000", "latest_size": 0x1000,
+                 "latest_revision": "v1", "revision": "v1"}
+        self.assertIsNone(reviews.resolve_asset_review(recut, {("v1", "18f5413f-3e8"): old_ok}))
+
+        # A new revision label (v2) has no verdict of its own either.
+        new_label = {**recut, "latest_revision": "v2", "revision": "v2"}
+        self.assertIsNone(reviews.resolve_asset_review(new_label, {("v1", "18f5413f-3e8"): old_ok}))
+
+        # A ledger key stored under a revision label is not a fingerprint and
+        # never matches a fingerprint-keyed cut.
+        self.assertIsNone(reviews.resolve_asset_review(exact, {("v1", "v1"): old_fb}))
+
+    def test_a_different_cut_decision_never_settles_this_cut(self) -> None:
+        # A later approval or feedback recorded against another fingerprint
+        # (even one with the same size) belongs to that cut only. Previously
+        # the "later decision" sweep could let another cut's row overwrite the
+        # verdict of the cut that matched.
+        old_fb = {"id": 1, "decision": "feedback", "note": "ship it", "created_utc": "2026-01-05T10:00:00Z"}
+        other_ok = {"id": 3, "decision": "approved", "note": "", "created_utc": "2026-01-07T10:00:00Z"}
+        mixed = {("v1", "18f5413f-3e8"): old_fb, ("v1", "aaaa-3e8"): other_ok}
+
+        # The copy's new fingerprint has its own later approval, which is its
+        # own verdict (not a verdict inherited from the first cut's row).
+        copied = {"latest_id": "v1", "latest_version": "aaaa-3e8", "latest_size": 0x3E8,
+                  "latest_revision": "v1", "revision": "v1"}
+        self.assertEqual(reviews.resolve_asset_review(copied, mixed), other_ok)
+
+        # Cutting the same-size file again: the previous cut's approval and
+        # feedback are both other cuts' rows. The newest row anywhere in the
+        # ledger must not be borrowed.
+        again = {**copied, "latest_version": "bbbb-3e8"}
+        self.assertIsNone(reviews.resolve_asset_review(again, mixed))
+        self.assertIsNone(
+            reviews.resolve_asset_review(
+                again,
+                {("v1", "18f5413f-3e8"): {**old_fb, "id": 1},
+                 ("v1", "aaaa-3e8"): {**other_ok, "id": 2,
+                                      "decision": "feedback", "note": "again"}},
+            )
+        )
+
+        # A revision label on the ledger row cannot settle a different cut.
         label_asset = {"latest_id": "v", "latest_version": "zzz", "latest_revision": "v2", "latest_size": 100}
-        self.assertEqual(
-            reviews.resolve_asset_review(label_asset, {("v", "v2"): approval, ("v", "abcd-100"): feedback}),
-            feedback,
-        )
-        exact_asset = {"latest_id": "v", "latest_version": "aaa-100", "latest_revision": "v1", "latest_size": 100}
-        self.assertEqual(
-            reviews.resolve_asset_review(exact_asset, {("v", "aaa-100"): approval, ("v", "ddd-100"): feedback}),
-            feedback,
+        self.assertIsNone(
+            reviews.resolve_asset_review(label_asset, {("v", "v2"): old_fb, ("v", "abcd-100"): other_ok})
         )
 
-    def test_size_fallback_only_for_known_matching_sizes(self) -> None:
-        feedback = {"id": 1, "decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"}
-        asset = {"latest_id": "v1", "latest_version": "x", "latest_revision": "v1", "latest_size": 200}
-        # A revision label still finds its own feedback even with a different
-        # byte count: the label is the stable identity of the cut.
-        self.assertEqual(
-            reviews.resolve_asset_review(asset, {("v1", "v1"): feedback}), feedback
+    def test_exact_match_reads_the_single_atomic_row(self) -> None:
+        # ``latest_asset_reviews`` reduces each (video_id, version) by insert
+        # order, so the newest verdict for the exact cut is the row returned;
+        # the verdict and its note/time come from the same record.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = Path(tmp.name) / "reviews.sqlite3"
+        reviews.init_db(db)
+        with mock.patch.object(reviews, "utc_now", return_value="2026-01-05T10:00:00.000001Z"):
+            reviews.add_review(db, video_id="v", version="18f5413f-3e8", decision="feedback", note="fix")
+        with mock.patch.object(reviews, "utc_now", return_value="2026-01-05T10:00:00.000002Z"):
+            reviews.add_review(db, video_id="v", version="18f5413f-3e8", decision="approved", note="")
+        rows = reviews.latest_asset_reviews(db)
+        resolved = reviews.resolve_asset_review(
+            {"latest_id": "v", "latest_version": "18f5413f-3e8"}, rows
         )
-        # A fingerprint with an unreadable/unknown size cannot prove the same
-        # cut and must not silently drop or apply the feedback.
+        self.assertEqual(resolved["decision"], "approved")
+        self.assertEqual(resolved["note"], "")
+        # A record for another fingerprint of the same video is not consulted.
+        self.assertIsNone(
+            reviews.resolve_asset_review({"latest_id": "v", "latest_version": "ffff-3e8"}, rows)
+        )
+
+    def test_size_and_label_never_match_an_unknown_or_malformed_cut(self) -> None:
+        feedback = {"id": 1, "decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"}
+        # Unreadable, missing or malformed ledger keys are never matched.
         for label in ("rev-2", "abc-zz", "not-a-fingerprint", "  ", 7):
             self.assertIsNone(
-                reviews.resolve_asset_review(asset, {("v1", label): feedback}), label
+                reviews.resolve_asset_review(
+                    {"latest_id": "v1", "latest_version": "x", "latest_size": 200}, {("v1", label): feedback}
+                ),
+                label,
             )
-        # Unknown/missing current size: size equality cannot be established,
-        # so the size fallback is skipped. With no exact or label match either,
-        # the cut has no verdict of its own and stays in the queue.
-        for missing in (None, "", True, "many"):
+        # Unknown/missing current version: no verdict, never a guess.
+        for missing in (None, "", 7, ["x"]):
             self.assertIsNone(
-                reviews.resolve_asset_review({**asset, "latest_size": missing},
-                                             {("v1", "abc-200"): feedback}), missing
+                reviews.resolve_asset_review(
+                    {"latest_id": "v1", "latest_version": missing, "latest_size": 200},
+                    {("v1", "abc-200"): feedback},
+                ),
+                missing,
             )
-        # A different video is never considered, even with a fingerprint row.
-        other = {"latest_id": "v2", "latest_version": "x", "latest_revision": "v1", "latest_size": 200}
-        self.assertIsNone(reviews.resolve_asset_review(other, {("v1", "abc-64"): feedback}))
+        # A different video is never considered, even with the same version.
+        self.assertIsNone(
+            reviews.resolve_asset_review(
+                {"latest_id": "v2", "latest_version": "abc-200", "latest_size": 200},
+                {("v1", "abc-200"): feedback},
+            )
+        )
 
     def test_malformed_asset_keys_and_rows_degrade_to_no_match(self) -> None:
         feedback = {"decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"}
         for bad in (["v1"], {"id": "v1"}, 7):
             self.assertIsNone(
-                reviews.resolve_asset_review({"latest_id": bad, "latest_version": ["x"]},
+                reviews.resolve_asset_review({"latest_id": bad, "latest_version": "x"},
                                              {("v1", "x"): feedback})
             )
         self.assertIsNone(
@@ -412,107 +477,7 @@ class AtomicReviewReadTests(unittest.TestCase):
                                          {("v1", "x"): feedback})
         )
         self.assertIsNone(reviews.resolve_asset_review({"latest_id": "v1"}, ["not-a-dict"]))
-
-    def test_recut_at_same_path_is_open_until_a_new_decision_is_recorded(self) -> None:
-        # A rewritten file gets a new size fingerprint. It is a different cut:
-        # the previous cut's feedback was for the previous cut and must not
-        # leave the new cut out of the Open queue (README: "The latest
-        # revision's own verdict, or none yet").
-        old = {"id": 1, "decision": "feedback", "note": "cut this", "created_utc": "2026-01-05T10:00:00Z"}
-        asset = {
-            "latest_id": "v1", "latest_version": "newfingerprint", "latest_size": 4096,
-            "latest_revision": "v1", "revision": "v1",
-        }
-        reviews_map = {("v1", "18f5413f-3e8"): old}
-        found = reviews.resolve_asset_review(asset, reviews_map)
-        self.assertIsNone(found)
-        self.assertEqual(
-            closure.review_state(
-                {"latest_review": None, "latest_modified": 1.0},
-                release=None, gate=None, feedback=found,
-            ),
-            "open",
-        )
-        # A plain copy keeps the byte count; standing feedback still applies.
-        copied = {**asset, "latest_size": 0x3E8}
-        self.assertEqual(reviews.resolve_asset_review(copied, reviews_map), old)
-        # A later approval settles even a same-size older feedback row.
-        settled = {
-            **reviews_map,
-            ("v1", "18f5413f2-3e8"): {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"},
-        }
-        self.assertEqual(reviews.resolve_asset_review(copied, settled)["decision"], "approved")
-        # The newest of several later decisions owns the state.
-        settled[("v1", "18f5413f3-3e8")] = {
-            "id": 3, "decision": "feedback", "note": "again", "created_utc": "2026-01-07T10:00:00Z",
-        }
-        self.assertEqual(reviews.resolve_asset_review(copied, settled)["note"], "again")
-        # Even a later approval for one cut does not settle a different,
-        # unapproved cut: the new file has no verdict of its own.
-        with_approval = {
-            ("v1", "18f5413f-3e8"): old,
-            ("v1", "18f5413f2-3e8"): {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"},
-        }
-        self.assertIsNone(reviews.resolve_asset_review(asset, with_approval))
-
-    def test_stale_version_key_falls_back_to_stable_revision_identity(self) -> None:
-        # A plain cp/rsync changes mtime and therefore the version fingerprint,
-        # orphaning the ledger record. A same-size fingerprint or the revision
-        # label still finds the verdict recorded for that cut.
-        asset = {
-            "latest_id": "v1", "latest_version": "18f5413f-64",
-            "latest_revision": "v1", "revision": "v1",
-            "latest_size": 0x64,
-        }
-        reviews_map = {
-            # The ledger stores the real on-disk fingerprint, not the label.
-            ("v1", "18f5413f-64"): {
-                "decision": "feedback", "note": "cut this", "created_utc": "2026-01-05T10:00:00Z",
-            },
-        }
-        found = reviews.resolve_asset_review(asset, reviews_map)
-        self.assertEqual(found["note"], "cut this")
-        self.assertEqual(
-            closure.review_state(
-                {"latest_review": None, "latest_modified": 1.0},
-                release=None, gate=None, feedback=found,
-            ),
-            "feedback",
-        )
-        # A plain copy keeps the size, so the same-size fingerprint matches.
-        copied = {**asset, "latest_version": "newfingerprint"}
-        self.assertEqual(reviews.resolve_asset_review(copied, reviews_map)["note"], "cut this")
-        # A ledger key stored under the revision label matches that label.
-        labelled = {
-            ("v1", "v1"): {
-                "decision": "feedback", "note": "cut this", "created_utc": "2026-01-05T10:00:00Z",
-            },
-        }
-        self.assertEqual(reviews.resolve_asset_review(asset, labelled)["note"], "cut this")
-        # When the newest ledger decision for the same size is an approval it
-        # settles the older feedback; a different-size cut stays open.
-        mixed = {
-            ("v1", "a-64"): {"id": 1, "decision": "feedback", "note": "fix", "created_utc": "2026-01-05T10:00:00Z"},
-            ("v1", "b-64"): {"id": 2, "decision": "approved", "note": "", "created_utc": "2026-01-06T10:00:00Z"},
-        }
-        self.assertEqual(
-            reviews.resolve_asset_review({**asset, "latest_version": "c-64", "latest_size": 0x64}, mixed),
-            mixed[("v1", "b-64")],
-        )
-        # A plain copy whose ledger row now carries a later approval is
-        # settled by that approval, not by the old feedback row.
-        self.assertEqual(
-            reviews.resolve_asset_review({**asset, "latest_version": "newfingerprint"}, mixed)["decision"],
-            "approved",
-        )
-        # Feedback recorded for a different cut (different size) never applies.
-        self.assertIsNone(
-            reviews.resolve_asset_review(
-                {**asset, "latest_version": "c-64", "latest_size": 99,
-                 "latest_revision": "v2", "revision": "v2"},
-                {("v1", "a-64"): mixed[("v1", "a-64")]},
-            )
-        )
+        self.assertIsNone(reviews.resolve_asset_review(None, {("v1", "x"): feedback}))
 
     def test_gate_feedback_uses_the_same_rule_as_asset_feedback(self) -> None:
         gate = {"decision": "feedback", "note": "  ", "created_utc": "bad"}
@@ -669,6 +634,37 @@ class HierarchyTests(unittest.TestCase):
         path = self.assets / f"{name}.mp4"
         path.write_bytes(b"a longer re-cut file")
         os.utime(path, (local(at), local(at)))
+
+    def test_a_same_size_recut_is_still_a_new_cut(self) -> None:
+        # The reviewer's probe: rewriting the file with a different cut of the
+        # same byte count changes only the fingerprint. It is still a new cut
+        # and must stay open, not inherit the previous cut's feedback.
+        self.review("clip", "feedback", "2026-01-05T11:00:00")
+        self.assertEqual(self.states()["clip"], "feedback")
+        path = self.assets / "clip.mp4"
+        same_size = path.read_bytes()
+        self.assertEqual(len(same_size), len(b"clip"))
+        path.write_bytes(b"CLIP")
+        os.utime(path, (local("2026-01-05T12:00:00"), local("2026-01-05T12:00:00")))
+        self.assertEqual(self.states()["clip"], "open")
+
+    def test_a_new_revision_label_carries_no_old_verdict(self) -> None:
+        # After v1 is approved, publishing a v2 cut creates a new revision
+        # label. It has no verdict of its own and must not inherit v1's.
+        self.review("clip", "approved", "2026-01-05T11:00:00")
+        self.assertEqual(self.states()["clip"], "approved")
+        source = self.root / "clip-v2.mp4"
+        source.write_bytes(b"clip v2")
+        os.utime(source, (local("2026-01-05T12:00:00"), local("2026-01-05T12:00:00")))
+        publisher.publish_asset_file(
+            self.cfg, source_path=str(source), project_id="show", episode_id="ep01",
+            asset_slug="clip", revision="v2",
+        )
+        self.assertEqual(self.states()["clip-v2"], "open")
+        clip = next(a for a in self.snap["assets"] if a["latest_filename"] == "clip-v2.mp4")
+        self.assertEqual(clip["latest_revision"], "v2")
+        self.assertEqual(clip["review_state"], "open")
+        self.assertIsNone(clip["latest_review"])
 
 
 if __name__ == "__main__":
