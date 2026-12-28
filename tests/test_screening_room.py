@@ -311,6 +311,50 @@ class ScreeningRoomTests(unittest.TestCase):
         ep_data = client.get("/api/plugins/screening-room/episodes?project=demo&episode=ep01").json()
         self.assertEqual(ep_data["gate_decision"], "approved")
 
+    def test_post_rejects_bytes_changed_after_the_scan(self) -> None:
+        from screening_room import catalog, config, publisher
+
+        cfg = config.load_screening_config()
+        src = self.tmp / "clip.mp4"
+        src.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        pub = publisher.publish_asset_file(
+            cfg, source_path=src, project_id="demo", episode_id="ep01", asset_slug="clip"
+        )
+        watched = next(
+            r
+            for a in catalog.build_hierarchy(cfg)["assets"]
+            for r in a["revisions"]
+            if r["id"] == pub["video_id"]
+        )
+        app = FastAPI()
+        router = _load_router()
+        app.include_router(router, prefix="/api/plugins/screening-room")
+        real_scan = catalog.scan_catalog
+        # The router loads its own copy of the core package.
+        sys.modules["hermes_screening_room_api"]._load_core()
+        core_catalog = sys.modules["hermes_screening_room_core.catalog"]
+        path = Path(pub["file_path"])
+
+        def scan_then_change(scan_cfg):
+            out = real_scan(scan_cfg)
+            path.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"B" * 2048)
+            return out
+
+        with mock.patch.object(catalog, "scan_catalog", side_effect=scan_then_change), mock.patch.object(
+            core_catalog, "scan_catalog", side_effect=scan_then_change
+        ):
+            with TestClient(app) as client:
+                response = client.post(
+                    "/api/plugins/screening-room/reviews",
+                    json={
+                        "video_id": pub["video_id"],
+                        "version": pub["version"],
+                        "fingerprint": watched["fingerprint"],
+                        "decision": "approved",
+                    },
+                )
+        self.assertEqual(response.status_code, 409, response.text)
+
     def test_review_requires_an_explicit_revision_version(self) -> None:
         from screening_room import config, publisher
 
@@ -406,6 +450,56 @@ class ScreeningRoomTests(unittest.TestCase):
         found = asyncio.run(plugin_api._follow_up(events, object(), "reviews", 7))
         self.assertEqual(found, action)
         events.action_for.assert_called_once_with(mock.ANY, "reviews", 7)
+
+    def test_wait_instruction_has_no_deadline(self) -> None:
+        """A timed park would wake a card (even a renamed OWNER HOLD) with no verdict."""
+        plugin_mod = _load_plugin_module()
+        tools = {}
+
+        class Ctx:
+            def get_config(self, key, default=None):
+                return default
+
+            def register_tool(self, *, name, toolset, schema, handler):
+                tools[name] = handler
+
+            def register_hook(self, name, cb):
+                pass
+
+        plugin_mod.register(Ctx())
+
+        from screening_room import config as config_mod
+
+        library = self.tmp / "library"
+        cfg = config_mod.load_screening_config(
+            {
+                "library_root": str(library),
+                "reviews_db": str(self.tmp / "reviews.sqlite3"),
+                "kanban_boards_dir": str(self.tmp / "boards"),
+                "kanban_sync_state": str(self.tmp / "sync.json"),
+                "default_project": "demo",
+            }
+        )
+        from screening_room import kanban_sync
+
+        kanban_sync.ensure_episode_folder(library, "demo", "ep01", kanban_board="board")
+        source = self.tmp / "wait-cut.mp4"
+        source.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048)
+        with mock.patch.object(plugin_mod, "_cfg_from_ctx", return_value=cfg), mock.patch.dict(
+            os.environ,
+            {"HERMES_KANBAN_BOARD": "board", "HERMES_KANBAN_TASK": "t_pub", "HERMES_KANBAN_HOME": str(self.tmp)},
+        ):
+            res = json.loads(
+                tools["screening_publish_asset"](
+                    {"source_path": str(source), "project_id": "demo", "episode_id": "ep01", "asset_slug": "cut"}
+                )
+            )
+        self.assertIn("to_wait_for_verdict", res, res)
+        text = res["to_wait_for_verdict"]
+        self.assertNotIn("until", text)
+        self.assertNotIn("deadline wake", text)
+        self.assertIn(f"SCREENING_ROOM_REVIEW:{res['video_id']}", text)
+        self.assertIn("no deadline", text)
 
     def test_plugin_register_surface(self) -> None:
         plugin_mod = _load_plugin_module()

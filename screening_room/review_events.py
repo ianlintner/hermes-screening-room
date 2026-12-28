@@ -298,7 +298,108 @@ def process(cfg: Any) -> list[dict[str, Any]]:
             if failed_ids:
                 state[table] = min(min(failed_ids) - 1, int(state.get(table) or 0))
                 _save(cfg, state, pending, skipped)
+        _reconcile_waits(cfg, state, context, actions)
+        _save(cfg, state, pending, skipped)
     return actions
+
+
+def _reconcile_waits(
+    cfg: Any, state: dict[str, Any], context: dict[str, Any], actions: list[dict[str, Any]]
+) -> None:
+    """Resume publisher cards that parked *after* their verdict was handled.
+
+    A verdict can arrive while its publisher card is still running: the first
+    pass creates the follow-up (nothing is parked yet) and advances the cursor,
+    so no later tick would see that verdict again. Without a deadline the
+    publisher's own park must be reclaimed here, on the next tick, rather than
+    relying on a timer that would also wake a card someone renamed OWNER HOLD.
+    """
+    origins = _read(_origins_path(cfg))
+    if not origins:
+        return
+    handled = state.get("handled") if isinstance(state.get("handled"), dict) else {}
+    rows_cache: dict[tuple[str, int], dict[str, Any] | None] = {}
+    kb: Any = None
+    for video_id, origin in origins.items():
+        if not isinstance(origin, dict) or not video_id:
+            continue
+        task_id = str(origin.get("task_id") or "")
+        board = str(origin.get("board") or "")
+        if not task_id or not kanban_sync.valid_slug(board):
+            continue
+        # The newest admitted verdict on this video that was handled as a
+        # follow-up (created) is the one a late park is waiting for.
+        latest_key: str | None = None
+        latest_row: dict[str, Any] | None = None
+        for key, action in handled.items():
+            if not isinstance(action, dict) or action.get("action") != "created":
+                continue
+            if action.get("table") != "reviews" or action.get("board") != board:
+                continue
+            parts = str(key).split(":", 1)
+            if len(parts) != 2 or not parts[1].isdigit():
+                continue
+            review_id = int(parts[1])
+            ck = ("reviews", review_id)
+            if ck not in rows_cache:
+                found = reviews.rows_by_id(cfg.reviews_db, "reviews", [review_id])
+                rows_cache[ck] = found.get(review_id)
+            row = rows_cache[ck]
+            if not row or str(row.get("video_id") or "") != video_id or not _admitted(row):
+                continue
+            if latest_key is None or review_id > int(str(latest_key).split(":", 1)[1]):
+                latest_key, latest_row = key, row
+        if latest_row is None or latest_key is None:
+            continue
+        if latest_key in (state.get("reconciled") or []):
+            continue
+        db_path = _board_db(cfg, board)
+        if not db_path.is_file():
+            continue
+        if "catalog" not in context:
+            context["catalog"] = catalog.scan_catalog(cfg)
+        media = context["catalog"].get(video_id)
+        if media is None:
+            continue
+        path, meta = media
+        if str(meta.get("version") or "") != str(latest_row.get("version") or ""):
+            continue
+        if not _reviewed_on_disk(path, cfg.library_root, meta):
+            continue
+        if kb is None:
+            kb = _host_kanban()
+        if kb is None or not all(callable(getattr(kb, n, None)) for n in ("get_task", "list_events", "list_comments")):
+            continue
+        try:
+            from hermes_cli import kanban_db_connect as kbc  # type: ignore
+        except ImportError:
+            continue
+        try:
+            with kbc.connect_closing(db_path=db_path) as conn:
+                card = kb.get_task(conn, task_id)
+                if card is None or "owner hold" in str(card.title).lower():
+                    continue
+                if not _waits_for(kb, conn, card, video_id):
+                    continue
+                label = (latest_row.get("title") or "").strip() or str(meta.get("episode_id") or video_id)
+                verdict = "Approved" if latest_row.get("decision") == "approved" else "Changes requested"
+                facts = _facts("reviews", latest_row, verdict, label, media)
+                marker = f"Resuming this card with the verdict ({latest_key})."
+                comment = f"{facts}\n\n{LIMITS}\n{marker}"
+                if _resume_cas(conn, task_id, video_id, kb, comment):
+                    action = {
+                        "table": "reviews",
+                        "review_id": latest_row["id"],
+                        "board": board,
+                        "task_id": task_id,
+                        "action": "resumed",
+                    }
+                    handled[latest_key] = action
+                    state.setdefault("reconciled", []).append(latest_key)
+                    actions.append(action)
+        except Exception:
+            log.warning("screening-room: could not reconcile %s", video_id, exc_info=True)
+            continue
 
 
 def _save(cfg: Any, state: dict[str, Any], pending: dict[str, Any], skipped: list[str]) -> None:

@@ -493,6 +493,25 @@ async def post_review(request: Request, body: dict[str, Any] = Body(...)) -> dic
     # Another file can have the same date and size, so both have to be named.
     if not version or not fingerprint:
         raise HTTPException(status_code=400, detail="version and fingerprint of the watched file are required; reload Screening Room")
+    # The scan's fingerprint is cached; re-read now so bytes swapped between
+    # the scan and this POST never get stamped with the verdict.
+    path = item[0]
+    _, _, kanban_mod, _ = _load_core()
+
+    def _fresh_matches() -> bool:
+        fd = kanban_mod.open_contained(path, cfg.library_root)
+        if fd is None:
+            return False
+        try:
+            return catalog_mod.mediaprobe.fingerprint_fd(fd, path, os.fstat(fd), fresh=True) == fingerprint
+        finally:
+            os.close(fd)
+
+    if not await asyncio.to_thread(_fresh_matches):
+        raise HTTPException(
+            status_code=409,
+            detail="Media file changed on disk; reload before submitting review.",
+        )
 
     events = _review_events(cfg)
     admitted = _owner_admitted(request)

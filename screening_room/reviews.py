@@ -131,6 +131,19 @@ def rows_after(db_path: Path, table: str, after: int) -> list[dict[str, Any]]:
     return [_verdict(r) for r in rows]
 
 
+def rows_by_id(db_path: Path, table: str, ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Specific verdicts by id; *table* is a fixed internal name."""
+    wanted = sorted({int(i) for i in ids if isinstance(i, int) and not isinstance(i, bool)})
+    if not wanted or not db_path.is_file():
+        return {}
+    placeholders = ", ".join("?" for _ in wanted)
+    with closing(_connect(db_path)) as conn:
+        if not _table_columns(conn, table):
+            return {}
+        rows = conn.execute(f"SELECT * FROM {table} WHERE id IN ({placeholders})", wanted).fetchall()
+    return {int(r["id"]): _verdict(r) for r in rows}
+
+
 def previous_verdict(db_path: Path, table: str, row: dict[str, Any]) -> dict[str, Any] | None:
     """Any earlier verdict on the same subject, not just the adjacent one.
 

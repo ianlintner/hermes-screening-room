@@ -100,6 +100,7 @@ class ReviewEventTests(unittest.TestCase):
         self.reviews = sys.modules[f"{core}.reviews"]
         config = sys.modules[f"{core}.config"]
         catalog = sys.modules[f"{core}.catalog"]
+        self.catalog = catalog
         sync = sys.modules[f"{core}.kanban_sync"]
 
         library = root / "library"
@@ -573,6 +574,23 @@ class ReviewEventTests(unittest.TestCase):
         # they cannot be replayed later.
         self.assertEqual(self.events.process(self.cfg), [])
         self.assertEqual(len(self.kb.tasks), 1)
+
+    def test_bytes_changed_after_the_scan_never_inherit_the_verdict(self) -> None:
+        """The catalog's fingerprint is batch-cached; the verdict must re-read the bytes."""
+        path = self.cfg.library_root / "projects/show/episodes/ep1/assets/cut.mp4"
+        self.review()
+        real_scan = self.catalog.scan_catalog
+
+        def scan_then_change(cfg):
+            out = real_scan(cfg)
+            # A same-size overwrite between the scan and the verdict handler
+            # (still the same tick and the same cached fingerprint).
+            path.write_bytes(b"z" * 2048)
+            return out
+
+        with mock.patch.object(self.catalog, "scan_catalog", side_effect=scan_then_change):
+            self.assertEqual(self.events.process(self.cfg), [])
+        self.assertEqual(len(self.kb.tasks), 0)
 
     def test_catchup_consumes_more_than_one_page(self) -> None:
         for index in range(105):

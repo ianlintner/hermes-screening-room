@@ -18,7 +18,6 @@ Human-owner creative gate invariant:
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -254,20 +253,23 @@ def register(ctx: Any) -> None:
                     project_meta = next((p for p in projects if p["project_id"] == project_id), {})
                     linked = episode_meta.get("kanban_board") or project_meta.get("kanban_board")
                     if linked == board_target:
-                        # A deadline guarantees the dispatcher revisits the card,
-                        # even when a verdict is processed between the ledger
-                        # check and the park. Schedule, not block: a second block
-                        # routes to triage and would break publish/feedback.
-                        until = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+                        # No deadline: a timed park is woken by the dispatcher
+                        # with no verdict, and would also wake a card someone
+                        # renamed OWNER HOLD. The review tick reconciles a
+                        # park that lands after its verdict was handled, so the
+                        # canonical park reason below is all the card needs.
+                        # Schedule, not block: a second block routes to triage
+                        # and would break publish/feedback.
                         reason = f"{review_events.REVIEW_MARK}{res['video_id']}"
                         res["to_wait_for_verdict"] = (
                             f"Call screening_list_reviews(video_id='{res['video_id']}', "
                             f"version='{res['version']}') first. Ignore rows for other versions or "
                             "rows not admitted by the host. If there is no current verdict, "
-                            f"kanban_schedule(reason='{reason}', until='{until}'); when the deadline wakes "
-                            "the card, check the ledger again and re-park with a fresh deadline while you "
-                            "wait. Only a park that names this video_id is resumed by its verdict. "
-                            "Never rename an OWNER HOLD card or treat a review as a publish order."
+                            f"kanban_schedule(reason='{reason}') with no deadline and end your turn: "
+                            "an admitted verdict resumes this card automatically on the dispatcher "
+                            "tick, including one given just before you parked. Only a park that "
+                            "names this video_id is resumed by its verdict. Never rename the card "
+                            "to or from OWNER HOLD, and never treat a review as a publish order."
                         )
             _emit_desktop_update(
                 "updated",
