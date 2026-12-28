@@ -209,19 +209,23 @@ def resolve_asset_review(
     asset: dict[str, Any],
     reviews: dict[tuple[str, str], Any],
 ) -> Any:
-    """Find the current revision's review, even after a plain copy changed its fingerprint.
+    """Find the current revision's own review, if it has one.
 
-    ``version`` is a fingerprint of mtime and size. A plain copy, rsync, tar
-    extraction or editor save can change that fingerprint while leaving the
-    cut itself identical, so an exact lookup can miss standing feedback and
-    close work that still needs attention. Match in priority order: exact
-    version, stable revision label, then a same-size fingerprint. Every match
-    is then checked against the video's full ledger: a decision recorded later
-    settles the earlier one, whether it is an approval or new feedback.
+    ``version`` is a fingerprint of mtime and size and ``revision`` is the
+    cut's stable label (``v1``, ``v2`` ...). A plain copy, rsync, tar
+    extraction or editor save can change the fingerprint while leaving the
+    cut itself identical, so an exact lookup can miss a verdict that still
+    applies. Match in priority order: exact version, the cut's revision label,
+    then a fingerprint with the same byte count (a plain copy keeps the size).
+    A file whose fingerprint and size both changed is a different cut: it has
+    no verdict of its own and resolves to nothing, so it stays in the review
+    queue (README: "The latest revision's own verdict, or none yet").
 
-    Chronology comes from ledger insert order and ``created_utc`` -- never
-    from the version label, whose hex digits have no fixed width. Malformed
-    keys and unknown sizes degrade to no match rather than raising.
+    Every match is checked against the video's full ledger: a decision
+    recorded later settles the earlier one, whether it is an approval or new
+    feedback. Chronology comes from ledger insert order and ``created_utc``
+    -- never from the version label, whose hex digits have no fixed width.
+    Malformed keys and unknown sizes degrade to no match rather than raising.
     """
     if not isinstance(asset, dict) or not isinstance(reviews, dict):
         return None
@@ -254,16 +258,6 @@ def resolve_asset_review(
         for index, (key, row) in enumerate(mine):
             if _same_size(key[1], expected_size):
                 candidates.append((2, index, row))
-
-    # Last resort: a real re-cut can change both fingerprint and byte count,
-    # leaving no exact, label or size match. A reviewer's standing feedback
-    # must not silently vanish. Surface the newest decision recorded against
-    # a real on-disk fingerprint for this video (not a revision label or a
-    # legacy key), so a re-cut still shows the last reviewer verdict.
-    if not candidates:
-        for index, (key, row) in enumerate(mine):
-            if _fingerprint_size(key[1]) is not None:
-                candidates.append((3, index, row))
 
     if not candidates:
         return None
