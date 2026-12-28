@@ -247,6 +247,28 @@ class ReconcileTests(_ReconcileBase):
             self.sql("SELECT status FROM tasks WHERE id='t_pub'")[0]["status"], "scheduled"
         )
 
+    def test_newer_anonymous_verdict_blocks_reconcile_of_older_created_action(self) -> None:
+        # An unadmitted verdict cannot resume a card itself, but it still
+        # supersedes an older admitted "created" follow-up: reconcile must not
+        # re-apply stale privileged feedback after a newer anonymous verdict.
+        self.make_card("t_pub", status="running")
+        self.events.record_origin(self.cfg, self.video_id, board="board", task_id="t_pub")
+        self.review(client_key="older")
+        (first,) = self.events.process(self.cfg)
+        self.assertEqual(first["action"], "created")
+        self.park("t_pub", status="scheduled")
+        self.review(decision="approved", note="NEWER-ANON", client_key="newer-anon", host_admitted=False)
+        (second,) = self.events.process(self.cfg)
+        self.assertEqual(second["action"], "created")  # follow-up only; cannot resume
+        self.park("t_pub", status="scheduled")
+        self.assertEqual(self.events.process(self.cfg), [])
+        self.assertEqual(
+            self.sql("SELECT status FROM tasks WHERE id='t_pub'")[0]["status"], "scheduled"
+        )
+        # No comment from the older verdict was replayed onto the card.
+        comments = self.sql("SELECT body FROM task_comments WHERE task_id='t_pub'")
+        self.assertFalse(any("#1" in (c["body"] or "") for c in comments))
+
 
 if __name__ == "__main__":
     unittest.main()

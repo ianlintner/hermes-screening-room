@@ -417,11 +417,12 @@ def _reconcile_waits(
             continue
         # A park is waiting for the newest verdict on this video, not for
         # whichever "created" action happens to be the newest one we acted on.
-        # If a later verdict was handled as a resume (or is still pending), an
-        # older follow-up must not drive this resume: it would re-apply stale
-        # feedback after the newer verdict already settled the card.
+        # ANY later verdict — admitted or anonymous — supersedes the older
+        # follow-up for reconcile purposes. An anonymous newer verdict cannot
+        # resume the card itself, but it must not be shadowed by an older
+        # admitted "created" action silently re-applying stale feedback.
         newest = reviews.list_reviews(cfg.reviews_db, video_id=video_id, limit=1)
-        if newest and _admitted(newest[0]) and int(newest[0].get("id") or 0) > int(latest_row.get("id") or 0):
+        if newest and int(newest[0].get("id") or 0) > int(latest_row.get("id") or 0):
             continue
         if latest_key in (state.get("reconciled") or []):
             continue
