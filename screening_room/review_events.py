@@ -1144,6 +1144,7 @@ def _handle(
                 # but a renamed OWNER HOLD card is never resumed on that basis.
                 live = kb.get_task(conn, source.id)
                 if live is not None and "owner hold" not in str(live.title).lower():
+                    _commit_pending(conn)
                     return {**done, "task_id": source.id, "action": "resumed"}
             if _waits_for(kb, conn, source, video_id) or (said and source.status in ("blocked", "scheduled")):
                 # The verdict comment and the status change share one
@@ -1167,6 +1168,7 @@ def _handle(
                     if resumed and payload:
                         kb.add_comment(conn, source.id, AUTHOR, payload)
                 if resumed:
+                    _commit_pending(conn)
                     return {**done, "task_id": source.id, "action": "resumed"}
 
         note_key = _note_card_key(cfg, table, row, board)
@@ -1211,6 +1213,11 @@ def _handle(
             notice = f"{facts}\n{LIMITS}\nFollow-up card: {task_id}\nThis is a record of a verdict, not a publish order."
             if not any(c.author == AUTHOR and notice in c.body for c in kb.list_comments(conn, other)):
                 kb.add_comment(conn, other, AUTHOR, notice)
+        # The card, gate/source notices and subscription are board writes; on a
+        # connector that leaves INSERTs uncommitted they would all be rolled
+        # back when the connection closes, while process() has already
+        # advanced the cursor. Persist them before returning the action.
+        _commit_pending(conn)
     return {**done, "task_id": task_id, "action": "created"}
 
 
