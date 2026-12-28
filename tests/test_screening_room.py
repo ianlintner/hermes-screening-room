@@ -291,9 +291,13 @@ class ScreeningRoomTests(unittest.TestCase):
         )
         self.assertEqual(bad_rev.status_code, 409)
 
+        watched = next(
+            r for a in client.get("/api/plugins/screening-room/snapshot").json()["assets"] for r in a["revisions"] if r["id"] == pub_v["video_id"]
+        )
         ok_rev = client.post(
             "/api/plugins/screening-room/reviews",
-            json={"video_id": pub_v["video_id"], "version": pub_v["version"], "decision": "approved", "note": "Looks great"},
+            json={"video_id": pub_v["video_id"], "version": pub_v["version"], "fingerprint": watched["fingerprint"],
+                  "decision": "approved", "note": "Looks great"},
         )
         self.assertEqual(ok_rev.status_code, 200)
         self.assertEqual(ok_rev.json()["decision"], "approved")
@@ -428,6 +432,7 @@ class ScreeningRoomTests(unittest.TestCase):
             {
                 "screening_list_projects",
                 "screening_get_episode",
+                "screening_get_timeline",
                 "screening_list_reviews",
                 "screening_publish_asset",
                 "screening_create_episode",

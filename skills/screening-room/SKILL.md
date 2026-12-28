@@ -30,8 +30,14 @@ Publish rendered video, audio, or image cuts into the Screening Room DAM, inspec
    - `asset_slug`: stable slug shared across revisions (e.g. `main-cut`, `intro-audio`, `hero-thumb`).
    - `title`: clear human title.
    - `note`: brief summary of what changed in this revision.
+   - `part`: set it when the file is one part of a longer cut (`scene_02`), so it fills that part's clip slot on the episode timeline. Part ids come from `screening_get_timeline`.
    - A Kanban worker that cannot go on without the verdict follows the returned `to_wait_for_verdict` (only emitted when review events are enabled and this episode is linked to the worker's board): check for a verdict, then `kanban_schedule` (not `kanban_block`, which goes to triage the second time) **with the returned `until` deadline**. On each wake-up, check the ledger again; if there is still no verdict, park again with a fresh short deadline so a verdict processed between checks is never stranded. Only a park whose reason is the returned `SCREENING_ROOM_REVIEW:<video_id>` marker is resumed by an authenticated owner verdict; cards parked for any other reason — including `OWNER HOLD` — are left alone and a follow-up card is created instead. A verdict submitted without host-verified owner authentication (or with only a reviewer display name / caller-supplied source string) never resumes a card; only the dedicated host-verified `admitted_by_host` ledger flag written by the authenticated request path can authorize it. A verdict is work, never a publish order.
 3. Paste the returned `directive` (`::screening{project="..." episode="..." asset="..." video="..."}`) into your reply to the reviewer.
+
+### Work From the Timeline
+1. Call `screening_get_timeline(project_id=..., episode_id=...)` to see which part of the cut each note falls on, exact part times and frames, and which parts still have no clip.
+2. Fix the parts named by open feedback, then publish each with `part=...`, and the new cut under its usual `asset_slug`.
+3. To point the reviewer at a moment, add `t="<seconds>"` to the directive: `::screening{project="..." episode="..." asset="..." video="..." t="190"}` opens the timeline there.
 
 ### Check Gate Readiness Before Shipping
 1. Call `screening_get_episode(project_id=..., episode_id=...)`.
@@ -39,7 +45,7 @@ Publish rendered video, audio, or image cuts into the Screening Room DAM, inspec
 3. If any asset has `latest_review == "feedback"`, call `screening_list_reviews(scope="assets", video_id=...)` to inspect exact timestamped feedback before starting the next revision.
 
 ### Sync Linked Kanban Boards
-- Episode folders auto-provision on linked Kanban boards when new episode cards are created. Call `screening_sync_kanban` if you want to force an immediate read-only scan.
+- Episode folders auto-provision on linked Kanban boards when new episode cards are created. Call `screening_sync_kanban` if you want to force an immediate read-only scan. Boards it could not read are listed under `failed`; report those instead of treating the sync as complete.
 
 ### Versioned Assembly Operations (writer-isolated only)
 - The `assembly_get`, `assembly_diff`, `assembly_commit` and `assembly_attach_build` tools are registered only in a trusted isolated orchestration process with `HERMES_SCREENING_ASSEMBLY_WRITER=1` set in its own environment. Never try to unlock them with tool arguments or a caller identity; they are absent in normal profiles.
