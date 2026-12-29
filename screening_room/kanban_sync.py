@@ -16,9 +16,12 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import tempfile
 import time
 from typing import Any
+
+from . import closure
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 EP_FROM_TEXT_RE = re.compile(
@@ -41,30 +44,102 @@ def valid_slug(s: Any) -> bool:
     return isinstance(s, str) and bool(SLUG_RE.match(s))
 
 
-def read_safe_json(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+OPENS_FROM_FOLDER = os.open in os.supports_dir_fd and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+
+
+def open_contained(path: Path, root: Path) -> int | None:
+    """Open a regular file inside ``root`` for reading and return its descriptor, or None.
+
+    Each folder on the way is opened from the one above it, starting at
+    ``root``, and none may be a link. So the file that is opened is inside
+    ``root`` whatever happens to the names meanwhile. Never waits on a pipe.
+    Check and read the descriptor, not the path.
+    """
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    fd = -1
     try:
+        base = root.resolve(strict=True)
+        if path.is_symlink():
+            return None
         resolved = path.resolve(strict=True)
-        root_resolved = root.resolve()
-        if not (
-            resolved.is_relative_to(root_resolved)
-            and not path.is_symlink()
-            and path.is_file()
-            and 0 < path.stat().st_size <= max_bytes
-        ):
-            return {}
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, RuntimeError, ValueError, UnicodeError):
+        parts = resolved.relative_to(base).parts
+        if not parts:
+            return None
+        if OPENS_FROM_FOLDER:
+            fd = os.open(base, flags | os.O_DIRECTORY)
+            for i, name in enumerate(parts):
+                below = os.open(name, flags if i == len(parts) - 1 else flags | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = below
+        else:  # Windows: names cannot be opened from a folder, so look again afterwards
+            fd = os.open(resolved, flags)
+            if path.resolve(strict=True) != resolved or not os.path.samestat(os.lstat(resolved), os.fstat(fd)):
+                raise OSError("replaced while it was opened")
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            opened, fd = fd, -1
+            return opened
+        return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def read_contained(path: Path, root: Path, max_bytes: int) -> bytes | None:
+    """The bytes of a non-empty regular file inside ``root``, or None. Never more than ``max_bytes``."""
+    fd = open_contained(path, root)
+    if fd is None:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            if not 0 < os.fstat(handle.fileno()).st_size <= max_bytes:
+                return None
+            data = handle.read(max_bytes + 1)
+        return data if len(data) <= max_bytes else None
+    except OSError:
+        return None
+
+
+def read_safe_json(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+    raw = read_contained(path, root, max_bytes)
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, RecursionError):
         return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_json_for_update(path: Path, root: Path, max_bytes: int = MAX_JSON_BYTES) -> dict[str, Any]:
+    """A manifest about to be rewritten: ``{}`` when there is none yet.
+
+    Raises ValueError when there is one that cannot be read, because writing
+    what we made of it would erase what it says.
+    """
+    if not os.path.lexists(path):
+        return {}
+    raw = read_contained(path, root, max_bytes)
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw else None
+    except (ValueError, RecursionError):
+        data = None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} cannot be read (over {max_bytes // 1024} KB, or not JSON); it was left as it is")
+    return data
 
 
 def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    atomic_write_text(path, json.dumps(payload, indent=2, sort_keys=False) + "\n")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".json", dir=str(path.parent))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=False)
-            f.write("\n")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
         os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, path)
     except Exception:
@@ -205,7 +280,10 @@ def ensure_project(
     proj_path.mkdir(parents=True, exist_ok=True)
     (proj_path / "episodes").mkdir(parents=True, exist_ok=True)
 
-    cur = read_safe_json(manifest_path, root) if existed else {}
+    try:
+        cur = read_json_for_update(manifest_path, root)
+    except ValueError:
+        return proj_path, "unchanged"
     before = json.dumps(cur, sort_keys=True)
     cur["project_id"] = project_id
     if title:
@@ -294,7 +372,10 @@ def ensure_episode_folder(
     ep_path.mkdir(parents=True, exist_ok=True)
     assets_path.mkdir(parents=True, exist_ok=True)
 
-    cur = read_safe_json(manifest_path, root) if existed else {}
+    try:
+        cur = read_json_for_update(manifest_path, root)
+    except ValueError:
+        return ep_path, "unchanged"
     before = json.dumps(cur, sort_keys=True)
 
     cur.setdefault("project_id", project_id)
@@ -350,20 +431,33 @@ def enrich_episode_packaging(project: dict[str, Any], episode_id: str) -> dict[s
     if not meta_dir_str or not valid_slug(episode_id):
         return {}
     meta_dir = Path(meta_dir_str).expanduser()
-    for candidate in (f"{episode_id}_meta.json", f"{episode_id}_youtube_meta.json"):
-        data = read_safe_json(meta_dir / candidate, meta_dir)
-        if data:
-            out: dict[str, Any] = {}
-            if isinstance(data.get("title"), str) and data["title"].strip():
-                out["title"] = data["title"].strip()
-            if isinstance(data.get("episode_question"), str) and data["episode_question"].strip():
-                out["episode_question"] = data["episode_question"].strip()
-            if isinstance(data.get("primary_keyword"), str) and data["primary_keyword"].strip():
-                out["primary_keyword"] = data["primary_keyword"].strip()
-            if isinstance(data.get("status"), str) and data["status"].strip():
-                out["packaging_status"] = data["status"].strip()
-            return out
-    return {}
+    # The YouTube sidecar is the source of release truth; an editorial meta
+    # file with the same title must never mask it. Read both, preferring the
+    # release fields from the documented YouTube file.
+    editorial = read_safe_json(meta_dir / f"{episode_id}_meta.json", meta_dir)
+    youtube = read_safe_json(meta_dir / f"{episode_id}_youtube_meta.json", meta_dir)
+    data = editorial or youtube
+    if not data:
+        return {}
+    out: dict[str, Any] = {}
+    if isinstance(data.get("title"), str) and data["title"].strip():
+        out["title"] = data["title"].strip()
+    if isinstance(data.get("episode_question"), str) and data["episode_question"].strip():
+        out["episode_question"] = data["episode_question"].strip()
+    if isinstance(data.get("primary_keyword"), str) and data["primary_keyword"].strip():
+        out["primary_keyword"] = data["primary_keyword"].strip()
+    # The status that goes with the release must come from the same file: the
+    # YouTube sidecar when it records a release, so a stale editorial "IN
+    # PROGRESS" cannot sit beside a release date, and a "PUBLISHED" editorial
+    # status cannot hide a YouTube sidecar that is still private.
+    release_source = youtube if closure.release_info(youtube) else editorial
+    status = release_source.get("status") if isinstance(release_source, dict) else None
+    if not (isinstance(status, str) and status.strip()):
+        status = data.get("status")
+    if isinstance(status, str) and status.strip():
+        out["packaging_status"] = status.strip()
+    out["release"] = closure.release_info(youtube) or closure.release_info(editorial)
+    return out
 
 
 def sync_kanban_events(
@@ -374,14 +468,21 @@ def sync_kanban_events(
     board_filter: str | None = None,
     seed_only: bool = False,
     force: bool = False,
+    failed: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Consume new Kanban task_events(kind='created') read-only and auto-create episode folders."""
+    """Consume new Kanban task_events(kind='created') read-only and auto-create episode folders.
+
+    A board that cannot be read is skipped, so one broken board never stops the
+    others. Pass ``failed`` to be told which ones: ``{"board", "error"}`` each.
+    """
     projects = load_projects(root)
     state = _load_sync_state(state_path)
     boards_state = state.setdefault("boards", {})
     actions: list[dict[str, Any]] = []
     state_dirty = False
 
+    if board_filter and failed is not None and not any(p.get("kanban_board") == board_filter for p in projects):
+        failed.append({"board": board_filter, "error": "no project is linked to this board"})
     for proj in projects:
         board = proj.get("kanban_board")
         if not board:
@@ -390,6 +491,8 @@ def sync_kanban_events(
             continue
         db_path = boards_dir / board / "kanban.db"
         if not db_path.is_file():
+            if failed is not None:
+                failed.append({"board": board, "error": "no such board"})
             continue
 
         sig = _db_signature(db_path)
@@ -472,7 +575,9 @@ def sync_kanban_events(
                     boards_state[board] = {"last_event_id": new_last, "updated_at": int(time.time())}
                     state_dirty = True
                 _SYNC_DB_SIG[cache_key] = sig
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError) as exc:
+            if failed is not None:
+                failed.append({"board": board, "error": str(exc)[:200]})
             continue
 
     if state_dirty:

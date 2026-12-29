@@ -20,10 +20,20 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
-from .screening_room import assembly_tools, assembly_view, catalog, kanban_sync, publisher, reviews
+from .screening_room import (
+    assembly_tools,
+    assembly_view,
+    catalog,
+    kanban_sync,
+    publisher,
+    review_events,
+    reviews,
+    timeline,
+)
 from .screening_room.config import PLUGIN_ID, load_screening_config
 
 log = logging.getLogger(__name__)
@@ -50,6 +60,8 @@ def _cfg_from_ctx(ctx: Any):
             "default_reviewer",
             "auto_sync_kanban",
             "scan_legacy_globs",
+            "review_events",
+            "review_assignee",
         ):
             try:
                 val = ctx.get_config(key, None)
@@ -66,7 +78,9 @@ def _cfg_from_ctx(ctx: Any):
     return load_screening_config(overrides)
 
 
-def _sync_boards(ctx: Any, board: str | None = None, *, force: bool = False) -> list[dict[str, Any]]:
+def _sync_boards(
+    ctx: Any, board: str | None = None, *, force: bool = False, failed: list[dict[str, str]] | None = None
+) -> list[dict[str, Any]]:
     cfg = _cfg_from_ctx(ctx)
     if not force and not cfg.auto_sync_kanban:
         return []
@@ -77,13 +91,55 @@ def _sync_boards(ctx: Any, board: str | None = None, *, force: bool = False) -> 
             state_path=cfg.kanban_sync_state,
             board_filter=board,
             force=force,
+            failed=failed,
         )
         if actions:
             _emit_desktop_update("updated", {"reason": "kanban_sync", "count": len(actions)})
         return actions
-    except Exception:
+    except Exception as exc:
         log.debug("screening-room: kanban sync failed", exc_info=True)
+        if failed is not None:
+            failed.append({"board": board or "", "error": str(exc)[:200]})
         return []
+
+
+def _record_origin(cfg: Any, video_id: str) -> None:
+    """Note the card or chat publishing a revision, so its verdict can return to it."""
+    try:
+        try:
+            from tools.kanban_tools import _resolve_notify_target  # type: ignore
+
+            notify = _resolve_notify_target()
+        except Exception:
+            notify = None
+        review_events.record_origin(
+            cfg,
+            video_id,
+            board=os.environ.get("HERMES_KANBAN_BOARD") or None,
+            task_id=os.environ.get("HERMES_KANBAN_TASK") or None,
+            notify=notify,
+        )
+    except Exception:
+        log.warning("screening-room: could not record the publisher of %s", video_id, exc_info=True)
+
+
+def _episode_project(cfg: Any, snap: dict[str, Any], args: dict[str, Any], episode_id: str) -> tuple[str, str]:
+    """``(project_id, problem)`` for an episode named without its project.
+
+    The default project wins when it has the episode; otherwise the episode
+    must be in one project only.
+    """
+    named = str(args.get("project_id") or "").strip()
+    if named:
+        return named, ""
+    owners = [e["project_id"] for e in snap["episodes"] if e["episode_id"] == episode_id]
+    if cfg.default_project in owners:
+        return cfg.default_project, ""
+    if len(owners) == 1:
+        return owners[0], ""
+    if not owners:
+        return "", f"Episode {episode_id!r} not found"
+    return "", f"project_id is required: {len(owners)} projects have an episode {episode_id!r}"
 
 
 def register(ctx: Any) -> None:
@@ -94,6 +150,11 @@ def register(ctx: Any) -> None:
         assembly_view.provision_view_token(_cfg_from_ctx(ctx))
     except Exception as exc:  # pragma: no cover - registration must stay alive
         log.warning("assembly view token provisioning failed: %s", exc)
+
+    try:
+        review_events.ensure_cursor(_cfg_from_ctx(ctx))
+    except Exception as exc:  # pragma: no cover - registration must stay alive
+        log.warning("review event cursor setup failed: %s", exc)
 
     # --- Agent Tools ---
 
@@ -113,19 +174,34 @@ def register(ctx: Any) -> None:
 
     def _tool_get_episode(args: dict[str, Any], **kwargs: Any) -> str:
         cfg = _cfg_from_ctx(ctx)
-        project_id = str(args.get("project_id") or cfg.default_project or "").strip()
         episode_id = str(args.get("episode_id") or "").strip()
         if not episode_id:
             return json.dumps({"error": "episode_id is required"})
         snap = catalog.build_hierarchy(cfg)
-        matches = [
-            e
-            for e in snap["episodes"]
-            if e["episode_id"] == episode_id and (not project_id or e["project_id"] == project_id)
-        ]
-        if not matches:
-            return json.dumps({"error": f"Episode not found: {project_id or '*'}/{episode_id}"})
-        return json.dumps(matches[0], indent=2)
+        project_id, problem = _episode_project(cfg, snap, args, episode_id)
+        if problem:
+            return json.dumps({"error": problem})
+        for episode in snap["episodes"]:
+            if episode["episode_id"] == episode_id and episode["project_id"] == project_id:
+                return json.dumps(episode, indent=2)
+        return json.dumps({"error": f"Episode not found: {project_id}/{episode_id}"})
+
+    def _tool_get_timeline(args: dict[str, Any], **kwargs: Any) -> str:
+        cfg = _cfg_from_ctx(ctx)
+        episode_id = str(args.get("episode_id") or "").strip()
+        if not episode_id:
+            return json.dumps({"error": "episode_id is required"})
+        snap = catalog.build_hierarchy(cfg)
+        project_id, problem = _episode_project(cfg, snap, args, episode_id)
+        if problem:
+            return json.dumps({"error": problem})
+        try:
+            view = timeline.build_episode_timeline(
+                cfg, project_id, episode_id, video_id=str(args.get("video_id") or "").strip() or None, snap=snap
+            )
+        except LookupError as exc:
+            return json.dumps({"error": str(exc)})
+        return json.dumps(view, indent=2)
 
     def _tool_list_reviews(args: dict[str, Any], **kwargs: Any) -> str:
         cfg = _cfg_from_ctx(ctx)
@@ -165,7 +241,36 @@ def register(ctx: Any) -> None:
                 note=args.get("note") or None,
                 revision=args.get("revision") or None,
                 subgroup=args.get("subgroup") or None,
+                part=args.get("part") or None,
             )
+            if res.get("video_id"):
+                _record_origin(cfg, res["video_id"])
+                board_target = os.environ.get("HERMES_KANBAN_BOARD") or ""
+                if cfg.review_events and board_target and os.environ.get("HERMES_KANBAN_TASK"):
+                    projects = kanban_sync.load_projects(cfg.library_root)
+                    manifests = kanban_sync.load_episode_manifests(cfg.library_root, projects)
+                    episode_meta = manifests.get((project_id, episode_id), {})
+                    project_meta = next((p for p in projects if p["project_id"] == project_id), {})
+                    linked = episode_meta.get("kanban_board") or project_meta.get("kanban_board")
+                    if linked == board_target:
+                        # No deadline: a timed park is woken by the dispatcher
+                        # with no verdict, and would also wake a card someone
+                        # renamed OWNER HOLD. The review tick reconciles a
+                        # park that lands after its verdict was handled, so the
+                        # canonical park reason below is all the card needs.
+                        # Schedule, not block: a second block routes to triage
+                        # and would break publish/feedback.
+                        reason = f"{review_events.REVIEW_MARK}{res['video_id']}"
+                        res["to_wait_for_verdict"] = (
+                            f"Call screening_list_reviews(video_id='{res['video_id']}', "
+                            f"version='{res['version']}') first. Ignore rows for other versions or "
+                            "rows not admitted by the host. If there is no current verdict, "
+                            f"kanban_schedule(reason='{reason}') with no deadline and end your turn: "
+                            "an admitted verdict resumes this card automatically on the dispatcher "
+                            "tick, including one given just before you parked. Only a park that "
+                            "names this video_id is resumed by its verdict. Never rename the card "
+                            "to or from OWNER HOLD, and never treat a review as a publish order."
+                        )
             _emit_desktop_update(
                 "updated",
                 {"reason": "asset_published", "project_id": project_id, "episode_id": episode_id},
@@ -210,8 +315,9 @@ def register(ctx: Any) -> None:
 
     def _tool_sync_kanban(args: dict[str, Any], **kwargs: Any) -> str:
         board = str(args.get("board") or "").strip() or None
-        actions = _sync_boards(ctx, board=board, force=True)
-        return json.dumps({"synced": len(actions), "actions": actions}, indent=2)
+        failed: list[dict[str, str]] = []
+        actions = _sync_boards(ctx, board=board, force=True, failed=failed)
+        return json.dumps({"synced": len(actions), "actions": actions, "failed": failed}, indent=2)
 
     ctx.register_tool(
         name="screening_list_projects",
@@ -233,13 +339,32 @@ def register(ctx: Any) -> None:
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "project_id": {"type": "string", "description": "Project slug (optional if default_project is set or episode_id is unique)."},
+                    "project_id": {"type": "string", "description": "Project slug (optional if the default project has this episode, or only one project does)."},
                     "episode_id": {"type": "string", "description": "Episode or collection slug (e.g. 'ep01')."},
                 },
                 "required": ["episode_id"],
             },
         },
         handler=_tool_get_episode,
+    )
+
+    ctx.register_tool(
+        name="screening_get_timeline",
+        toolset="screening_room",
+        schema={
+            "name": "screening_get_timeline",
+            "description": "Read one episode as a timeline: the cut under review, the parts (scenes, chapter cards, intro/outro) it is made of with start/end times, the clip bound to each part, and every timestamped review note mapped to the part it falls in. Read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "project_id": {"type": "string", "description": "Project slug (optional if the default project has this episode, or only one project does)."},
+                    "episode_id": {"type": "string", "description": "Episode or collection slug (e.g. 'ep01')."},
+                    "video_id": {"type": "string", "description": "Optional revision ID of the cut to lay out; defaults to the episode's main video."},
+                },
+                "required": ["episode_id"],
+            },
+        },
+        handler=_tool_get_timeline,
     )
 
     ctx.register_tool(
@@ -269,7 +394,7 @@ def register(ctx: Any) -> None:
         toolset="screening_room",
         schema={
             "name": "screening_publish_asset",
-            "description": "Atomically copy a rendered video, audio, or image file into an episode's Screening Room assets/ folder as the next revision (v1, v2, ...). Returns an inline ::screening{...} directive for chat.",
+            "description": "Atomically copy a rendered video, audio, or image file into an episode's Screening Room assets/ folder as the next revision (v1, v2, ...). Pass `part` to load a clip into that part of the episode timeline. Returns an inline ::screening{...} directive for chat.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -281,6 +406,7 @@ def register(ctx: Any) -> None:
                     "note": {"type": "string", "description": "Optional revision changelog or review prompt for the human reviewer."},
                     "revision": {"type": "string", "description": "Optional explicit revision label (e.g. 'v2'); auto-increments when omitted."},
                     "subgroup": {"type": "string", "description": "Optional subfolder slug inside assets/ (e.g. 'audio', 'thumbnails')."},
+                    "part": {"type": "string", "description": "Optional timeline part id this file is the clip of (e.g. 'scene_03', as listed by screening_get_timeline). The clip then plays in that part's slot on the episode timeline; it also names the asset when asset_slug is omitted."},
                 },
                 "required": ["source_path", "episode_id"],
             },
@@ -360,6 +486,17 @@ def register(ctx: Any) -> None:
         board = kwargs.get("board") if isinstance(kwargs.get("board"), str) else None
         _sync_boards(ctx, board=board, force=False)
 
+    def _on_review_tick(dry_run: bool = False, **kwargs: Any) -> None:
+        # Catches verdicts the review endpoints could not act on themselves.
+        if dry_run:
+            return
+        try:
+            if review_events.process(_cfg_from_ctx(ctx)):
+                _emit_desktop_update("updated", {"reason": "review_followup"})
+        except Exception:
+            log.warning("screening-room: review follow-up failed", exc_info=True)
+
+    ctx.register_hook("on_kanban_dispatch_tick", _on_review_tick)
     ctx.register_hook("post_tool_call", _on_post_tool_call)
     ctx.register_hook("on_kanban_dispatch_tick", _on_kanban_event)
     ctx.register_hook("kanban_task_completed", _on_kanban_event)

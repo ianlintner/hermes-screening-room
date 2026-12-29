@@ -4,20 +4,46 @@ A private media review and approval room plugin for **Hermes Desktop**, **Hermes
 
 Organize rendered **video**, **audio**, and **image** deliverables into **Projects → Episodes / Gates → Assets → Revisions**, review cuts with timestamped feedback in an append-only SQLite ledger, surface inline review cards in chat (`::screening{...}`), and enrich episodes with strictly read-only **Hermes Kanban** pipeline state.
 
+## Verdicts become work
+
+When you approve or send feedback on an episode whose project has a `kanban_board`, Screening Room hands it to Kanban at once:
+
+- If the card that published the revision is parked on it (`kanban_schedule` with reason `SCREENING_ROOM_REVIEW:<video_id>`, no deadline), a review submitted from an authenticated owner session gets the verdict as a comment and is resumed. A verdict processed just before the card parks is applied on the next dispatcher tick. Cards parked for any other reason are left alone. A verdict covers a specific revision version: if the file changed after review, no work is activated until that version is reviewed.
+- Otherwise a follow-up card is created for `review_assignee` (default `default`), and the episode's gate card gets a comment. The chat or card that published the revision is notified when it finishes: a follow-up created from a card inherits that card's session and notification subscriptions, and the publisher's recorded chat is subscribed explicitly. If subscribing fails transiently (for example a locked database), the card still exists and the subscription is retried on later dispatcher ticks until it lands.
+
+`OWNER HOLD` cards are never unblocked, and a follow-up card is not a publish order. The `reviewer` field and request `source` are only display/provenance labels: an anonymous submission still records a verdict and creates a follow-up, but it cannot resume work. Host admission is stored in a dedicated `admitted_by_host` ledger flag that only the authenticated request path writes; direct DB/CLI writers cannot grant it by setting `source`. Duplicated submissions are suppressed only when the caller supplies the same `client_idempotency_key`; otherwise every submission is a distinct verdict. A verdict the backend could not act on right away (its board DB or asset not resolvable yet) stays at the cursor and is retried on dispatcher ticks, at most once every 30 seconds, for as long as the condition lasts — it is never dropped, and later verdicts on other cards still process meanwhile. If the dispatcher's cursor state file is corrupted or lost, it is quarantined (kept as `review_events.json.corrupt-<ts>`) and rebuilt from the ledger without re-baselining past unhandled verdicts: already-handled ones are re-verified against the idempotent card/comment/resume paths and not re-emitted, while unhandled ones are still acted on. A notification subscription failure after the card is created is logged, does not block the verdict, and is retried on later ticks until it lands. Set `review_events: false` to turn this off.
+
+## When an episode is out, review closes
+
+Assets nobody approved leave the review queue once their episode no longer needs them. Nothing is written to the ledger, so they are never recorded as approved; each asset has a `review_state` worked out from the episode:
+
+| `review_state` | Meaning |
+| --- | --- |
+| `approved`, `feedback`, `open` | The latest revision's own verdict, or none yet. |
+| `published` | The episode is public; this file was never approved. |
+| `episode_approved` | The whole episode was approved, not this file. |
+
+- An episode counts as published when its packaging file (`<meta_dir>/<episode>_youtube_meta.json`) has a `video_id` and `"privacy": "public"`, or a `replaced_by_video_id`.
+- The release date comes from `published_at`, `publish.published_at` or the first date in `status`. With no date the episode shows as published, but nothing is closed.
+- Only what existed at the time is closed, going by when the file was modified (`screening_publish_asset` stamps its arrival): up to the end of the release day, or the moment of the episode approval. A later cut, or later feedback with a note, stays in the queue.
+- `latest_review` still holds the file's own last verdict. `closed_assets` counts both closed states.
+- The timeline payload (`/timeline`, `screening_get_timeline`) carries the same `review_state` on each cut, clip and revision, so a timeline view agrees with the asset list about what still needs a verdict.
+
 ## Highlights
 
 - **Native Hermes Desktop surface (`desktop/plugin.js`)**: Single-file uncompiled ESM built purely on `@hermes/plugin-sdk` primitives and `--ui-*` design tokens — adapts automatically to Classic and Portal Redesign shells as well as Light, Dark, and custom themes.
 - **Projects → Episodes (Gates) → Assets → Revisions**:
   - **Projects & Episodes Home**: Progress bars (`approved / feedback / open`), gate decision badges, and live Kanban pipeline summaries.
   - **Episode Gate View**: Episode-level `Approve Episode` / `Request Changes` approval ledger, canonical drop folder quick-reveal, and read-only Kanban gate & upstream dependency status.
+  - **Episode Timeline**: Opening an episode that has a cut shows it on a time axis: a monitor, an inspector (Part, Notes, Cut) and a dock with ruler, chapters, parts with filmstrip, one clip slot per part, and the notes pinned to the cut. See [Episode timeline](#episode-timeline).
   - **Asset Review Viewer**: Seekable `<video>` / `<audio>` streaming (`hermes-media://` on Electron with Range-capable HTTP fallback), inline image preview, playback speed controls (`0.5x`–`1.5x`), revision switcher (`v1`, `v2`, …), keyboard asset navigation (`←` / `→`), **Stamp time** button, and clickable timestamp pills in review history that seek the player directly.
 - **Deep Hermes Integrations**:
   - **Status bar badge**: Shows count of assets awaiting review or with pending feedback; clicks straight into Screening Room.
-  - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OK`, `EP01 FB`, `2/3 rev`).
-  - **Inline Chat Review Cards**: Emit `::screening{project="..." episode="..." asset="..." video="..."}` in chat to render an interactive review card with a one-click jump into the asset viewer.
-  - **Command Palette & Hotkey**: `Mod+Alt+S` opens Screening Room; palette actions for creating episodes and syncing Kanban boards.
+  - **Kanban Card Badges**: Decorates linked Hermes Kanban cards with live screening status (`EP01 OUT`, `EP01 OK`, `EP01 FB`, `2/3 rev`).
+  - **Inline Chat Review Cards**: Emit `::screening{project="..." episode="..." asset="..." video="..."}` in chat to render an interactive review card with a one-click jump into the asset viewer. Add `t="190"` to open the episode timeline at that second.
+  - **Command Palette & Hotkey**: `Mod+Alt+S` opens Screening Room; palette actions for opening the latest timeline, creating episodes and syncing Kanban boards.
   - **Settings ▸ Plugins**: Native configuration form backed by `plugin.yaml`'s `config_schema` plus local reviewer name preferences.
-- **Hermes Web Dashboard tab (`dashboard/dist/index.js`)**: Full browser review experience backed by the same FastAPI router (`/api/plugins/screening-room/`).
+- **Hermes Web Dashboard tab (`dashboard/dist/index.js`)**: Browser review with a compact version of the timeline, backed by the same FastAPI router (`/api/plugins/screening-room/`). It follows the dashboard theme. Reviews show up live; files published by agents show up within a minute. On a loopback dashboard a file over 64 MB loads on request, because a media element cannot send the session header there; behind a sign-in it streams.
 - **Agent Tools & Bundled Skill (`skills/screening-room/SKILL.md`)**: Agents can publish revisions atomically, create episode drop folders, sync Kanban boards, and read human feedback — while human approval authority remains strictly in the UI.
 
 ## Installation
@@ -87,10 +113,11 @@ Supported media formats:
 | --- | --- |
 | `screening_list_projects` | List projects, episodes, asset counts, and approval progress. |
 | `screening_get_episode` | Inspect one episode's assets, revisions, gate history, and Kanban pipeline. |
+| `screening_get_timeline` | Read an episode's cut as parts with exact times, each part's own clip, and the notes that fall on it. |
 | `screening_list_reviews` | Read timestamped asset feedback or episode gate decisions from SQLite. |
-| `screening_publish_asset` | Atomically copy a media file as the next revision (`v1`, `v2`, …) and return a `::screening{...}` chat card directive. |
+| `screening_publish_asset` | Atomically copy a media file as the next revision (`v1`, `v2`, …) and return a `::screening{...}` chat card directive. `part` binds the asset to one part of the cut, as that part's clip. |
 | `screening_create_episode` | Create or update an episode drop folder and `episode.json` manifest. |
-| `screening_sync_kanban` | Trigger an immediate read-only scan of linked Hermes Kanban boards. |
+| `screening_sync_kanban` | Trigger an immediate read-only scan of linked Hermes Kanban boards. A board that could not be read is listed under `failed`. |
 
 When an agent publishes a new revision with `screening_publish_asset`, it returns an inline directive:
 
@@ -99,6 +126,34 @@ When an agent publishes a new revision with `screening_publish_asset`, it return
 ```
 
 Paste that line in chat and Hermes Desktop renders an interactive review card that jumps directly to the revision in Screening Room.
+
+## Episode timeline
+
+The timeline is a viewer: it never trims, reorders or renders. It is built from what the review
+surface already has, so nothing extra needs to be authored.
+
+- **Parts** come from `timeline` in the episode's `episode.json`, or from the project's packaging
+  metadata (parts, a chapters file, or chapter lines in the description), and are checked against
+  the length of the cut. Without a usable manifest the cut is shown as a single part.
+- **Clips** fill in as they are published. `screening_publish_asset(part="scene_02")` binds an asset
+  to a part explicitly; otherwise a file whose stem is the part id (`scene-02-v3.mp4`,
+  `ep19-scene02-v1.mp4`) is matched. A part without a clip plays as an excerpt of the cut.
+- **Notes** are ordinary review rows. A note made on the timeline is filed against the cut revision on
+  screen, at the playhead.
+- **Kanban cards** that name a part are listed with it, read-only.
+
+| Key | Action |
+| --- | --- |
+| `Space` / `K` | Play or pause |
+| `←` / `→`, `J` / `L` | 5 s, 10 s back or forward (`Shift` + arrow: 1 s) |
+| `,` / `.` | One frame back or forward |
+| `↑` / `↓` | Previous or next part |
+| `N` | Note at the playhead |
+| `P` | Loop the part |
+| `+` / `−`, `\` or `Shift+Z` | Zoom in or out, fit |
+| `Esc` | Back from a clip to the cut, then clear the selection |
+
+The same data is served at `GET /api/plugins/screening-room/timeline?project=…&episode=…`.
 
 ## Assembly contract (frozen)
 
@@ -199,7 +254,8 @@ Approval and gate semantics remain in the native review UI. See
 ## Security & Architecture Invariants
 
 - **Human creative gate authority**: Agent tools never write human approvals; all decisions are recorded explicitly by reviewers in the UI into an append-only SQLite WAL ledger.
-- **Strict containment**: Media scanning and streaming reject symlinks and paths resolving outside `library_root`. Review submissions verify the revision version hash (`409 Conflict` if a file changed on disk).
+- **Strict containment**: Media scanning and streaming reject symlinks and paths resolving outside `library_root`. Every file is opened folder by folder from the library root and checked on the open file, not on its name. Review submissions name the watched file by version and content fingerprint (`409 Conflict` if another one is there by now).
+- **A review belongs to one file**: a file that takes the place of a reviewed one is a new version without that review, even when its size and date are the same. The ledger keeps a fingerprint (samples of the content) of every reviewed file to tell them apart.
 - **Read-only Kanban access**: Kanban SQLite databases are opened strictly with `?mode=ro` and only for explicitly declared board slugs.
 - **SDK-clean Desktop surface**: Zero raw `window.hermesDesktop` bridge access, zero `eval`/script injection, zero app-internal DOM scraping.
 
@@ -217,6 +273,9 @@ node --test tests/test_desktop_plugin.mjs
 # Official Hermes catalog & runtime validation
 hermes plugins validate .
 hermes plugins doctor .
+
+# Inside a real dashboard, without and with a sign-in (needs an installed Hermes; not run by CI)
+<hermes-agent>/venv/bin/python tests/host/check_dashboard.py
 ```
 
 ## License

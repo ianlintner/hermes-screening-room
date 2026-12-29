@@ -776,7 +776,9 @@ class AssemblyApiTests(unittest.TestCase):
         client = TestClient(app)
         catalog = self.fake_catalog[self.media.name][1]
         crafted = 'evil"\r\nX-Injected: 1'
-        self.fake_catalog[self.media.name] = (self.media, {**catalog, "filename": crafted})
+        with self.media.open("rb") as handle:
+            fingerprint = self.view.catalog.mediaprobe.fingerprint_fd(handle.fileno(), self.media, os.fstat(handle.fileno()))
+        self.fake_catalog[self.media.name] = (self.media, {**catalog, "filename": crafted, "fingerprint": fingerprint})
         try:
             for query in ("", "&download=1"):
                 response = client.get(PREFIX + "/media/" + self.media.name + "?rev=a1-b2" + query)

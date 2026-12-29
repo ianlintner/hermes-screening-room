@@ -11,6 +11,7 @@ requires_hermes: ">=0.22.6"
 provides_tools:
   - screening_list_projects
   - screening_get_episode
+  - screening_get_timeline
   - screening_list_reviews
   - screening_publish_asset
   - screening_create_episode
@@ -57,6 +58,14 @@ config_schema:
     type: bool
     default: true
     description: "Automatically create episode folders when new episode cards appear on linked Hermes Kanban boards."
+  review_events:
+    type: bool
+    default: true
+    description: "Turn each new verdict into work on the project's linked Kanban board."
+  review_assignee:
+    type: str
+    default: "default"
+    description: "Hermes profile that picks up a follow-up card when no waiting card can be resumed."
   scan_legacy_globs:
     type: bool
     default: false

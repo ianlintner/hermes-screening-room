@@ -280,6 +280,8 @@ function frame(seconds, scope = {}) {
     console: { log() {}, warn() {}, error: (...a) => errors.push(a.join(' ')) },
     setTimeout,
     clearTimeout,
+    setInterval: () => 0,
+    clearInterval: () => {},
     Promise,
     JSON,
     Math,
