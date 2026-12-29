@@ -351,6 +351,47 @@ for (const phone of [true, false]) {
   })
 }
 
+test('controls row wraps so Fullscreen stays reachable in a narrow pane', async () => {
+  const ui = await mount([rev('r1')])
+  const row = ui.$('.sr-ctrl-row')
+  assert.ok(row, 'controls row present')
+  assert.match(row.className, /flex-wrap/)
+  assert.ok(row.querySelector('button[aria-label="Fullscreen"]') || [...row.querySelectorAll('button')].some((b) => /fullscreen/i.test(b.title || '')), 'Fullscreen button inside the wrapping row')
+})
+
+test('landscape lock is retried when metadata arrives after fullscreen', async (t) => {
+  window.matchMedia = () => ({ matches: true })
+  const locks = []
+  Object.defineProperty(window, 'screen', { configurable: true, value: { width: 390, height: 844, orientation: { lock: (m) => { locks.push(m); return Promise.resolve() } } } })
+  let fsEl = null
+  Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => fsEl })
+  window.HTMLElement.prototype.requestFullscreen = async function () { fsEl = this }
+  t.after(() => { delete window.matchMedia; delete window.HTMLElement.prototype.requestFullscreen; delete document.fullscreenElement })
+  const ui = await mount([rev('r1')])
+  await ui.load() // videoWidth still 0: the one-shot lock cannot fire
+  await ui.click(ui.button('Play'))
+  assert.deepEqual(locks, [])
+  const video = ui.video()
+  Object.defineProperty(video, 'videoWidth', { configurable: true, value: 1920 })
+  Object.defineProperty(video, 'videoHeight', { configurable: true, value: 1080 })
+  await ui.emit('loadedmetadata')
+  assert.deepEqual(locks, ['landscape'])
+})
+
+test('phone without document fullscreen uses webkitEnterFullscreen and disables playsInline', async (t) => {
+  window.matchMedia = () => ({ matches: true })
+  Object.defineProperty(window, 'screen', { configurable: true, value: { width: 390, height: 844 } })
+  delete window.document.documentElement.requestFullscreen
+  let webkitCalls = 0
+  t.after(() => delete window.matchMedia)
+  const ui = await mount([rev('r1')])
+  await ui.load()
+  assert.equal(ui.video().playsInline, false)
+  ui.video().webkitEnterFullscreen = () => { webkitCalls += 1 }
+  await ui.click(ui.button('Play'))
+  assert.equal(webkitCalls, 1)
+})
+
 test('a save that returns after moving on leaves the next asset alone', async (t) => {
   let done
   sdk.mutation = (options) => ({ mutate: (vars) => (done = () => sdk.mutationOptions.onSuccess(null, vars)), isPending: false })

@@ -429,7 +429,7 @@
       "div",
       { className: "hsr-media-stage", "data-media": rev.media_type },
       rev.media_type === "video"
-        ? e("video", Object.assign(common, { playsInline: !(isPhone() && !document.documentElement.requestFullscreen), onPlay: playFullscreen, onLoadedMetadata: props.onReady }))
+        ? e("video", Object.assign(common, { playsInline: !(isPhone() && !document.documentElement.requestFullscreen), onPlay: playFullscreen, onLoadedMetadata: (ev) => { lockLandscapeIfWide(ev.currentTarget); if (props.onReady) props.onReady(ev); } }))
         : rev.media_type === "audio"
           ? e("audio", Object.assign(common, { onLoadedMetadata: props.onReady }))
           : e("img", { src: media.url, alt: rev.title || rev.filename })
@@ -868,9 +868,10 @@
                         ref: mediaRef,
                         className: "hsr-tl-video",
                         onPlay: playFullscreen,
+                        onLoadedMetadata: (ev) => lockLandscapeIfWide(ev.currentTarget),
                         src: mediaUrl,
                         controls: true,
-                        playsInline: true,
+                        playsInline: !(isPhone() && !document.documentElement.requestFullscreen),
                         preload: "metadata",
                       })
                     : e(
@@ -1010,6 +1011,16 @@
     Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches) &&
     Math.min(window.screen.width, window.screen.height) <= 600;
 
+  // Lock only once fullscreen is on; onLoadedMetadata retries it when the
+  // size was not known yet when fullscreen started. Real WebKit/iOS Safari
+  // behaviour is UNTESTED — no WebKit runner is available in CI; the
+  // webkitEnterFullscreen path is exercised only against stubs.
+  function lockLandscapeIfWide(video) {
+    if (video && video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
+      try { const p = window.screen.orientation.lock("landscape"); if (p && p.catch) p.catch(() => {}); } catch {}
+    }
+  }
+
   // Phones play video fullscreen; iPhone Safari only offers the webkit video call.
   function playFullscreen(ev) {
     const video = ev.currentTarget;
@@ -1017,11 +1028,7 @@
     try {
       if (video.requestFullscreen) {
         Promise.resolve(video.requestFullscreen())
-          .then(() => {
-            if (video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
-              return window.screen.orientation.lock("landscape");
-            }
-          })
+          .then(() => lockLandscapeIfWide(video))
           .catch(() => {});
       } else if (video.webkitEnterFullscreen) {
         video.webkitEnterFullscreen();
@@ -1161,7 +1168,9 @@
     }, [activeAsset, selectedVideoId]);
 
     const loadReviews = useCallback(async (asset) => {
-      const wanted = asset ? asset.asset_id : null;
+      // Key on the revision set too: a slow answer for a superseded revision
+      // of the same asset must not replace the current history.
+      const wanted = asset ? asset.asset_id + "|" + (asset.revisions || []).map((r) => r.id).join(",") : null;
       if (reviewsFor.current !== wanted) setReviews([]);
       reviewsFor.current = wanted;
       if (!asset || !asset.revisions || !asset.revisions.length) {
@@ -1249,13 +1258,14 @@
         draft.saved(sent.key, sent);
         await loadSnapshot();
         // Moved on while it was saving: the history on screen belongs to another asset.
-        if (reviewsFor.current === reviewed.asset_id) await loadReviews(reviewed);
+        if (reviewsFor.current.startsWith(reviewed.asset_id + "|")) await loadReviews(reviewed);
       } catch (err) {
         const message = String((err && err.message) || err);
         if (stillHere()) setFormErr(message);
         else setError("The review of " + reviewed.title + " was not saved: " + message);
       } finally {
-        setSaving(false);
+        // A late result must not clear the spinner of a newer save.
+        if (stillHere()) setSaving(false);
       }
     }
 
@@ -1288,7 +1298,7 @@
         if (draft.isOpen(sent.key)) setFormErr(message);
         else setError("The decision on " + decided.title + " was not saved: " + message);
       } finally {
-        setSaving(false);
+        if (draft.isOpen(sent.key)) setSaving(false);
       }
     }
 

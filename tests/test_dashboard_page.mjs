@@ -675,6 +675,12 @@ test('the Closed filter works on the Projects grid and the Published badge is sh
   assert.deepEqual(page.cards().map((item) => item.textContent.slice(0, 3)), ['EP1'])
 })
 
+test('dashboard phones do not force playsInline and landscape locks retry on metadata', () => {
+  assert.doesNotMatch(SOURCE, /playsInline: true/)
+  assert.equal((SOURCE.match(/playsInline: !\(isPhone\(\) && !document\.documentElement\.requestFullscreen\)/g) || []).length, 2)
+  assert.match(SOURCE, /onLoadedMetadata: \(ev\) => \{ lockLandscapeIfWide\(ev\.currentTarget\)/)
+})
+
 test('dashboard closure lands on the latest cut, not an older or unreviewed sibling', async () => {
   const page = await mount({ answer: (url) => (url.includes('/snapshot') ? [closedSnapshot()] : null) })
   // Open the closed episode then the published asset.
