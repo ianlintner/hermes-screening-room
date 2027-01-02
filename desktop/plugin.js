@@ -1110,8 +1110,10 @@ function ScreeningVideoPlayer({
     if (hostEl.requestFullscreen) {
       Promise.resolve(hostEl.requestFullscreen())
         .then(() => {
-          // Landscape footage fills a phone only when the screen turns with it.
-          lockLandscapeIfWide(el)
+          // Re-read the media: a switch made while the promise was pending
+          // must not lock for the previous video. lockLandscapeIfWide also
+          // requires this container to own fullscreen.
+          lockLandscapeIfWide(mediaRef.current)
         })
         .catch(() => {
           if (document.fullscreenElement !== hostEl) setPseudoFullscreen(true)
@@ -4222,7 +4224,9 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
 
   const videoIdsParam = useMemo(() => revisions.map((r) => r.id).join(','), [revisions])
   const { data: reviewRows = [] } = useQuery({
-    queryKey: REVIEWS_KEY(asset.asset_id),
+    // Include the revision set: keying by asset alone reuses history
+    // fetched for a different set of revisions.
+    queryKey: [...REVIEWS_KEY(asset.asset_id), videoIdsParam],
     queryFn: () => api(`/reviews?videos=${encodeURIComponent(videoIdsParam)}&limit=100`),
     enabled: Boolean(videoIdsParam),
     staleTime: 5_000,

@@ -315,6 +315,9 @@ test('a review that finishes saving late leaves the next asset alone', async () 
   await settle()
   assert.equal(page.$('textarea').value, 'about the second')
   assert.match(page.calls.filter((call) => call.url.includes('/reviews?')).at(-1).url, /ep1b/)
+  // The late save must still release the page-wide saving flag.
+  assert.equal(page.button('Send Feedback').disabled, false)
+  assert.equal(page.button('Approve').disabled, false)
 })
 
 test('a steady stream of events still refreshes, and a reconnect catches up', async () => {
@@ -679,6 +682,9 @@ test('dashboard phones do not force playsInline and landscape locks retry on met
   assert.doesNotMatch(SOURCE, /playsInline: true/)
   assert.equal((SOURCE.match(/playsInline: !\(isPhone\(\) && !document\.documentElement\.requestFullscreen\)/g) || []).length, 2)
   assert.match(SOURCE, /onLoadedMetadata: \(ev\) => \{ lockLandscapeIfWide\(ev\.currentTarget\)/)
+  // A lock only fires for the video that owns fullscreen, not inline play
+  // or a different video's fullscreen session.
+  assert.match(SOURCE, /document\.fullscreenElement === video && video\.videoWidth > video\.videoHeight/)
 })
 
 test('dashboard closure lands on the latest cut, not an older or unreviewed sibling', async () => {

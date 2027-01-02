@@ -1016,7 +1016,9 @@
   // behaviour is UNTESTED — no WebKit runner is available in CI; the
   // webkitEnterFullscreen path is exercised only against stubs.
   function lockLandscapeIfWide(video) {
-    if (video && video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
+    // Only the video that currently owns fullscreen may lock: inline play,
+    // non-phone layouts, and a different video's fullscreen must not.
+    if (video && document.fullscreenElement === video && video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
       try { const p = window.screen.orientation.lock("landscape"); if (p && p.catch) p.catch(() => {}); } catch {}
     }
   }
@@ -1052,6 +1054,12 @@
     const [reviews, setReviews] = useState([]);
     const [reviewer, setReviewer] = useState("owner");
     const [saving, setSaving] = useState(false);
+    // Pending work is tracked by operation, not by the draft on screen:
+    // leaving the form while a save runs must still release the flag.
+    const pendingOps = useRef(new Set());
+    const opSeqRef = useRef(0);
+    const beginOp = () => { const id = ++opSeqRef.current; pendingOps.current.add(id); setSaving(true); return id; };
+    const endOp = (id) => { pendingOps.current.delete(id); setSaving(pendingOps.current.size > 0); };
     const [formErr, setFormErr] = useState("");
     const [refreshKey, setRefreshKey] = useState(0);
     const mediaRef = useRef(null);
@@ -1167,24 +1175,24 @@
       return revs[0] || null;
     }, [activeAsset, selectedVideoId]);
 
+    const reviewsSeq = useRef(0);
+    const wantedFor = (asset) => asset ? asset.asset_id + "|" + (asset.revisions || []).map((r) => r.id).join(",") : null;
     const loadReviews = useCallback(async (asset) => {
-      // Key on the revision set too: a slow answer for a superseded revision
-      // of the same asset must not replace the current history.
-      const wanted = asset ? asset.asset_id + "|" + (asset.revisions || []).map((r) => r.id).join(",") : null;
+      const seq = ++reviewsSeq.current;
+      const wanted = wantedFor(asset);
       if (reviewsFor.current !== wanted) setReviews([]);
       reviewsFor.current = wanted;
       if (!asset || !asset.revisions || !asset.revisions.length) {
-        setReviews([]);
+        if (seq === reviewsSeq.current) setReviews([]);
         return;
       }
       const ids = asset.revisions.map((r) => r.id).join(",");
       try {
         const rows = await apiFetch("/reviews?videos=" + encodeURIComponent(ids) + "&limit=100");
-        // A slow answer for the asset just left must not replace this one's history.
-        if (reviewsFor.current === wanted) setReviews(Array.isArray(rows) ? rows : []);
-      } catch {
-        // Keep this asset's history; the next refresh tries again.
-      }
+        // Superseded by a newer request (even for the same revision list):
+        // only the latest request identity may apply its answer.
+        if (seq === reviewsSeq.current && reviewsFor.current === wanted) setReviews(Array.isArray(rows) ? rows : []);
+      } catch {}
     }, []);
 
     useEffect(() => {
@@ -1239,7 +1247,7 @@
         setFormErr("Feedback requires a note.");
         return;
       }
-      setSaving(true);
+      const op = beginOp();
       setFormErr("");
       try {
         await apiFetch("/reviews", {
@@ -1257,15 +1265,15 @@
         });
         draft.saved(sent.key, sent);
         await loadSnapshot();
-        // Moved on while it was saving: the history on screen belongs to another asset.
-        if (reviewsFor.current.startsWith(reviewed.asset_id + "|")) await loadReviews(reviewed);
+        // The snapshot refresh re-renders activeAsset, whose effect reloads
+        // history for the asset actually on screen — never refresh the
+        // stale `reviewed` capture, whose revision set may be obsolete.
       } catch (err) {
         const message = String((err && err.message) || err);
         if (stillHere()) setFormErr(message);
         else setError("The review of " + reviewed.title + " was not saved: " + message);
       } finally {
-        // A late result must not clear the spinner of a newer save.
-        if (stillHere()) setSaving(false);
+        endOp(op);
       }
     }
 
@@ -1277,7 +1285,7 @@
       }
       const decided = activeEpisode;
       const sent = { key: draft.key, note: note.trim(), stamp: null };
-      setSaving(true);
+      const op = beginOp();
       setFormErr("");
       try {
         await apiFetch("/episode-reviews", {
@@ -1298,12 +1306,12 @@
         if (draft.isOpen(sent.key)) setFormErr(message);
         else setError("The decision on " + decided.title + " was not saved: " + message);
       } finally {
-        if (draft.isOpen(sent.key)) setSaving(false);
+        endOp(op);
       }
     }
 
     async function triggerSync() {
-      setSaving(true);
+      const op = beginOp();
       try {
         const result = await apiFetch("/sync-kanban", { method: "POST", body: {} });
         await loadSnapshot();
@@ -1312,7 +1320,7 @@
       } catch (err) {
         setError(String((err && err.message) || err));
       } finally {
-        setSaving(false);
+        endOp(op);
       }
     }
 

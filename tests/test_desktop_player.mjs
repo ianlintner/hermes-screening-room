@@ -1,5 +1,6 @@
 // Behavioral tests for the review player: see desktop_harness.mjs for the setup.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test, { afterEach } from 'node:test'
 import { window, React, createRoot, act, sdk, stateOf, plugin, internals } from './desktop_harness.mjs'
 
@@ -357,6 +358,19 @@ test('controls row wraps so Fullscreen stays reachable in a narrow pane', async 
   assert.ok(row, 'controls row present')
   assert.match(row.className, /flex-wrap/)
   assert.ok(row.querySelector('button[aria-label="Fullscreen"]') || [...row.querySelectorAll('button')].some((b) => /fullscreen/i.test(b.title || '')), 'Fullscreen button inside the wrapping row')
+  // Geometry, not just the class: jsdom does no layout, so assert the rule
+  // that causes wrapping and that a wrapped last cluster fits at 320px
+  // while the unwrapped row would not.
+  const css = readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
+  const rule = css.match(/\.sr-ctrl-row\{([^}]*)\}/)?.[1] || ''
+  assert.match(rule, /flex-wrap\s*:\s*wrap/, 'CSS rule wraps the controls row')
+  const ctrlMin = Number((css.match(/\.sr-page \.sr-ctrl\{[^}]*min-width:([\d.]+)rem/) || [])[1] || 2.5) * 16
+  const controls = [...row.querySelectorAll('.sr-ctrl')].length
+  assert.ok(controls >= 6, 'several controls in the row')
+  assert.ok(controls * ctrlMin > 320, `unwrapped row (${controls} x ${ctrlMin}px) overflows a 320px pane`)
+  // The Fullscreen button is in the last cluster (2 controls + timecode);
+  // on its own wrapped line it fits.
+  assert.ok(2 * ctrlMin + 110 < 320, 'Fullscreen cluster fits on a wrapped line at 320px')
 })
 
 test('landscape lock is retried when metadata arrives after fullscreen', async (t) => {
