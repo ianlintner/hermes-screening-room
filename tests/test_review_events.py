@@ -368,6 +368,27 @@ class ReviewEventTests(unittest.TestCase):
                 self.assertEqual(third["task_id"], second["task_id"])
                 self.assertEqual(len(self.kb.tasks), 2)
 
+    def test_note_after_fresh_card_also_goes_ineligible_gets_second_generation(self) -> None:
+        self.review("feedback", "First note", time_s=12)
+        (first,) = self.events.process(self.cfg)
+        self.kb.tasks[first["task_id"]].status = "done"
+        self.review("feedback", "Second note", time_s=34)
+        (second,) = self.events.process(self.cfg)
+        self.assertNotEqual(second["task_id"], first["task_id"])
+        # First-generation fresh card also becomes ineligible.
+        self.kb.tasks[second["task_id"]].status = "running"
+        self.review("feedback", "Third note", time_s=40)
+        (third,) = self.events.process(self.cfg)
+        self.assertEqual(third["action"], "created")
+        self.assertNotIn(third["task_id"], (first["task_id"], second["task_id"]))
+        self.assertEqual(len(self.kb.tasks), 3)
+        self.assertIn("Third note", self.kb.tasks[third["task_id"]].body)
+        # Fourth note appends to the second-generation card.
+        self.review("feedback", "Fourth note", time_s=44)
+        (fourth,) = self.events.process(self.cfg)
+        self.assertEqual(fourth["task_id"], third["task_id"])
+        self.assertEqual(len(self.kb.tasks), 3)
+
     def publisher(self, reason: str, title: str = "Cut", status: str = "scheduled", cfg=None) -> str:
         self.kb.card("t_pub", status, title=title)
         self.kb.reasons["t_pub"] = reason

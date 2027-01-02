@@ -376,9 +376,15 @@ def _latest_card_by_key(conn: Any, kb: Any, key: str) -> str:
         except Exception:
             return ""
     best = ""
+    best_rank = None
     for task in getattr(kb, "tasks", {}).values():
         if str(getattr(task, "idempotency_key", "") or "") == key:
-            best = str(getattr(task, "id", "") or "")
+            try:
+                rank = float(getattr(task, "created_at", 0) or 0)
+            except (TypeError, ValueError):
+                rank = 0.0
+            if best_rank is None or rank >= best_rank:
+                best, best_rank = str(getattr(task, "id", "") or ""), rank
     return best
 
 
@@ -388,20 +394,21 @@ def _shared_card_target(conn: Any, kb: Any, note_key: str) -> tuple[str, str]:
     If a card with the shared key exists but is ineligible (started, done,
     OWNER HOLD, ...), a fresh card needs a distinct, replay-stable key:
     reusing the shared key would make the host return the old card and
-    strand the note. Deriving it from the old card's id keeps replays
-    converging on the same fresh card.
+    strand the note. The key is derived from the *latest ineligible* card
+    for the current key and the walk repeats, so a fresh card that itself
+    later becomes ineligible chains to a second-generation key
+    (``...:after:<first>:after:<second>``) instead of collapsing back onto
+    the same fresh key and deduping into the ineligible card.
     """
-    existing = _card_by_key(conn, kb, note_key)
-    if existing:
-        return existing, note_key
-    latest = _latest_card_by_key(conn, kb, note_key)
-    if not latest:
-        return "", note_key
-    fresh_key = f"{note_key}:after:{latest}"
-    fresh = _card_by_key(conn, kb, fresh_key)
-    if fresh:
-        return fresh, fresh_key
-    return "", fresh_key
+    candidate = note_key
+    while True:
+        existing = _card_by_key(conn, kb, candidate)
+        if existing:
+            return existing, candidate
+        latest = _latest_card_by_key(conn, kb, candidate)
+        if not latest:
+            return "", candidate
+        candidate = f"{candidate}:after:{latest}"
 
 
 def _has_notice(comments: Any, notice: str) -> bool:
