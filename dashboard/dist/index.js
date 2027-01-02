@@ -1018,7 +1018,7 @@
   function lockLandscapeIfWide(video) {
     // Only the video that currently owns fullscreen may lock: inline play,
     // non-phone layouts, and a different video's fullscreen must not.
-    if (video && document.fullscreenElement === video && video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
+    if (isPhone() && video && document.fullscreenElement === video && video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
       try { const p = window.screen.orientation.lock("landscape"); if (p && p.catch) p.catch(() => {}); } catch {}
     }
   }
@@ -1066,6 +1066,7 @@
     const reviewerTouched = useRef(false);
     const reviewsFor = useRef(null);
     const pendingJump = useRef(null); // { key, time }: a history stamp on a file still loading
+    const activeAssetRef = useRef(null);
     // The file the review form is about: { id, file }.
     const [subject, setSubject] = useState(null);
 
@@ -1164,6 +1165,7 @@
       }
       return allAssets.find((a) => a.asset_id === selectedAssetId) || null;
     }, [activeEpisode, allAssets, selectedAssetId]);
+    activeAssetRef.current = activeAsset;
 
     const activeRev = useMemo(() => {
       if (!activeAsset) return null;
@@ -1265,9 +1267,9 @@
         });
         draft.saved(sent.key, sent);
         await loadSnapshot();
-        // The snapshot refresh re-renders activeAsset, whose effect reloads
-        // history for the asset actually on screen — never refresh the
-        // stale `reviewed` capture, whose revision set may be obsolete.
+        // Snapshot refresh may fail (it swallows errors), so reload history
+        // directly for the asset currently on screen, not the captured one.
+        if (activeAssetRef.current) loadReviews(activeAssetRef.current);
       } catch (err) {
         const message = String((err && err.message) || err);
         if (stillHere()) setFormErr(message);

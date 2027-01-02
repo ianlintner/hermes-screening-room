@@ -26,6 +26,7 @@ afterEach(async () => {
   $selectedVideoId.set(null)
   $drafts.set({})
   sdk.reviews = []
+  sdk.reviewCache = new Map()
 })
 
 async function mount(revisions) {
@@ -362,8 +363,16 @@ test('controls row wraps so Fullscreen stays reachable in a narrow pane', async 
   // that causes wrapping and that a wrapped last cluster fits at 320px
   // while the unwrapped row would not.
   const css = readFileSync(new URL('../desktop/plugin.js', import.meta.url), 'utf8')
-  const rule = css.match(/\.sr-ctrl-row\{([^}]*)\}/)?.[1] || ''
-  assert.match(rule, /flex-wrap\s*:\s*wrap/, 'CSS rule wraps the controls row')
+  // Scan EVERY .sr-ctrl-row rule (incl. prefixed/later overrides): a trailing
+  // nowrap/overflow-hidden rule must fail, not just the first match.
+  const rowRules = [...css.matchAll(/(?:^|[}\n])((?:\.sr-page\s+)?\.sr-ctrl-row)\{([^}]*)\}/g)].map((m) => m[2])
+  assert.ok(rowRules.length >= 1, 'controls row CSS present')
+  for (const body of rowRules) {
+    assert.doesNotMatch(body, /flex-wrap\s*:\s*nowrap/, 'no rule unwraps the controls row')
+    assert.doesNotMatch(body, /overflow\s*:\s*hidden/, 'no rule clips the controls row')
+  }
+  assert.match(rowRules.at(-1), /flex-wrap\s*:\s*wrap/, 'effective last controls-row rule wraps')
+  assert.ok(rowRules.some((b) => /min-width\s*:\s*0/.test(b) || css.match(/\.sr-ctrl-row>div\{[^}]*min-width:0/)), 'row children may shrink to zero')
   const ctrlMin = Number((css.match(/\.sr-page \.sr-ctrl\{[^}]*min-width:([\d.]+)rem/) || [])[1] || 2.5) * 16
   const controls = [...row.querySelectorAll('.sr-ctrl')].length
   assert.ok(controls >= 6, 'several controls in the row')
@@ -669,3 +678,43 @@ test('a file swapped for one of the same date and size cannot be reviewed unseen
   assert.deepEqual(posted, ['second'])
 })
 
+
+test('history cache is keyed by revision set, not asset alone', async () => {
+  sdk.reviews = [review(1, { video_id: 'r1', note: 'first-cut note' })]
+  const ui = await mount([rev('r1')])
+  await ui.load()
+  assert.match(ui.container.textContent, /first-cut note/)
+  // A new revision appears; its history must not reuse the r1-only cache entry.
+  sdk.reviews = [review(2, { video_id: 'r2', note: 'new-cut note' })]
+  await ui.render({ ...ui.asset, revisions: [rev('r2'), rev('r1')] })
+  assert.match(ui.container.textContent, /new-cut note/)
+  assert.doesNotMatch(ui.container.textContent, /first-cut note/)
+})
+
+test('landscape lock uses the video current when fullscreen resolves, not the captured one', async (t) => {
+  window.matchMedia = () => ({ matches: true })
+  const locks = []
+  Object.defineProperty(window, 'screen', { configurable: true, value: { width: 390, height: 844, orientation: { lock: (m) => { locks.push(m); return Promise.resolve() } } } })
+  let resolveFs
+  let fsEl = null
+  Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => fsEl })
+  t.after(() => { delete window.matchMedia; delete document.fullscreenElement; delete window.HTMLElement.prototype.requestFullscreen })
+  window.HTMLElement.prototype.requestFullscreen = function () {
+    fsEl = this
+    return new Promise((resolve) => { resolveFs = resolve })
+  }
+  const ui = await mount([rev('r2'), rev('r1')])
+  await ui.load()
+  const oldVideo = ui.video()
+  Object.defineProperty(oldVideo, 'videoWidth', { configurable: true, value: 1080 })
+  Object.defineProperty(oldVideo, 'videoHeight', { configurable: true, value: 1920 }) // portrait: captured el must not lock
+  await ui.click(ui.button('Play'))
+  // Switch to a wide revision while the fullscreen promise is still pending.
+  await act(async () => $selectedVideoId.set('r1'))
+  const newVideo = ui.video()
+  assert.ok(newVideo !== oldVideo)
+  Object.defineProperty(newVideo, 'videoWidth', { configurable: true, value: 1920 })
+  Object.defineProperty(newVideo, 'videoHeight', { configurable: true, value: 1080 })
+  await act(async () => resolveFs())
+  assert.deepEqual(locks, ['landscape'])
+})
