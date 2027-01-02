@@ -387,6 +387,50 @@ class PublishTests(_LibraryCell):
         self.assertFalse(lock.exists())
         self.assertFalse((self.assets / publisher.RECLAIM_NAME).exists())
 
+    def test_dead_reclaim_claim_also_never_lets_two_publishers_in(self) -> None:
+        from screening_room import publisher
+
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.assets.mkdir(parents=True, exist_ok=True)
+        (self.assets / publisher.LOCK_NAME).write_text(json.dumps({"pid": dead.pid, "token": "crashed"}))
+        (self.assets / publisher.RECLAIM_NAME).write_text(f"{dead.pid} deadclaim\n")
+        current = peak = 0
+        counter = threading.Lock()
+        barrier = threading.Barrier(8)
+        inside: list[int] = []
+
+        def worker() -> None:
+            nonlocal current, peak
+            barrier.wait()
+            with publisher._one_at_a_time(self.assets):
+                inside.append(1)
+                with counter:
+                    current += 1
+                    peak = max(peak, current)
+                time.sleep(0.02)
+                with counter:
+                    current -= 1
+
+        with mock.patch("fcntl.flock", side_effect=OSError("not supported")):
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(lambda _: worker(), range(8)))
+        self.assertEqual(len(inside), 8)
+        self.assertEqual(peak, 1)
+        self.assertEqual([p.name for p in self.assets.iterdir() if p.name.startswith(".")], [])
+
+    def test_create_populated_falls_back_when_hard_links_unsupported(self) -> None:
+        from screening_room import publisher
+
+        target = self.assets / "x.lock"
+        self.assets.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "EPERM")):
+            self.assertTrue(publisher._create_populated(target, "payload\n"))
+        self.assertEqual(target.read_text(), "payload\n")
+        with mock.patch.object(os, "link", side_effect=FileExistsError(17, "exists")):
+            self.assertFalse(publisher._create_populated(target, "other\n"))
+        self.assertEqual(target.read_text(), "payload\n")
+
     def test_publishing_at_once_loses_no_file_and_no_entry(self) -> None:
         sources = [self.media(f"s{i}.mp4", 5.0 + i) for i in range(12)]
         ready = threading.Barrier(len(sources))

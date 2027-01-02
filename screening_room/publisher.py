@@ -50,6 +50,11 @@ def _pid_alive(pid: Any) -> bool:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
             if not handle:
+                # ERROR_ACCESS_DENIED (5): a process owned by another user
+                # still exists; only a real lookup failure means dead.
+                import ctypes as _ct
+                if _ct.get_last_error() == 5:
+                    return True
                 return False
             kernel32.CloseHandle(handle)
             return True
@@ -102,20 +107,37 @@ def _read_lock(lock: Path) -> tuple[str, dict[str, Any], tuple[int, int] | None]
         os.close(fd)
 
 
-def _unlink_if_identity(path: Path, ident: tuple[int, int] | None) -> bool:
+def _remove_if_identity(path: Path, ident: tuple[int, int] | None) -> bool:
+    """Remove *path* only if it is still the inode *ident*.
+
+    Renaming to a unique quarantine name is atomic: exactly one contender
+    moves the file, and the quarantined file's identity is re-checked
+    before deletion, so a replacement created after the check is never
+    deleted. (stat-then-unlink could delete a replacement.)
+    """
     if ident is None:
         return False
+    quarantine = path.with_name(f".{path.name}.stale-{uuid.uuid4().hex}")
     try:
-        st = os.stat(path)
+        os.rename(path, quarantine)
     except OSError:
         return False
-    if (st.st_dev, st.st_ino) != ident:
-        return False
     try:
-        os.unlink(path)
+        st = os.stat(quarantine)
+        if (st.st_dev, st.st_ino) != ident:
+            try:
+                os.rename(quarantine, path)
+            except OSError:
+                pass
+            return False
+        os.unlink(quarantine)
+        return True
     except OSError:
         return False
-    return True
+
+
+def _unlink_if_identity(path: Path, ident: tuple[int, int] | None) -> bool:
+    return _remove_if_identity(path, ident)
 
 
 def _create_populated(path: Path, payload: str) -> bool:
@@ -136,9 +158,18 @@ def _create_populated(path: Path, payload: str) -> bool:
         if hasattr(os, "link"):
             try:
                 os.link(tmp, path)
-            except OSError:
+            except FileExistsError:
                 return False
-            return True
+            except OSError as exc:
+                # Hard links unsupported on this filesystem (EPERM/ENOTSUP/
+                # EINVAL/EXDEV/...): fall through to the O_EXCL create.
+                import errno as _errno
+                if exc.errno not in (_errno.EPERM, _errno.EACCES, _errno.ENOTSUP,
+                                     _errno.EOPNOTSUPP, _errno.EINVAL, _errno.EXDEV,
+                                     _errno.ENOSYS):
+                    return False
+            else:
+                return True
         # Fallback where hard links are unavailable: O_EXCL create.
         try:
             fd2 = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)

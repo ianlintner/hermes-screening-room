@@ -363,8 +363,49 @@ def _card_by_key(conn: Any, kb: Any, key: str) -> str:
     return ""
 
 
+def _latest_card_by_key(conn: Any, kb: Any, key: str) -> str:
+    """Newest card (any status) carrying *key*, or ''."""
+    if callable(getattr(conn, "execute", None)):
+        try:
+            row = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ? "
+                "ORDER BY created_at DESC LIMIT 1", (key,),
+            ).fetchone()
+            if row is not None:
+                return str(row[0] if not isinstance(row, dict) else row["id"])
+        except Exception:
+            return ""
+    best = ""
+    for task in getattr(kb, "tasks", {}).values():
+        if str(getattr(task, "idempotency_key", "") or "") == key:
+            best = str(getattr(task, "id", "") or "")
+    return best
+
+
+def _shared_card_target(conn: Any, kb: Any, note_key: str) -> tuple[str, str]:
+    """(existing eligible card id, key to create with).
+
+    If a card with the shared key exists but is ineligible (started, done,
+    OWNER HOLD, ...), a fresh card needs a distinct, replay-stable key:
+    reusing the shared key would make the host return the old card and
+    strand the note. Deriving it from the old card's id keeps replays
+    converging on the same fresh card.
+    """
+    existing = _card_by_key(conn, kb, note_key)
+    if existing:
+        return existing, note_key
+    latest = _latest_card_by_key(conn, kb, note_key)
+    if not latest:
+        return "", note_key
+    fresh_key = f"{note_key}:after:{latest}"
+    fresh = _card_by_key(conn, kb, fresh_key)
+    if fresh:
+        return fresh, fresh_key
+    return "", fresh_key
+
+
 def _has_notice(comments: Any, notice: str) -> bool:
-    """Notice completion is recorded as an exact comment body by AUTHOR."""
+    """Notice completion is recorded as an exact comment body by AUTHOR. """
     try:
         return any(getattr(c, "author", None) == AUTHOR and str(getattr(c, "body", "") or "") == notice for c in comments)
     except Exception:
@@ -1123,7 +1164,7 @@ def _collect_note_on_shared_card(cfg, conn, kb, *, note_key, table, row, facts, 
     A resume must not strand later notes on a fresh per-verdict card: the
     note still belongs on the revision's shared card.
     """
-    existing = _card_by_key(conn, kb, note_key)
+    existing, create_key = _shared_card_target(conn, kb, note_key)
     if existing:
         marker = f"Timeline note ({done['table']}:{done['review_id']}) added to this card."
         if not _has_own_line(kb.list_comments(conn, existing), marker):
@@ -1133,7 +1174,7 @@ def _collect_note_on_shared_card(cfg, conn, kb, *, note_key, table, row, facts, 
     task_id = kb.create_task(
         conn, title=_safe_text(f"[{episode_id.upper()}] {verdict}: {label}", 200),
         body=_card_body(table, row, facts, board, project_id, episode_id, gate_id, source_id),
-        assignee=cfg.review_assignee, created_by=AUTHOR, idempotency_key=note_key, board=board,
+        assignee=cfg.review_assignee, created_by=AUTHOR, idempotency_key=create_key, board=board,
         creator_task_id=source_id or None,
     )
     if not _ensure_subscription(cfg, conn, task_id, origin):
@@ -1252,7 +1293,7 @@ def _handle(
 
         note_key = _note_card_key(cfg, table, row, board)
         card_key = note_key or f"screening:{_namespace(cfg)}:{table}:{row['id']}"
-        existing = _card_by_key(conn, kb, card_key) if note_key else ""
+        existing, create_key = _shared_card_target(conn, kb, card_key) if note_key else ("", card_key)
         if existing:
             # Notes on this revision already have a card: append this note there
             # instead of opening a second one. The marker is per ledger row, so a
@@ -1283,7 +1324,7 @@ def _handle(
             created_by=AUTHOR,
             # Namespaced so two ledgers cannot reuse a card; the legacy key is
             # still checked by the host when it deduplicates submissions.
-            idempotency_key=card_key,
+            idempotency_key=create_key,
             board=board,
             # Inherit the publisher card's durable session and notification
             # subscriptions inside the host's create transaction.

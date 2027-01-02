@@ -348,6 +348,26 @@ class ReviewEventTests(unittest.TestCase):
         self.assertEqual(self.events.process(self.cfg), [])
         self.assertEqual(len(self.kb.list_comments(None, first["task_id"])), 1)
 
+    def test_note_after_started_done_or_hold_shared_card_gets_fresh_card(self) -> None:
+        for status, title in (("running", "Cut"), ("done", "Cut"), ("ready", "OWNER HOLD: Cut")):
+            with self.subTest(status=status, title=title):
+                self.setUp()
+                self.review("feedback", "First note", time_s=12)
+                (first,) = self.events.process(self.cfg)
+                self.kb.tasks[first["task_id"]].status = status
+                self.kb.tasks[first["task_id"]].title = title
+                self.review("feedback", "Second note", time_s=34)
+                (second,) = self.events.process(self.cfg)
+                self.assertEqual(second["action"], "created")
+                self.assertNotEqual(second["task_id"], first["task_id"])
+                self.assertEqual(len(self.kb.tasks), 2)
+                self.assertIn("Second note", self.kb.tasks[second["task_id"]].body)
+                # A third note appends to the fresh (eligible) card, not a third card.
+                self.review("feedback", "Third note", time_s=40)
+                (third,) = self.events.process(self.cfg)
+                self.assertEqual(third["task_id"], second["task_id"])
+                self.assertEqual(len(self.kb.tasks), 2)
+
     def publisher(self, reason: str, title: str = "Cut", status: str = "scheduled", cfg=None) -> str:
         self.kb.card("t_pub", status, title=title)
         self.kb.reasons["t_pub"] = reason
