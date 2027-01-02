@@ -39,7 +39,7 @@ afterEach(async () => {
 })
 const settle = () => act(async () => void (await new Promise((resolve) => setTimeout(resolve, 20))))
 
-async function mount({ size, authRequired = false, answer, sdk = {}, globals = {} } = {}) {
+async function mount({ size, authRequired = false, answer, sdk = {}, globals = {}, phone = false } = {}) {
   const calls = []
   const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data, blob: async () => new Blob(['x']) })
   const authedFetch = async (url, init = {}) => {
@@ -51,7 +51,7 @@ async function mount({ size, authRequired = false, answer, sdk = {}, globals = {
   }
   const pages = {}
   const host = {
-    location: { search: '' }, matchMedia: () => ({ matches: false }), screen: { width: 1440, height: 900 }, __HERMES_AUTH_REQUIRED__: authRequired,
+    location: { search: '' }, matchMedia: () => ({ matches: phone }), screen: { width: phone ? 390 : 1440, height: phone ? 844 : 900, orientation: { lock: (mode) => (globals.__locks?.push(mode), Promise.resolve()) } }, __HERMES_AUTH_REQUIRED__: authRequired,
     __HERMES_PLUGIN_SDK__: { React, hooks: {}, components: {}, authedFetch, ...sdk },
     __HERMES_PLUGINS__: { register: (id, component) => { pages[id] = component } },
   }
@@ -315,6 +315,9 @@ test('a review that finishes saving late leaves the next asset alone', async () 
   await settle()
   assert.equal(page.$('textarea').value, 'about the second')
   assert.match(page.calls.filter((call) => call.url.includes('/reviews?')).at(-1).url, /ep1b/)
+  // The late save must still release the page-wide saving flag.
+  assert.equal(page.button('Send Feedback').disabled, false)
+  assert.equal(page.button('Approve').disabled, false)
 })
 
 test('a steady stream of events still refreshes, and a reconnect catches up', async () => {
@@ -675,6 +678,15 @@ test('the Closed filter works on the Projects grid and the Published badge is sh
   assert.deepEqual(page.cards().map((item) => item.textContent.slice(0, 3)), ['EP1'])
 })
 
+test('dashboard phones do not force playsInline and landscape locks retry on metadata', () => {
+  assert.doesNotMatch(SOURCE, /playsInline: true/)
+  assert.equal((SOURCE.match(/playsInline: !\(isPhone\(\) && !document\.documentElement\.requestFullscreen\)/g) || []).length, 2)
+  assert.match(SOURCE, /onLoadedMetadata: \(ev\) => \{ lockLandscapeIfWide\(ev\.currentTarget\)/)
+  // A lock only fires for the video that owns fullscreen, not inline play
+  // or a different video's fullscreen session.
+  assert.match(SOURCE, /document\.fullscreenElement === video && video\.videoWidth > video\.videoHeight/)
+})
+
 test('dashboard closure lands on the latest cut, not an older or unreviewed sibling', async () => {
   const page = await mount({ answer: (url) => (url.includes('/snapshot') ? [closedSnapshot()] : null) })
   // Open the closed episode then the published asset.
@@ -692,4 +704,61 @@ test('dashboard closure lands on the latest cut, not an older or unreviewed sibl
   await page.click(oldRev)
   assert.equal(badge().getAttribute('data-decision'), 'feedback')
   assert.match(badge().textContent, /Feedback/)
+})
+
+test('a saved review appears in history even when the snapshot refresh after it fails', async () => {
+  let snapshotDown = false
+  let saved = false
+  const row = { id: 9, reviewer: 'ian', decision: 'feedback', note: 'just saved', time_s: null, created_utc: '' }
+  const page = await mount({
+    answer: (url, init) => {
+      if (init.method === 'POST') { saved = true; return [{}] }
+      if (snapshotDown && url.includes('/snapshot')) return [{ detail: 'down' }, 503]
+      if (url.includes('/reviews?')) return [saved ? [row] : []]
+      return null
+    },
+  })
+  await page.openAsset('EP1')
+  await page.type(page.$('textarea'), 'just saved')
+  snapshotDown = true
+  await page.click(page.button('Send Feedback'))
+  await settle()
+  assert.match(page.container.textContent, /just saved/)
+})
+
+test('an older history answer for the same revision list does not overwrite the newer one', async () => {
+  let releaseFirst
+  const first = new Promise((resolve) => { releaseFirst = resolve })
+  let count = 0
+  const row = (text) => ({ id: 1, reviewer: 'x', decision: 'feedback', note: text, time_s: null, created_utc: '' })
+  const page = await mount({
+    answer: (url) => {
+      if (!url.includes('/reviews?')) return null
+      count += 1
+      return count === 1 ? first.then(() => [[row('stale first')]]) : [[row('fresh second')]]
+    },
+  })
+  await page.openAsset('EP1')
+  // Poll triggers a second loadReviews for the same revision list.
+  await poll()
+  assert.match(page.container.textContent, /fresh second/)
+  releaseFirst()
+  await settle()
+  assert.match(page.container.textContent, /fresh second/)
+  assert.doesNotMatch(page.container.textContent, /stale first/)
+})
+
+test('landscape lock fires on a phone but not on a non-phone layout', async (t) => {
+  for (const phone of [true, false]) {
+    const locks = []
+    const page = await mount({ phone, globals: { __locks: locks } })
+    await page.openAsset('EP1')
+    const video = page.$('video')
+    assert.ok(video)
+    Object.defineProperties(video, { videoWidth: { value: 1920, configurable: true }, videoHeight: { value: 1080, configurable: true } })
+    Object.defineProperty(window.document, 'fullscreenElement', { configurable: true, value: video })
+    await act(async () => void video.dispatchEvent(new window.Event('loadedmetadata')))
+    assert.deepEqual(locks, phone ? ['landscape'] : [])
+    delete window.document.fullscreenElement
+  }
 })

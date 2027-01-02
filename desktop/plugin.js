@@ -642,6 +642,7 @@ const SR_CSS = String.raw`
 .sr-center{z-index:15}
 @container (max-width:520px){.sr-chrome{padding-top:1.5rem}}
 .sr-ctrl{flex-shrink:0;touch-action:manipulation}
+.sr-ctrl-row{flex-wrap:wrap}.sr-ctrl-row>div{min-width:0}
 .sr-speed{max-height:min(15rem,45dvh);overflow-y:auto}
 @container (max-width:520px){.sr-wide-only{display:none!important}.sr-speed{max-height:9rem}}
 
@@ -1094,6 +1095,14 @@ function ScreeningVideoPlayer({
     containerRef.current?.focus?.({ preventScroll: true })
   }, [])
 
+  const lockLandscapeIfWide = useCallback((el) => {
+    // Only once fullscreen is actually on: locking before then is refused,
+    // and onLoadedMetadata is the retry for metadata arriving too late.
+    if (isPhone() && el && el.videoWidth > el.videoHeight && document.fullscreenElement === containerRef.current) {
+      window.screen?.orientation?.lock?.('landscape')?.catch?.(() => {})
+    }
+  }, [])
+
   const enterFullscreen = useCallback(() => {
     const hostEl = containerRef.current
     const el = mediaRef.current
@@ -1101,17 +1110,17 @@ function ScreeningVideoPlayer({
     if (hostEl.requestFullscreen) {
       Promise.resolve(hostEl.requestFullscreen())
         .then(() => {
-          // Landscape footage fills a phone only when the screen turns with it.
-          if (isPhone() && el && el.videoWidth > el.videoHeight) {
-            return window.screen?.orientation?.lock?.('landscape')
-          }
-          return undefined
+          // Re-read the media: a switch made while the promise was pending
+          // must not lock for the previous video. lockLandscapeIfWide also
+          // requires this container to own fullscreen.
+          lockLandscapeIfWide(mediaRef.current)
         })
         .catch(() => {
           if (document.fullscreenElement !== hostEl) setPseudoFullscreen(true)
         })
     } else if (el?.webkitEnterFullscreen) {
       // iPhone Safari: only the video element itself can go fullscreen.
+      // UNTESTED in real WebKit — no WebKit runner in CI; stubbed only.
       try {
         el.webkitEnterFullscreen()
       } catch {
@@ -1120,7 +1129,7 @@ function ScreeningVideoPlayer({
     } else {
       setPseudoFullscreen(true)
     }
-  }, [mediaRef])
+  }, [mediaRef, lockLandscapeIfWide])
 
   const toggleFullscreen = useCallback(() => {
     if (pseudoFullscreen) setPseudoFullscreen(false)
@@ -1481,6 +1490,8 @@ function ScreeningVideoPlayer({
               if (el.videoWidth && el.videoHeight) {
                 setResolution(`${el.videoWidth}×${el.videoHeight}`)
                 setRatio(el.videoWidth / el.videoHeight)
+                // Fullscreen may have started before the size was known; retry the lock now.
+                lockLandscapeIfWide(el)
               }
               const resume = pendingResumeRef.current
               pendingResumeRef.current = null
@@ -1712,9 +1723,9 @@ function ScreeningVideoPlayer({
                 ],
               }),
 
-              // Controls row
+              // Controls row: wraps so the fullscreen button stays reachable in a narrow pane.
               jsxs('div', {
-                className: 'flex items-center justify-between gap-2 text-white',
+                className: 'sr-ctrl-row flex flex-wrap items-center justify-between gap-2 text-white',
                 children: [
                   // Left cluster
                   jsxs('div', {
@@ -3748,7 +3759,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
       haptic('success')
       draft.saved(draftKey, { note: body.note, stamp: body.time_s })
       if (draft.isOpen(draftKey)) setFormError('')
-      setSavedKey(draftKey)
+      if (draft.isOpen(draftKey)) setSavedKey(draftKey)
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')
       queryClient.invalidateQueries({ queryKey: ['plugin', PLUGIN_ID, 'timeline'] })
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })
@@ -4213,7 +4224,9 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
 
   const videoIdsParam = useMemo(() => revisions.map((r) => r.id).join(','), [revisions])
   const { data: reviewRows = [] } = useQuery({
-    queryKey: REVIEWS_KEY(asset.asset_id),
+    // Include the revision set: keying by asset alone reuses history
+    // fetched for a different set of revisions.
+    queryKey: [...REVIEWS_KEY(asset.asset_id), videoIdsParam],
     queryFn: () => api(`/reviews?videos=${encodeURIComponent(videoIdsParam)}&limit=100`),
     enabled: Boolean(videoIdsParam),
     staleTime: 5_000,
@@ -4234,7 +4247,7 @@ function AssetReviewViewer({ episode, asset, allAssets, defaultReviewer, onBack,
       notifyFollowUp(_data)
       draft.saved(draftKey, { note: body.note, stamp: body.time_s })
       if (draft.isOpen(draftKey)) setFormError('')
-      setSavedKey(draftKey)
+      if (draft.isOpen(draftKey)) setSavedKey(draftKey)
       _ctx?.storage?.set('reviewer', reviewer.trim() || 'owner')
       queryClient.invalidateQueries({ queryKey: REVIEWS_KEY(assetId) })
       queryClient.invalidateQueries({ queryKey: QUERY_KEY })

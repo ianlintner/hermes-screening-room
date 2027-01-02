@@ -98,6 +98,16 @@ const sdkShim = `
   // One canned answer per query family; a test sets the ones it needs.
   export const useQuery = ({ queryKey }) => {
     const family = queryKey[2];
+    // Cache reviews by full key (incl. revision set) like the real client:
+    // a new key fetches fresh, an old key returns its cached rows.
+    if (family === 'reviews') {
+      const cache = globalThis.__sr.reviewCache ??= new Map();
+      const key = JSON.stringify(queryKey);
+      if (!cache.has(key)) cache.set(key, globalThis.__sr.reviews);
+      const data = cache.get(key);
+      if (globalThis.__sr.loading === family) return { data: undefined, isLoading: true, isFetching: true, isError: false, refetch: () => {} };
+      return { data, isLoading: false, isFetching: false, isError: globalThis.__sr.failing === family, refetch: () => {} };
+    }
     const timeline = globalThis.__sr.timeline;
     const data = family === 'timeline' ? (typeof timeline === 'function' ? timeline(queryKey) : timeline)
       : family === 'snapshot' && globalThis.__sr.snapshot ? globalThis.__sr.snapshot

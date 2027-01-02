@@ -429,7 +429,7 @@
       "div",
       { className: "hsr-media-stage", "data-media": rev.media_type },
       rev.media_type === "video"
-        ? e("video", Object.assign(common, { playsInline: !(isPhone() && !document.documentElement.requestFullscreen), onPlay: playFullscreen, onLoadedMetadata: props.onReady }))
+        ? e("video", Object.assign(common, { playsInline: !(isPhone() && !document.documentElement.requestFullscreen), onPlay: playFullscreen, onLoadedMetadata: (ev) => { lockLandscapeIfWide(ev.currentTarget); if (props.onReady) props.onReady(ev); } }))
         : rev.media_type === "audio"
           ? e("audio", Object.assign(common, { onLoadedMetadata: props.onReady }))
           : e("img", { src: media.url, alt: rev.title || rev.filename })
@@ -868,9 +868,10 @@
                         ref: mediaRef,
                         className: "hsr-tl-video",
                         onPlay: playFullscreen,
+                        onLoadedMetadata: (ev) => lockLandscapeIfWide(ev.currentTarget),
                         src: mediaUrl,
                         controls: true,
-                        playsInline: true,
+                        playsInline: !(isPhone() && !document.documentElement.requestFullscreen),
                         preload: "metadata",
                       })
                     : e(
@@ -1010,6 +1011,18 @@
     Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches) &&
     Math.min(window.screen.width, window.screen.height) <= 600;
 
+  // Lock only once fullscreen is on; onLoadedMetadata retries it when the
+  // size was not known yet when fullscreen started. Real WebKit/iOS Safari
+  // behaviour is UNTESTED — no WebKit runner is available in CI; the
+  // webkitEnterFullscreen path is exercised only against stubs.
+  function lockLandscapeIfWide(video) {
+    // Only the video that currently owns fullscreen may lock: inline play,
+    // non-phone layouts, and a different video's fullscreen must not.
+    if (isPhone() && video && document.fullscreenElement === video && video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
+      try { const p = window.screen.orientation.lock("landscape"); if (p && p.catch) p.catch(() => {}); } catch {}
+    }
+  }
+
   // Phones play video fullscreen; iPhone Safari only offers the webkit video call.
   function playFullscreen(ev) {
     const video = ev.currentTarget;
@@ -1017,11 +1030,7 @@
     try {
       if (video.requestFullscreen) {
         Promise.resolve(video.requestFullscreen())
-          .then(() => {
-            if (video.videoWidth > video.videoHeight && window.screen.orientation && window.screen.orientation.lock) {
-              return window.screen.orientation.lock("landscape");
-            }
-          })
+          .then(() => lockLandscapeIfWide(video))
           .catch(() => {});
       } else if (video.webkitEnterFullscreen) {
         video.webkitEnterFullscreen();
@@ -1045,12 +1054,19 @@
     const [reviews, setReviews] = useState([]);
     const [reviewer, setReviewer] = useState("owner");
     const [saving, setSaving] = useState(false);
+    // Pending work is tracked by operation, not by the draft on screen:
+    // leaving the form while a save runs must still release the flag.
+    const pendingOps = useRef(new Set());
+    const opSeqRef = useRef(0);
+    const beginOp = () => { const id = ++opSeqRef.current; pendingOps.current.add(id); setSaving(true); return id; };
+    const endOp = (id) => { pendingOps.current.delete(id); setSaving(pendingOps.current.size > 0); };
     const [formErr, setFormErr] = useState("");
     const [refreshKey, setRefreshKey] = useState(0);
     const mediaRef = useRef(null);
     const reviewerTouched = useRef(false);
     const reviewsFor = useRef(null);
     const pendingJump = useRef(null); // { key, time }: a history stamp on a file still loading
+    const activeAssetRef = useRef(null);
     // The file the review form is about: { id, file }.
     const [subject, setSubject] = useState(null);
 
@@ -1149,6 +1165,7 @@
       }
       return allAssets.find((a) => a.asset_id === selectedAssetId) || null;
     }, [activeEpisode, allAssets, selectedAssetId]);
+    activeAssetRef.current = activeAsset;
 
     const activeRev = useMemo(() => {
       if (!activeAsset) return null;
@@ -1160,22 +1177,24 @@
       return revs[0] || null;
     }, [activeAsset, selectedVideoId]);
 
+    const reviewsSeq = useRef(0);
+    const wantedFor = (asset) => asset ? asset.asset_id + "|" + (asset.revisions || []).map((r) => r.id).join(",") : null;
     const loadReviews = useCallback(async (asset) => {
-      const wanted = asset ? asset.asset_id : null;
+      const seq = ++reviewsSeq.current;
+      const wanted = wantedFor(asset);
       if (reviewsFor.current !== wanted) setReviews([]);
       reviewsFor.current = wanted;
       if (!asset || !asset.revisions || !asset.revisions.length) {
-        setReviews([]);
+        if (seq === reviewsSeq.current) setReviews([]);
         return;
       }
       const ids = asset.revisions.map((r) => r.id).join(",");
       try {
         const rows = await apiFetch("/reviews?videos=" + encodeURIComponent(ids) + "&limit=100");
-        // A slow answer for the asset just left must not replace this one's history.
-        if (reviewsFor.current === wanted) setReviews(Array.isArray(rows) ? rows : []);
-      } catch {
-        // Keep this asset's history; the next refresh tries again.
-      }
+        // Superseded by a newer request (even for the same revision list):
+        // only the latest request identity may apply its answer.
+        if (seq === reviewsSeq.current && reviewsFor.current === wanted) setReviews(Array.isArray(rows) ? rows : []);
+      } catch {}
     }, []);
 
     useEffect(() => {
@@ -1230,7 +1249,7 @@
         setFormErr("Feedback requires a note.");
         return;
       }
-      setSaving(true);
+      const op = beginOp();
       setFormErr("");
       try {
         await apiFetch("/reviews", {
@@ -1248,14 +1267,15 @@
         });
         draft.saved(sent.key, sent);
         await loadSnapshot();
-        // Moved on while it was saving: the history on screen belongs to another asset.
-        if (reviewsFor.current === reviewed.asset_id) await loadReviews(reviewed);
+        // Snapshot refresh may fail (it swallows errors), so reload history
+        // directly for the asset currently on screen, not the captured one.
+        if (activeAssetRef.current) loadReviews(activeAssetRef.current);
       } catch (err) {
         const message = String((err && err.message) || err);
         if (stillHere()) setFormErr(message);
         else setError("The review of " + reviewed.title + " was not saved: " + message);
       } finally {
-        setSaving(false);
+        endOp(op);
       }
     }
 
@@ -1267,7 +1287,7 @@
       }
       const decided = activeEpisode;
       const sent = { key: draft.key, note: note.trim(), stamp: null };
-      setSaving(true);
+      const op = beginOp();
       setFormErr("");
       try {
         await apiFetch("/episode-reviews", {
@@ -1288,12 +1308,12 @@
         if (draft.isOpen(sent.key)) setFormErr(message);
         else setError("The decision on " + decided.title + " was not saved: " + message);
       } finally {
-        setSaving(false);
+        endOp(op);
       }
     }
 
     async function triggerSync() {
-      setSaving(true);
+      const op = beginOp();
       try {
         const result = await apiFetch("/sync-kanban", { method: "POST", body: {} });
         await loadSnapshot();
@@ -1302,7 +1322,7 @@
       } catch (err) {
         setError(String((err && err.message) || err));
       } finally {
-        setSaving(false);
+        endOp(op);
       }
     }
 
