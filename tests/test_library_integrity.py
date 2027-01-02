@@ -10,8 +10,10 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -327,11 +329,107 @@ class PublishTests(_LibraryCell):
         with mock.patch("fcntl.flock", side_effect=OSError("not supported")):
             self.test_publishing_at_once_loses_no_file_and_no_entry()
             before = sorted(p.name for p in self.assets.iterdir())
-            (self.assets / publisher.LOCK_NAME).touch()
+            (self.assets / publisher.LOCK_NAME).write_text(json.dumps({"pid": os.getpid(), "token": "live"}))
             with mock.patch.object(publisher, "LOCK_WAIT_S", 0.1), self.assertRaisesRegex(RuntimeError, "delete that file"):
                 self.publish(self.media("late.mp4", 5.0), asset_slug="late", title="Late")
+            self.assertEqual(
+                json.loads((self.assets / publisher.LOCK_NAME).read_text())["token"], "live"
+            )
             (self.assets / publisher.LOCK_NAME).unlink()
             self.assertEqual(sorted(p.name for p in self.assets.iterdir()), before)
+
+    def test_a_lock_file_left_by_a_dead_publisher_is_recovered(self) -> None:
+        from screening_room import publisher
+
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.assets.mkdir(parents=True, exist_ok=True)
+        with mock.patch("fcntl.flock", side_effect=OSError("not supported")):
+            (self.assets / publisher.LOCK_NAME).write_text(
+                json.dumps({"pid": dead.pid, "token": "crashed"})
+            )
+            result = self.publish(self.media("revived.mp4", 5.0), asset_slug="revived", title="Revived")
+            self.assertNotIn(publisher.LOCK_NAME, [p.name for p in self.assets.iterdir()])
+            self.assertNotIn(publisher.RECLAIM_NAME, [p.name for p in self.assets.iterdir()])
+            self.assertEqual(result["revision"], "v1")
+
+    def test_recovering_a_stale_lock_never_lets_two_publishers_in(self) -> None:
+        from screening_room import publisher
+
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.assets.mkdir(parents=True, exist_ok=True)
+        lock = self.assets / publisher.LOCK_NAME
+        lock.write_text(json.dumps({"pid": dead.pid, "token": "crashed"}))
+        inside: list[int] = []
+        current = 0
+        peak = 0
+        counter = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        def worker() -> None:
+            nonlocal current, peak
+            barrier.wait()
+            with publisher._one_at_a_time(self.assets):
+                inside.append(1)
+                with counter:
+                    current += 1
+                    peak = max(peak, current)
+                time.sleep(0.02)
+                with counter:
+                    current -= 1
+
+        with mock.patch("fcntl.flock", side_effect=OSError("not supported")):
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(lambda _: worker(), range(8)))
+        self.assertEqual(len(inside), 8)
+        self.assertEqual(peak, 1, "two publishers overlapped inside the fallback lock")
+        self.assertFalse(lock.exists())
+        self.assertFalse((self.assets / publisher.RECLAIM_NAME).exists())
+
+    def test_dead_reclaim_claim_also_never_lets_two_publishers_in(self) -> None:
+        from screening_room import publisher
+
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.assets.mkdir(parents=True, exist_ok=True)
+        (self.assets / publisher.LOCK_NAME).write_text(json.dumps({"pid": dead.pid, "token": "crashed"}))
+        (self.assets / publisher.RECLAIM_NAME).write_text(f"{dead.pid} deadclaim\n")
+        current = peak = 0
+        counter = threading.Lock()
+        barrier = threading.Barrier(8)
+        inside: list[int] = []
+
+        def worker() -> None:
+            nonlocal current, peak
+            barrier.wait()
+            with publisher._one_at_a_time(self.assets):
+                inside.append(1)
+                with counter:
+                    current += 1
+                    peak = max(peak, current)
+                time.sleep(0.02)
+                with counter:
+                    current -= 1
+
+        with mock.patch("fcntl.flock", side_effect=OSError("not supported")):
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(lambda _: worker(), range(8)))
+        self.assertEqual(len(inside), 8)
+        self.assertEqual(peak, 1)
+        self.assertEqual([p.name for p in self.assets.iterdir() if p.name.startswith(".")], [])
+
+    def test_create_populated_falls_back_when_hard_links_unsupported(self) -> None:
+        from screening_room import publisher
+
+        target = self.assets / "x.lock"
+        self.assets.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(os, "link", side_effect=PermissionError(1, "EPERM")):
+            self.assertTrue(publisher._create_populated(target, "payload\n"))
+        self.assertEqual(target.read_text(), "payload\n")
+        with mock.patch.object(os, "link", side_effect=FileExistsError(17, "exists")):
+            self.assertFalse(publisher._create_populated(target, "other\n"))
+        self.assertEqual(target.read_text(), "payload\n")
 
     def test_publishing_at_once_loses_no_file_and_no_entry(self) -> None:
         sources = [self.media(f"s{i}.mp4", 5.0 + i) for i in range(12)]
@@ -360,19 +458,19 @@ class PublishTests(_LibraryCell):
 class CheckedReadTests(_LibraryCell):
     @unittest.skipUnless(hasattr(os, "mkfifo"), "needs named pipes")
     def test_a_pipe_is_refused_without_waiting_for_a_writer(self) -> None:
-        from screening_room import kanban_sync, mediaprobe
+        from screening_room import kanban_sync
 
         root = self.cfg.library_root
         for name in ("pipe.json", "pipe.mp4"):
             os.mkfifo(root / name)
         done: list = []
         worker = threading.Thread(daemon=True, target=lambda: done.extend([
-            kanban_sync.read_safe_json(root / "pipe.json", root), mediaprobe.probe_media(root / "pipe.mp4"),
+            kanban_sync.read_safe_json(root / "pipe.json", root),
             kanban_sync.open_contained(root / "pipe.mp4", root),
         ]))
         worker.start()
         worker.join(5)
-        self.assertEqual(done, [{}, {}, None])
+        self.assertEqual(done, [{}, None])
 
     def test_a_folder_swapped_for_a_link_is_not_followed(self) -> None:
         from screening_room import kanban_sync

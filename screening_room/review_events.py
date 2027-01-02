@@ -302,6 +302,138 @@ def _key(cfg: Any, table: str, row: dict[str, Any]) -> str:
     return f"{table}:{row['id']}"
 
 
+def _note_card_key(cfg: Any, table: str, row: dict[str, Any], board: str) -> str:
+    """The shared follow-up card key for timeline notes on one revision.
+
+    A note saved from the timeline is a review row with note text; its
+    timecode is optional (the playhead may be at zero or unset). Several of
+    them on the same cut revision must be collected on one card, not one card
+    per keystroke; a different revision (another video id or another version)
+    is a different subject and gets its own card. Rows without note text are
+    plain verdicts and keep their own per-verdict card.
+    """
+    if table != "reviews" or str(row.get("decision") or "") != "feedback" or not str(row.get("note") or "").strip():
+        return ""
+    video_id = str(row.get("video_id") or "").strip()
+    version = str(row.get("version") or "").strip()
+    if not video_id or not version:
+        return ""
+    return f"screening:{_namespace(cfg)}:{board}:notes:{video_id}:{version}"
+
+
+def _card_by_key(conn: Any, kb: Any, key: str) -> str:
+    """Find an eligible shared-note card carrying this key.
+
+    Only an untouched, unassigned-to-work card (todo/ready) and never an
+    OWNER HOLD card may collect more notes; started/completed/archived
+    cards are left alone and a fresh card is opened instead.
+    """
+    def eligible(status: Any, title: Any) -> bool:
+        return str(status or "").lower() in ("todo", "ready") and "owner hold" not in str(title or "").lower()
+
+    if callable(getattr(conn, "execute", None)):
+        try:
+            row = conn.execute(
+                "SELECT id, status, title FROM tasks WHERE idempotency_key = ? "
+                "ORDER BY created_at DESC LIMIT 10", (key,),
+            ).fetchone()
+            # fetchone may miss eligible rows behind ineligible ones; scan via fetchall when available
+            rows = [row] if row is not None else []
+            try:
+                rows = list(conn.execute(
+                    "SELECT id, status, title FROM tasks WHERE idempotency_key = ? "
+                    "ORDER BY created_at DESC LIMIT 10", (key,),
+                ).fetchall())
+            except Exception:
+                pass
+            for r in rows:
+                try:
+                    if eligible(r["status"], r["title"]):
+                        return str(r["id"])
+                except Exception:
+                    continue
+            return ""
+        except Exception:
+            return ""
+    for task in getattr(kb, "tasks", {}).values():
+        if str(getattr(task, "idempotency_key", "") or "") == key and eligible(
+            getattr(task, "status", ""), getattr(task, "title", "")
+        ):
+            return str(getattr(task, "id", "") or "")
+    return ""
+
+
+def _latest_card_by_key(conn: Any, kb: Any, key: str) -> str:
+    """Newest card (any status) carrying *key*, or ''."""
+    if callable(getattr(conn, "execute", None)):
+        try:
+            row = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ? "
+                "ORDER BY created_at DESC LIMIT 1", (key,),
+            ).fetchone()
+            if row is not None:
+                return str(row[0] if not isinstance(row, dict) else row["id"])
+        except Exception:
+            return ""
+    best = ""
+    best_rank = None
+    for task in getattr(kb, "tasks", {}).values():
+        if str(getattr(task, "idempotency_key", "") or "") == key:
+            try:
+                rank = float(getattr(task, "created_at", 0) or 0)
+            except (TypeError, ValueError):
+                rank = 0.0
+            if best_rank is None or rank >= best_rank:
+                best, best_rank = str(getattr(task, "id", "") or ""), rank
+    return best
+
+
+def _shared_card_target(conn: Any, kb: Any, note_key: str) -> tuple[str, str]:
+    """(existing eligible card id, key to create with).
+
+    If a card with the shared key exists but is ineligible (started, done,
+    OWNER HOLD, ...), a fresh card needs a distinct, replay-stable key:
+    reusing the shared key would make the host return the old card and
+    strand the note. The key is derived from the *latest ineligible* card
+    for the current key and the walk repeats, so a fresh card that itself
+    later becomes ineligible chains to a second-generation key
+    (``...:after:<first>:after:<second>``) instead of collapsing back onto
+    the same fresh key and deduping into the ineligible card.
+    """
+    candidate = note_key
+    while True:
+        existing = _card_by_key(conn, kb, candidate)
+        if existing:
+            return existing, candidate
+        latest = _latest_card_by_key(conn, kb, candidate)
+        if not latest:
+            return "", candidate
+        candidate = f"{candidate}:after:{latest}"
+
+
+def _has_notice(comments: Any, notice: str) -> bool:
+    """Notice completion is recorded as an exact comment body by AUTHOR. """
+    try:
+        return any(getattr(c, "author", None) == AUTHOR and str(getattr(c, "body", "") or "") == notice for c in comments)
+    except Exception:
+        return False
+
+
+def _has_own_line(comments: Any, marker: str) -> bool:
+    """True only if *marker* is a whole line of an AUTHOR comment.
+
+    Substring matching would confuse dispatcher metadata with the same
+    text quoted inside a reviewer note.
+    """
+    try:
+        return any(
+            getattr(c, "author", None) == AUTHOR and marker in str(getattr(c, "body", "") or "").splitlines()
+            for c in comments
+        )
+    except Exception:
+        return False
+
+
 def _remember(state: dict[str, Any], key: str, action: dict[str, Any] | None) -> None:
     """Persist a verdict's outcome forever; never re-emit an action on replay.
 
@@ -386,7 +518,7 @@ def process(cfg: Any) -> list[dict[str, Any]]:
                     # twice; only a not-yet-reported action may be returned.
                     handled = state.get("handled") if isinstance(state.get("handled"), dict) else {}
                     action = handled.get(key) if isinstance(handled.get(key), dict) else None
-                    if action and action.get("action") in ("created", "resumed"):
+                    if action and action.get("action") in ("created", "commented", "resumed"):
                         stale = False
                         if action.get("action") == "resumed" and action.get("task_id"):
                             # A replayed resume is only news while the card is
@@ -503,7 +635,7 @@ def _reconcile_waits(
         latest_key: str | None = None
         latest_row: dict[str, Any] | None = None
         for key, action in handled.items():
-            if not isinstance(action, dict) or action.get("action") != "created":
+            if not isinstance(action, dict) or action.get("action") not in ("created", "commented"):
                 continue
             if action.get("table") != "reviews" or action.get("board") != board:
                 continue
@@ -690,6 +822,19 @@ def _waits_for(kb: Any, conn: Any, task: Any, video_id: str) -> bool:
         detail == expected
         or (detail == legacy and payload.get("scheduled_until") is None)
     ) and "owner hold" not in str(task.title).lower()
+
+
+def _commit_pending(conn: Any) -> None:
+    """Make board writes durable before the review cursor advances.
+
+    Host ``kanban_db`` helpers commit their own write transactions, but
+    compatible connectors may leave a plain INSERT open under Python's
+    default sqlite isolation. Closing such a connection rolls the write back;
+    since ``process`` advances the cursor immediately after ``_handle``, that
+    would silently lose a comment with no retry.
+    """
+    if conn is not None and callable(getattr(conn, "commit", None)) and getattr(conn, "in_transaction", False):
+        conn.commit()
 
 
 def _comment_in_txn(conn: Any, kb: Any, task_id: str, body: str) -> None:
@@ -1009,6 +1154,7 @@ def _retry_subscriptions(cfg: Any, state: dict[str, Any], context: dict[str, Any
                     bookkeeping.pop(task_id, None)  # card is gone; nothing to notify
                     continue
                 if _ensure_subscription(cfg, conn, task_id, origin):
+                    _commit_pending(conn)
                     bookkeeping.pop(task_id, None)
                 else:
                     entry["tried"] = now
@@ -1017,6 +1163,33 @@ def _retry_subscriptions(cfg: Any, state: dict[str, Any], context: dict[str, Any
             entry["tried"] = now
     if not bookkeeping:
         state.pop("subscriptions", None)
+
+
+def _collect_note_on_shared_card(cfg, conn, kb, *, note_key, table, row, facts, done, gate_id, source_id, origin, context, video_id, board, project_id, episode_id, verdict, label):
+    """Append/create the shared note card for a resumed verdict's note.
+
+    A resume must not strand later notes on a fresh per-verdict card: the
+    note still belongs on the revision's shared card.
+    """
+    existing, create_key = _shared_card_target(conn, kb, note_key)
+    if existing:
+        marker = f"Timeline note ({done['table']}:{done['review_id']}) added to this card."
+        if not _has_own_line(kb.list_comments(conn, existing), marker):
+            kb.add_comment(conn, existing, AUTHOR, f"{facts}\n\n{LIMITS}\n{marker}")
+        _commit_pending(conn)
+        return existing
+    task_id = kb.create_task(
+        conn, title=_safe_text(f"[{episode_id.upper()}] {verdict}: {label}", 200),
+        body=_card_body(table, row, facts, board, project_id, episode_id, gate_id, source_id),
+        assignee=cfg.review_assignee, created_by=AUTHOR, idempotency_key=create_key, board=board,
+        creator_task_id=source_id or None,
+    )
+    if not _ensure_subscription(cfg, conn, task_id, origin):
+        pending_subs = context.setdefault("_pending_subscriptions", [])
+        pending_subs.append({"task_id": task_id, "video_id": video_id, "board": board})
+    _commit_pending(conn)
+    return task_id
+
 
 
 def _handle(
@@ -1086,12 +1259,16 @@ def _handle(
         # anonymous reviews still create a follow-up for human handling.
         if admitted and source is not None and "owner hold" not in source.title.lower():
             comment = f"{facts}\n\n{LIMITS}\n{marker}"
-            said = any(c.author == AUTHOR and marker in c.body for c in kb.list_comments(conn, source.id))
+            said = _has_own_line(kb.list_comments(conn, source.id), marker)
             if said and source.status not in ("blocked", "scheduled"):
                 # A previous run resumed it and stopped before saving the cursor,
                 # but a renamed OWNER HOLD card is never resumed on that basis.
                 live = kb.get_task(conn, source.id)
                 if live is not None and "owner hold" not in str(live.title).lower():
+                    nk = _note_card_key(cfg, table, row, board)
+                    if nk:
+                        _collect_note_on_shared_card(cfg, conn, kb, note_key=nk, table=table, row=row, facts=facts, done=done, gate_id=gate_id, source_id=source_id, origin=origin, context=context, video_id=video_id, board=board, project_id=project_id, episode_id=episode_id, verdict=verdict, label=label)
+                    _commit_pending(conn)
                     return {**done, "task_id": source.id, "action": "resumed"}
             if _waits_for(kb, conn, source, video_id) or (said and source.status in ("blocked", "scheduled")):
                 # The verdict comment and the status change share one
@@ -1115,7 +1292,36 @@ def _handle(
                     if resumed and payload:
                         kb.add_comment(conn, source.id, AUTHOR, payload)
                 if resumed:
+                    nk = _note_card_key(cfg, table, row, board)
+                    if nk:
+                        _collect_note_on_shared_card(cfg, conn, kb, note_key=nk, table=table, row=row, facts=facts, done=done, gate_id=gate_id, source_id=source_id, origin=origin, context=context, video_id=video_id, board=board, project_id=project_id, episode_id=episode_id, verdict=verdict, label=label)
+                    _commit_pending(conn)
                     return {**done, "task_id": source.id, "action": "resumed"}
+
+        note_key = _note_card_key(cfg, table, row, board)
+        card_key = note_key or f"screening:{_namespace(cfg)}:{table}:{row['id']}"
+        existing, create_key = _shared_card_target(conn, kb, card_key) if note_key else ("", card_key)
+        if existing:
+            # Notes on this revision already have a card: append this note there
+            # instead of opening a second one. The marker is per ledger row, so a
+            # replay cannot add the same note twice.
+            note_marker = f"Timeline note ({key}) added to this card."
+            note_body = f"{facts}\n\n{LIMITS}\n{note_marker}"
+            if not _has_own_line(kb.list_comments(conn, existing), note_marker):
+                kb.add_comment(conn, existing, AUTHOR, note_body)
+            if not _ensure_subscription(cfg, conn, existing, origin):
+                pending_subs = context.setdefault("_pending_subscriptions", [])
+                if not any(q.get("task_id") == existing for q in pending_subs):
+                    pending_subs.append({"task_id": existing, "video_id": video_id, "board": board})
+            for other in {gate_id, source_id} - {"", existing}:
+                target = kb.get_task(conn, other)
+                if target is None:
+                    continue
+                notice = f"{facts}\n{LIMITS}\nFollow-up card: {existing}\nThis is a record of a verdict, not a publish order."
+                if not _has_notice(kb.list_comments(conn, other), notice):
+                    kb.add_comment(conn, other, AUTHOR, notice)
+            _commit_pending(conn)
+            return {**done, "task_id": existing, "action": "commented"}
 
         task_id = kb.create_task(
             conn,
@@ -1125,7 +1331,7 @@ def _handle(
             created_by=AUTHOR,
             # Namespaced so two ledgers cannot reuse a card; the legacy key is
             # still checked by the host when it deduplicates submissions.
-            idempotency_key=f"screening:{_namespace(cfg)}:{table}:{row['id']}",
+            idempotency_key=create_key,
             board=board,
             # Inherit the publisher card's durable session and notification
             # subscriptions inside the host's create transaction.
@@ -1141,8 +1347,13 @@ def _handle(
             if target is None:
                 continue
             notice = f"{facts}\n{LIMITS}\nFollow-up card: {task_id}\nThis is a record of a verdict, not a publish order."
-            if not any(c.author == AUTHOR and notice in c.body for c in kb.list_comments(conn, other)):
+            if not _has_notice(kb.list_comments(conn, other), notice):
                 kb.add_comment(conn, other, AUTHOR, notice)
+        # The card, gate/source notices and subscription are board writes; on a
+        # connector that leaves INSERTs uncommitted they would all be rolled
+        # back when the connection closes, while process() has already
+        # advanced the cursor. Persist them before returning the action.
+        _commit_pending(conn)
     return {**done, "task_id": task_id, "action": "created"}
 
 
@@ -1207,7 +1418,7 @@ def _card_body(
         "",
         "This card records a review. It grants no release authority.",
         "For a human owner:",
-        f"1. Confirm this is still the latest verdict with {latest}.",
+        f"1. Read ALL notes on this revision (every comment on this card and {latest}); do not rely on the latest verdict alone.",
         "2. Read the episode's cards; if another owner already handled it, say so and complete.",
         "3. Act only within the authority those cards and a person with release authority grant.",
         "",

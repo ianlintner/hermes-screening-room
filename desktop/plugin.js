@@ -4117,7 +4117,7 @@ function TimelineWorkspace({ episode, defaultReviewer, onOpenAsset, onShowAssets
 function notifyFollowUp(review) {
   const followup = review?.followup
   if (!followup) return
-  const verb = followup.action === 'resumed' ? 'resumed' : 'created'
+  const verb = followup.action === 'resumed' ? 'resumed' : followup.action === 'commented' ? 'updated' : 'created'
   host.notify?.({ kind: 'success', message: `Sent to Kanban: ${verb} card ${followup.task_id} on ${followup.board}.` })
 }
 

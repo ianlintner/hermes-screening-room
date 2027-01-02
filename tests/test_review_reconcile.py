@@ -168,13 +168,67 @@ class ReconcileTests(_ReconcileBase):
             )
             conn.commit()
 
-    def make_card(self, task_id: str, title: str = "Cut", status: str = "running"):
+    def make_card(self, task_id: str, title: str = "Cut", status: str = "running", body: str = ""):
         with self.sql_kb.connect_closing() as conn:
             conn.execute(
-                "INSERT INTO tasks (id, title, status, body, assignee) VALUES (?, ?, ?, '', 'media-builder')",
-                (task_id, title, status),
+                "INSERT INTO tasks (id, title, status, body, assignee) VALUES (?, ?, ?, ?, 'media-builder')",
+                (task_id, title, status, body),
             )
             conn.commit()
+
+    def test_followup_card_and_notices_are_committed_before_the_cursor_advances(self) -> None:
+        """Board writes must survive connect_closing for both card paths.
+
+        SqlKanban's create_task and add_comment leave their INSERTs open under
+        sqlite's default isolation. The fake connector's add_comment only
+        appends to a list, so only this SQL-backed connector exposes the bug
+        where process() advances the cursor while the writes roll back.
+        """
+        self.make_card("t_gate", "Gate 1 [ep1]", status="done", body="project: show")
+        self.review("feedback", "first note", time_s=1)
+        (first,) = self.events.process(self.cfg)
+        self.assertEqual(first["action"], "created")
+        # The new card itself, and the "Follow-up card" notice on the gate,
+        # must both be durable before the cursor includes this verdict.
+        self.assertEqual(
+            len(self.sql("SELECT id FROM tasks WHERE id = ?", (first["task_id"],))), 1
+        )
+        gate_notices = self.sql(
+            "SELECT body FROM task_comments WHERE task_id = ?", ("t_gate",)
+        )
+        self.assertTrue(
+            any(f"Follow-up card: {first['task_id']}" in row[0] for row in gate_notices),
+            gate_notices,
+        )
+
+        self.review("feedback", "second note", time_s=2)
+        (second,) = self.events.process(self.cfg)
+        self.assertEqual(second["action"], "commented")
+        self.assertEqual(second["task_id"], first["task_id"])
+        comments = self.sql("SELECT body FROM task_comments WHERE task_id = ?", (first["task_id"],))
+        self.assertTrue(any("second note" in row[0] for row in comments), comments)
+        self.assertEqual(self.events.process(self.cfg), [])
+
+    def test_a_shared_note_action_can_resume_a_late_park(self) -> None:
+        # Notes are feedback verdicts. When a publisher parks after the latest
+        # note was appended to an existing follow-up card, reconcile must use
+        # that note (not an older verdict) to resume the card.
+        self.make_card("t_pub", status="running")
+        self.events.record_origin(self.cfg, self.video_id, board="board", task_id="t_pub")
+        self.review("feedback", "first note", time_s=1)
+        (first,) = self.events.process(self.cfg)
+        self.assertEqual(first["action"], "created")
+        self.review("feedback", "second note", time_s=2)
+        (second,) = self.events.process(self.cfg)
+        self.assertEqual(second["action"], "commented")
+        self.park("t_pub", status="scheduled")
+        (resumed,) = self.events.process(self.cfg)
+        self.assertEqual((resumed["action"], resumed["task_id"]), ("resumed", "t_pub"))
+        bodies = [c["body"] for c in self.sql("SELECT body FROM task_comments WHERE task_id='t_pub'")]
+        resumes = [b for b in bodies if "Resuming this card with the verdict" in b]
+        self.assertTrue(resumes, bodies)
+        self.assertTrue(any("second note" in b for b in resumes), resumes)
+        self.assertEqual(self.sql("SELECT status FROM tasks WHERE id='t_pub'")[0]["status"], "ready")
 
     def test_a_verdict_handled_before_the_park_resumes_on_the_next_tick(self) -> None:
         self.make_card("t_pub", status="running")
@@ -187,9 +241,9 @@ class ReconcileTests(_ReconcileBase):
         (second,) = self.events.process(self.cfg)
         self.assertEqual((second["action"], second["task_id"]), ("resumed", "t_pub"))
         self.assertEqual(self.sql("SELECT status FROM tasks WHERE id='t_pub'")[0]["status"], "ready")
-        body = self.sql("SELECT body FROM task_comments WHERE task_id='t_pub'")[0]["body"]
-        self.assertIn("not a publish order", body)
-        self.assertIn("Resuming this card with the verdict", body)
+        bodies = [c["body"] for c in self.sql("SELECT body FROM task_comments WHERE task_id='t_pub'")]
+        self.assertTrue(any("not a publish order" in body for body in bodies), bodies)
+        self.assertTrue(any("Resuming this card with the verdict" in body for body in bodies), bodies)
         # Reconciles once only.
         self.assertEqual(self.events.process(self.cfg), [])
 
@@ -265,9 +319,11 @@ class ReconcileTests(_ReconcileBase):
         self.assertEqual(
             self.sql("SELECT status FROM tasks WHERE id='t_pub'")[0]["status"], "scheduled"
         )
-        # No comment from the older verdict was replayed onto the card.
+        # No older verdict was replayed as a resume onto the card. The
+        # cross-reference notice from creating a follow-up is expected and is
+        # not a resume instruction.
         comments = self.sql("SELECT body FROM task_comments WHERE task_id='t_pub'")
-        self.assertFalse(any("#1" in (c["body"] or "") for c in comments))
+        self.assertFalse(any("Resuming this card with the verdict" in (c["body"] or "") for c in comments))
 
 
 if __name__ == "__main__":

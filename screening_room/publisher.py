@@ -9,6 +9,7 @@ import re
 import shutil
 import tempfile
 import time
+import uuid
 from typing import Any, Callable, Iterator
 
 from . import catalog, kanban_sync
@@ -27,16 +28,183 @@ def _safe_stem(raw: str) -> str:
 
 LOCK_NAME = ".publish.lock"
 LOCK_WAIT_S = 30.0
+RECLAIM_NAME = ".publish.reclaim"
+LOCK_MAX_BYTES = 4096
+
+
+def _pid_alive(pid: Any) -> bool:
+    """Whether the process recorded in a lock file still exists."""
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    if pid <= 0 or pid > 2**31 - 1:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) is NOT a liveness probe on Windows: CPython routes
+        # it to a console control event or TerminateProcess. Use OpenProcess.
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                # ERROR_ACCESS_DENIED (5): a process owned by another user
+                # still exists; only a real lookup failure means dead.
+                import ctypes as _ct
+                if _ct.get_last_error() == 5:
+                    return True
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except Exception:
+            return True  # cannot determine safely: respect the lock
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+    return True
+
+
+def _read_lock(lock: Path) -> tuple[str, dict[str, Any], tuple[int, int] | None]:
+    """Bounded, no-follow read of a lock file. Returns (raw, owner, identity)."""
+    try:
+        flags = os.O_RDONLY
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            flags |= os.O_NONBLOCK
+        fd = os.open(lock, flags)
+    except OSError:
+        return "", {}, None
+    try:
+        st = os.fstat(fd)
+        import stat as _stat
+
+        if not _stat.S_ISREG(st.st_mode) or st.st_size > LOCK_MAX_BYTES:
+            return "", {}, (st.st_dev, st.st_ino)
+        raw_bytes = b""
+        try:
+            raw_bytes = os.read(fd, LOCK_MAX_BYTES + 1)
+        except OSError:
+            return "", {}, (st.st_dev, st.st_ino)
+        ident = (st.st_dev, st.st_ino)
+        try:
+            raw = raw_bytes[:LOCK_MAX_BYTES].decode("utf-8", "replace")
+        except Exception:
+            return "", {}, ident
+        try:
+            owner = json.loads(raw)
+        except Exception:
+            owner = {}
+        return raw, owner if isinstance(owner, dict) else {}, ident
+    finally:
+        os.close(fd)
+
+
+def _remove_if_identity(path: Path, ident: tuple[int, int] | None) -> bool:
+    """Remove *path* only if it is still the inode *ident*.
+
+    Renaming to a unique quarantine name is atomic: exactly one contender
+    moves the file, and the quarantined file's identity is re-checked
+    before deletion, so a replacement created after the check is never
+    deleted. (stat-then-unlink could delete a replacement.)
+    """
+    if ident is None:
+        return False
+    quarantine = path.with_name(f".{path.name}.stale-{uuid.uuid4().hex}")
+    try:
+        os.rename(path, quarantine)
+    except OSError:
+        return False
+    try:
+        st = os.stat(quarantine)
+        if (st.st_dev, st.st_ino) != ident:
+            try:
+                os.rename(quarantine, path)
+            except OSError:
+                pass
+            return False
+        os.unlink(quarantine)
+        return True
+    except OSError:
+        return False
+
+
+def _unlink_if_identity(path: Path, ident: tuple[int, int] | None) -> bool:
+    return _remove_if_identity(path, ident)
+
+
+def _create_populated(path: Path, payload: str) -> bool:
+    """Atomically create *path* already containing *payload* (no empty window).
+
+    Write a unique temp file, then os.link() it into place: link fails if the
+    destination exists, so no contender can ever observe an empty claim.
+    """
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=".locktmp-", dir=str(path.parent))
+    except OSError:
+        return False
+    try:
+        try:
+            os.write(fd, payload.encode("utf-8"))
+        finally:
+            os.close(fd)
+        if hasattr(os, "link"):
+            try:
+                os.link(tmp, path)
+            except FileExistsError:
+                return False
+            except OSError as exc:
+                # Hard links unsupported on this filesystem (EPERM/ENOTSUP/
+                # EINVAL/EXDEV/...): fall through to the O_EXCL create.
+                import errno as _errno
+                if exc.errno not in (_errno.EPERM, _errno.EACCES, _errno.ENOTSUP,
+                                     _errno.EOPNOTSUPP, _errno.EINVAL, _errno.EXDEV,
+                                     _errno.ENOSYS):
+                    return False
+            else:
+                return True
+        # Fallback where hard links are unavailable: O_EXCL create.
+        try:
+            fd2 = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except OSError:
+            return False
+        try:
+            os.write(fd2, payload.encode("utf-8"))
+        finally:
+            os.close(fd2)
+        return True
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _claim_reclaim(directory: Path) -> tuple[Path, str] | None:
+    """Atomically claim the reclaim role; recover a dead reclaimer's claim."""
+    claim = directory / RECLAIM_NAME
+    payload = f"{os.getpid()} {uuid.uuid4().hex}\n"
+    if _create_populated(claim, payload):
+        return claim, payload
+    raw, _owner, ident = _read_lock(claim)
+    parts = raw.split()
+    if not parts or _pid_alive(parts[0]):
+        return None
+    _unlink_if_identity(claim, ident)
+    if _create_populated(claim, payload):
+        return claim, payload
+    return None
 
 
 @contextmanager
 def _one_at_a_time(directory: Path) -> Iterator[None]:
-    """Serialise publishers of one folder, across processes.
-
-    The folder itself is locked, so nothing is left behind. Where folders
-    cannot be locked (Windows, some network drives) a lock file takes its
-    place; publishing never goes on without one of the two.
-    """
     fd = -1
     try:
         import fcntl
@@ -55,21 +223,62 @@ def _one_at_a_time(directory: Path) -> Iterator[None]:
         return
 
     lock = directory / LOCK_NAME
+    token = uuid.uuid4().hex
+    payload = json.dumps({"pid": os.getpid(), "token": token}) + "\n"
     deadline = time.monotonic() + LOCK_WAIT_S
+    held_fd = -1
+    held_ident: tuple[int, int] | None = None
     while True:
-        try:
-            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
+        if _create_populated(lock, payload):
+            try:
+                held_fd = os.open(lock, os.O_RDONLY)
+                held_ident = (lambda st: (st.st_dev, st.st_ino))(os.fstat(held_fd))
+            except OSError:
+                held_fd = -1
             break
-        except (FileExistsError, PermissionError) as exc:  # Windows: also while it is being deleted
+        raw, owner, ident = _read_lock(lock)
+        if _pid_alive(owner.get("pid")):
             if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"Another publish holds {lock}. If none is running, delete that file and try again."
-                ) from exc
+                )
             time.sleep(0.05)
+            continue
+        claimed = _claim_reclaim(directory)
+        if claimed is None:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Another publisher is reclaiming {lock}. Try again shortly.")
+            time.sleep(0.05)
+            continue
+        claim, claim_payload = claimed
+        try:
+            current, current_owner, current_ident = _read_lock(lock)
+            if current_ident != ident or current != raw or _pid_alive(current_owner.get("pid")):
+                continue
+            _unlink_if_identity(lock, ident)
+            if _create_populated(lock, payload):
+                try:
+                    held_fd = os.open(lock, os.O_RDONLY)
+                    held_ident = (lambda st: (st.st_dev, st.st_ino))(os.fstat(held_fd))
+                except OSError:
+                    held_fd = -1
+                break
+        finally:
+            _raw, _o, claim_ident = _read_lock(claim)
+            if _raw == claim_payload:
+                _unlink_if_identity(claim, claim_ident)
+        if time.monotonic() >= deadline:
+            raise RuntimeError(
+                f"Another publish holds {lock}. If none is running, delete that file and try again."
+            )
     try:
         yield
     finally:
-        os.unlink(lock)
+        if held_fd >= 0:
+            os.close(held_fd)
+        _raw, owner, ident = _read_lock(lock)
+        if ident == held_ident and owner.get("token") == token and owner.get("pid") == os.getpid():
+            _unlink_if_identity(lock, ident)
 
 
 def _record(root: Path, dest_dir: Path, dest_name: str, changes: dict[str, str]) -> Callable[[], None]:

@@ -124,12 +124,31 @@ class _Cell(unittest.TestCase):
 
 
 class MediaProbeTests(_Cell):
+    def probe_path(self, path: Path) -> dict:
+        """Probe an existing path (including missing/symlinks) like the catalog."""
+        from screening_room import kanban_sync, mediaprobe
+
+        fd = kanban_sync.open_contained(path, self.tmp)
+        if fd is None:
+            return {}
+        try:
+            return mediaprobe.probe_fd(fd, path, os.fstat(fd))
+        finally:
+            os.close(fd)
+
     def probe(self, data: bytes, name: str = "clip.mp4") -> dict:
-        from screening_room import mediaprobe
+        """Probe a file the same way the catalog does: through a contained fd."""
+        from screening_room import kanban_sync, mediaprobe
 
         path = self.tmp / name
         path.write_bytes(data)
-        return mediaprobe.probe_media(path)
+        fd = kanban_sync.open_contained(path, self.tmp)
+        if fd is None:
+            return {}
+        try:
+            return mediaprobe.probe_fd(fd, path, os.fstat(fd))
+        finally:
+            os.close(fd)
 
     def test_reads_duration_frame_rate_and_picture_size(self) -> None:
         info = self.probe(make_mp4(12.5, fps=30, width=1080, height=1920))
@@ -163,8 +182,6 @@ class MediaProbeTests(_Cell):
         self.assertNotIn("fps", info)
 
     def test_anything_it_cannot_read_is_empty_never_an_error(self) -> None:
-        from screening_room import mediaprobe
-
         good = make_mp4(5.0)
         cases = {
             "empty.mp4": b"",
@@ -180,31 +197,25 @@ class MediaProbeTests(_Cell):
             with self.subTest(name=name):
                 self.assertEqual(self.probe(data, name), {})
         self.assertEqual(self.probe(good, "clip.webm"), {})
-        self.assertEqual(mediaprobe.probe_media(self.tmp / "missing.mp4"), {})
+        self.assertEqual(self.probe_path(self.tmp / "missing.mp4"), {})
 
     def test_never_follows_a_symlink(self) -> None:
-        from screening_room import mediaprobe
-
         real = self.media("real.mp4", 4.0)
         link = self.tmp / "link.mp4"
         link.symlink_to(real)
-        self.assertEqual(mediaprobe.probe_media(link), {})
-        self.assertEqual(mediaprobe.probe_media(real)["duration_s"], 4.0)
+        self.assertEqual(self.probe_path(link), {})
+        self.assertEqual(self.probe_path(real)["duration_s"], 4.0)
 
     def test_a_rewritten_file_is_probed_again(self) -> None:
-        from screening_room import mediaprobe
-
         path = self.media("clip.mp4", 4.0)
-        self.assertEqual(mediaprobe.probe_media(path)["duration_s"], 4.0)
+        self.assertEqual(self.probe_path(path)["duration_s"], 4.0)
         path.write_bytes(make_mp4(9.0, padding=512))
-        self.assertEqual(mediaprobe.probe_media(path)["duration_s"], 9.0)
+        self.assertEqual(self.probe_path(path)["duration_s"], 9.0)
         # The caller's result is a copy: changing it must not poison the cache.
-        mediaprobe.probe_media(path)["duration_s"] = 1.0
-        self.assertEqual(mediaprobe.probe_media(path)["duration_s"], 9.0)
+        self.probe_path(path)["duration_s"] = 1.0
+        self.assertEqual(self.probe_path(path)["duration_s"], 9.0)
 
     def test_reads_only_headers_of_a_large_file(self) -> None:
-        from screening_room import mediaprobe
-
         path = self.tmp / "huge.mp4"
         moov = _box(b"moov", _timed(b"mvhd", 1000, 7000) + _track(b"vide", width=640, height=360, duration=7000, samples=210))
         size = 3 * 1024 ** 3
@@ -214,7 +225,7 @@ class MediaProbeTests(_Cell):
             fh.write(struct.pack(">I4sQ", 1, b"mdat", size))
             fh.seek(size - 16, os.SEEK_CUR)
             fh.write(moov)
-        info = mediaprobe.probe_media(path)
+        info = self.probe_path(path)
         self.assertEqual(info["duration_s"], 7.0)
         self.assertEqual(info["fps"], 30.0)
 
